@@ -15,6 +15,7 @@ import {
   ATTENDANCE_STATUS_META,
   formatLongDateId,
   formatShortDateId,
+  getClassesForStudent,
   getStudentDummyPhoto,
   isGoogleDrivePhotoUrl,
 } from '../utils/portalHelpers';
@@ -61,6 +62,7 @@ export function StudentDetailModal({
           id: string;
           date: string;
           jamKe: string;
+          className: string;
           subject: string;
           topic: string;
           status: AttendanceStatus;
@@ -76,10 +78,14 @@ export function StudentDetailModal({
       };
     }
 
+    const studentClassSet = new Set(
+      getClassesForStudent(student, db.settings.specialClassMemberships)
+    );
+
     const activeJournals = db.journals
       .filter(
         (j) =>
-          j.className === student.className &&
+          studentClassSet.has(j.className) &&
           j.academicYear === db.session.academicYear &&
           j.semester === db.session.semester
       )
@@ -104,6 +110,7 @@ export function StudentDetailModal({
         id: j.id,
         date: j.date,
         jamKe: j.jamKe,
+        className: j.className,
         subject: j.subject,
         topic: j.topic,
         status,
@@ -150,9 +157,21 @@ export function StudentDetailModal({
       studentGrades,
       avgScore,
     };
-  }, [db.grades, db.journals, db.session.academicYear, db.session.semester, student]);
+  }, [
+    db.grades,
+    db.journals,
+    db.session.academicYear,
+    db.session.semester,
+    db.settings.specialClassMemberships,
+    student,
+  ]);
 
   if (!student) return null;
+
+  const extraSpecialClasses = getClassesForStudent(
+    student,
+    db.settings.specialClassMemberships
+  ).filter((c) => c !== student.className);
 
   const ttlDisplay =
     student.birthPlace && student.birthDate
@@ -193,6 +212,14 @@ export function StudentDetailModal({
                 <span className="font-sans font-semibold text-indigo-200 underline underline-offset-4 decoration-indigo-400/60">
                   Kelas {student.className}
                 </span>
+                {extraSpecialClasses.map((sp) => (
+                  <span
+                    key={sp}
+                    className="font-sans px-1.5 py-0.5 rounded bg-amber-400/20 border border-amber-300/40 text-amber-200 text-[10px] font-semibold"
+                  >
+                    + {sp}
+                  </span>
+                ))}
                 <span aria-hidden="true" className="text-slate-400">
                   ·
                 </span>
@@ -389,7 +416,14 @@ export function StudentDetailModal({
                         <td className="px-3 py-2 font-mono-tabular text-slate-500 whitespace-nowrap">
                           {m.jamKe}
                         </td>
-                        <td className="px-3 py-2 font-medium text-slate-900">{m.subject}</td>
+                        <td className="px-3 py-2 font-medium text-slate-900">
+                          {m.subject}
+                          {m.className !== student.className && (
+                            <span className="ml-1.5 inline-block px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-800 text-[10px] font-semibold">
+                              {m.className}
+                            </span>
+                          )}
+                        </td>
                         <td className="px-3 py-2 text-slate-600">
                           {m.topic}
                           {m.note && (

@@ -17,7 +17,6 @@ import {
   User,
   UserPlus,
 } from 'lucide-react';
-import { DEFAULT_ADMIN_EMAIL } from '../data/seedData';
 import { AccountRole, PortalDatabase, UserAccount } from '../types';
 import {
   exportDatasetToPdf,
@@ -26,7 +25,12 @@ import {
   exportRowsToXlsx,
   printDatasetExact,
 } from '../utils/exportHelpers';
-import { compressImageFileToDataUrl, getTodayISO, normalizeEmailId } from '../utils/portalHelpers';
+import {
+  compressImageFileToDataUrl,
+  DEFAULT_ADMIN_EMAIL,
+  getTodayISO,
+  normalizeEmailId,
+} from '../utils/portalHelpers';
 import { ConfirmDialogState } from './FeedbackUI';
 import { FormModal } from './FormModal';
 import { SignaturePadModal } from './SignaturePadModal';
@@ -517,6 +521,19 @@ export function AccountsView({
       if (fileInputRef.current) fileInputRef.current.value = '';
     }
   };
+
+  if (!isAdminSession) {
+    return (
+      <div className="bg-white border border-slate-200 rounded-2xl p-8 text-center space-y-2">
+        <Lock className="w-8 h-8 text-rose-500 mx-auto" />
+        <h2 className="text-base font-bold text-slate-900">Akses Khusus Administrator</h2>
+        <p className="text-xs sm:text-sm text-slate-600 max-w-lg mx-auto">
+          Menu Manajemen Akun hanya dapat diakses oleh Administrator. Gunakan tombol{' '}
+          <strong>Profil &amp; TTD Saya</strong> di sidebar untuk memperbarui tanda tangan digital atau profil Anda.
+        </p>
+      </div>
+    );
+  }
 
   return (
     <div className="space-y-6">

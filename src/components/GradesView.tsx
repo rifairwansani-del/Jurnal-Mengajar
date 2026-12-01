@@ -12,13 +12,18 @@ import {
 import {
   compareClassNames,
   compareStudentsByClassAndAbsent,
+  findTeachersForClassAndSubject,
+  getSpecialClassMemberIds,
+  getStudentsForClass,
   getTeacherSubjects,
   getTodayISO,
+  isSpecialClass,
   makeGradeId,
 } from '../utils/portalHelpers';
 import { ConfirmDialogState } from './FeedbackUI';
 import { StudentDetailModal } from './StudentDetailModal';
 import { TableExportToolbar } from './TableExportToolbar';
+import { resolveUserRoleScope } from '../utils/rolePermissions';
 
 interface GradesViewProps {
   db: PortalDatabase;
@@ -49,22 +54,33 @@ export function GradesView({
   onConfirm,
 }: GradesViewProps) {
   const { students, teachers, grades, settings, session } = db;
+  const roleScope = useMemo(() => resolveUserRoleScope(db), [db]);
+  const { caps } = roleScope;
 
   const classOptions = useMemo(() => {
     const set = new Set(settings.masterClasses);
+    Object.keys(settings.specialClassMemberships || {}).forEach((cls) => {
+      if (cls) set.add(cls);
+    });
     students.forEach((s) => {
       if (s.className) set.add(s.className);
     });
-    return Array.from(set).sort(compareClassNames);
-  }, [settings.masterClasses, students]);
+    const base = Array.from(set).sort(compareClassNames);
+    if (roleScope.allowedClasses === null) return base;
+    const allowedSet = new Set(roleScope.allowedClasses);
+    return base.filter((c) => allowedSet.has(c));
+  }, [settings.masterClasses, settings.specialClassMemberships, students, roleScope.allowedClasses]);
 
   const subjectOptions = useMemo(() => {
     const set = new Set(settings.masterSubjects);
     teachers.forEach((t) => {
       getTeacherSubjects(t).forEach((subj) => set.add(subj));
     });
-    return Array.from(set);
-  }, [settings.masterSubjects, teachers]);
+    const base = Array.from(set);
+    if (roleScope.allowedSubjects === null) return base;
+    const allowedLower = new Set(roleScope.allowedSubjects.map((s) => s.toLowerCase()));
+    return base.filter((s) => allowedLower.has(s.toLowerCase()));
+  }, [settings.masterSubjects, teachers, roleScope.allowedSubjects]);
 
   // Section 1 state
   const [selectedClass, setSelectedClass] = useState<string>('');
@@ -91,30 +107,97 @@ export function GradesView({
 
   const hasExamSelection = Boolean(selectedClass && selectedSubject && selectedExamType);
   const hasMatrixSelection = Boolean(matrixClass && matrixSubject);
+  const canEditExam = Boolean(
+    hasExamSelection && roleScope.canWriteGradeFor(selectedClass, selectedSubject)
+  );
+  const canEditMatrix = Boolean(
+    hasMatrixSelection && roleScope.canWriteGradeFor(matrixClass, matrixSubject)
+  );
 
-  const studentsInClass = useMemo(
+  const assignedExamTeachers = useMemo(
     () =>
       selectedClass
-        ? students
-            .filter((s) => s.className === selectedClass)
-            .sort(compareStudentsByClassAndAbsent)
+        ? findTeachersForClassAndSubject(teachers, selectedClass, selectedSubject)
         : [],
-    [students, selectedClass]
+    [teachers, selectedClass, selectedSubject]
   );
+
+  const assignedMatrixTeachers = useMemo(
+    () =>
+      matrixClass
+        ? findTeachersForClassAndSubject(teachers, matrixClass, matrixSubject)
+        : [],
+    [teachers, matrixClass, matrixSubject]
+  );
+
+  useEffect(() => {
+    setSelectedExamStudentIds(new Set());
+    setSelectedMatrixIds(new Set());
+  }, [session.academicYear, session.semester]);
+
+  const findPeriodGrade = (
+    cls: string,
+    subj: string,
+    examType: string,
+    studentId: string
+  ): GradeEntry | undefined => {
+    const id = makeGradeId(
+      session.academicYear,
+      session.semester,
+      cls,
+      subj,
+      examType,
+      studentId
+    );
+    return (
+      grades.find((g) => g.id === id) ||
+      grades.find(
+        (g) =>
+          g.academicYear === session.academicYear &&
+          g.semester === session.semester &&
+          g.className === cls &&
+          g.subject === subj &&
+          g.examType === examType &&
+          g.studentId === studentId
+      )
+    );
+  };
+
+  const studentsInClass = useMemo(() => {
+    if (!selectedClass) return [];
+    const baseStudents = getStudentsForClass(
+      students,
+      selectedClass,
+      settings.specialClassMemberships
+    );
+    const baseIdSet = new Set(baseStudents.map((s) => s.id));
+    const historicalIds = new Set(
+      grades
+        .filter(
+          (g) =>
+            g.academicYear === session.academicYear &&
+            g.semester === session.semester &&
+            g.className === selectedClass
+        )
+        .map((g) => g.studentId)
+    );
+    return students
+      .filter((s) => baseIdSet.has(s.id) || historicalIds.has(s.id))
+      .sort(compareStudentsByClassAndAbsent);
+  }, [
+    students,
+    grades,
+    session.academicYear,
+    session.semester,
+    selectedClass,
+    settings.specialClassMemberships,
+  ]);
 
   // Hydrate Section 1 draft from stored grades
   useEffect(() => {
     const next: Record<string, { score: string; note: string; marker: GradeRowMarker }> = {};
     studentsInClass.forEach((st) => {
-      const id = makeGradeId(
-        session.academicYear,
-        session.semester,
-        selectedClass,
-        selectedSubject,
-        selectedExamType,
-        st.id
-      );
-      const found = grades.find((g) => g.id === id);
+      const found = findPeriodGrade(selectedClass, selectedSubject, selectedExamType, st.id);
       next[st.id] = {
         score: found && found.score !== null ? String(found.score) : '',
         note: found?.note ?? '',
@@ -231,29 +314,41 @@ export function GradesView({
   };
 
   // Section 2: Matrix Students & Values
-  const matrixStudents = useMemo(
-    () =>
-      matrixClass
-        ? students
-            .filter((s) => s.className === matrixClass)
-            .sort(compareStudentsByClassAndAbsent)
-        : [],
-    [students, matrixClass]
-  );
+  const matrixStudents = useMemo(() => {
+    if (!matrixClass) return [];
+    const baseStudents = getStudentsForClass(
+      students,
+      matrixClass,
+      settings.specialClassMemberships
+    );
+    const baseIdSet = new Set(baseStudents.map((s) => s.id));
+    const historicalIds = new Set(
+      grades
+        .filter(
+          (g) =>
+            g.academicYear === session.academicYear &&
+            g.semester === session.semester &&
+            g.className === matrixClass
+        )
+        .map((g) => g.studentId)
+    );
+    return students
+      .filter((s) => baseIdSet.has(s.id) || historicalIds.has(s.id))
+      .sort(compareStudentsByClassAndAbsent);
+  }, [
+    students,
+    grades,
+    session.academicYear,
+    session.semester,
+    matrixClass,
+    settings.specialClassMemberships,
+  ]);
 
   useEffect(() => {
     const initial: Record<string, string> = {};
     matrixStudents.forEach((st) => {
       settings.masterExamTypes.forEach((ex) => {
-        const id = makeGradeId(
-          session.academicYear,
-          session.semester,
-          matrixClass,
-          matrixSubject,
-          ex,
-          st.id
-        );
-        const found = grades.find((g) => g.id === id);
+        const found = findPeriodGrade(matrixClass, matrixSubject, ex, st.id);
         initial[`${st.id}__${ex}`] = found && found.score !== null ? String(found.score) : '';
       });
     });
@@ -300,11 +395,11 @@ export function GradesView({
           ex,
           st.id
         );
-        const existing = grades.find((g) => g.id === id);
+        const existing = findPeriodGrade(matrixClass, matrixSubject, ex, st.id);
         const raw = matrixDraft[`${st.id}__${ex}`] ?? '';
         const parsed = raw.trim() === '' ? null : Math.max(0, Math.min(100, Number(raw)));
         payload.push({
-          id,
+          id: existing?.id || id,
           className: matrixClass,
           subject: matrixSubject,
           examType: ex,
@@ -612,6 +707,28 @@ export function GradesView({
 
   return (
     <div className="space-y-8">
+      {(roleScope.emptyScopeNotice || caps.isPrincipal || caps.isWaliKelas) && (
+        <div
+          className={`px-4 py-3 rounded-xl border text-xs sm:text-sm ${
+            roleScope.emptyScopeNotice
+              ? 'bg-amber-50 border-amber-200 text-amber-800'
+              : 'bg-slate-50 border-slate-200 text-slate-700'
+          }`}
+        >
+          {roleScope.emptyScopeNotice ? (
+            <p className="font-medium">{roleScope.emptyScopeNotice}</p>
+          ) : caps.isPrincipal ? (
+            <p>
+              <strong>Mode Supervisi Kepala Sekolah (Baca-Saja):</strong> Anda dapat memantau seluruh daftar dan matriks nilai siswa per kelas/mapel serta mencetaknya. Pengeditan nilai dibatasi hanya untuk Guru Pengampu &amp; Admin.
+            </p>
+          ) : (
+            <p>
+              <strong>Mode Wali Kelas:</strong> Anda dapat memantau semua mata pelajaran pada kelas perwalian (<strong>{roleScope.homeroomClasses.join(', ') || '-'}</strong>). Input/edit nilai hanya aktif untuk mata pelajaran yang Anda ampu.
+            </p>
+          )}
+        </div>
+      )}
+
       {/* BAGIAN 1: INPUT NILAI PER JENIS UJIAN */}
       <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
         <div
@@ -636,7 +753,7 @@ export function GradesView({
                   </span>
                 </div>
                 <p className="text-xs text-slate-500 mt-0.5">
-                  Masukkan nilai 0–100, catatan siswa, serta penanda warna status belajar
+                  TA {session.academicYear} · Semester {session.semester} — Masukkan nilai 0–100, catatan siswa, serta penanda warna status belajar
                 </p>
               </div>
               <span className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-slate-50 group-hover:bg-slate-100 text-xs font-semibold text-slate-700 whitespace-nowrap shrink-0 transition-colors">
@@ -663,11 +780,17 @@ export function GradesView({
                     className="px-3 py-2 text-xs sm:text-sm border border-slate-200 rounded-lg bg-white focus:outline-none focus:border-indigo-600"
                   >
                     <option value="">--Pilih Kelas--</option>
-                    {classOptions.map((c) => (
-                      <option key={c} value={c}>
-                        Kelas {c}
-                      </option>
-                    ))}
+                    {classOptions.map((c) => {
+                      const special = isSpecialClass(c, settings.specialClassMemberships);
+                      const memberCount = special
+                        ? getSpecialClassMemberIds(c, settings.specialClassMemberships).length
+                        : 0;
+                      return (
+                        <option key={c} value={c}>
+                          {special ? `Kelas ${c} (Khusus · ${memberCount})` : `Kelas ${c}`}
+                        </option>
+                      );
+                    })}
                   </select>
                 </div>
 
@@ -729,43 +852,56 @@ export function GradesView({
               </span>
               <span className="text-slate-400 hidden sm:inline">·</span>
               <span className="text-xs text-slate-500">KKM Sekolah: 75</span>
+              {assignedExamTeachers.length > 0 && (
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-indigo-50 border border-indigo-200 text-indigo-800 text-[11px] font-medium">
+                  Guru Pengampu: {assignedExamTeachers.map((t) => t.name).join(', ')}
+                </span>
+              )}
             </div>
 
-            <div className="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                onClick={() => {
-                  if (!hasExamSelection) {
-                    onToast('error', 'Pilih Kelas, Mata Pelajaran, dan Jenis Ujian terlebih dahulu.');
-                    return;
-                  }
-                  setShowImportBox((prev) => !prev);
-                }}
-                disabled={!hasExamSelection}
-                className="px-3 py-2 rounded-lg border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-xs font-semibold transition-colors inline-flex items-center gap-1.5 whitespace-nowrap disabled:opacity-50"
-              >
-                <Upload className="w-3.5 h-3.5" />
-                {showImportBox ? 'Tutup Impor' : 'Impor Nilai'}
-              </button>
-              <button
-                type="button"
-                onClick={handleAutoKkm75}
-                disabled={!hasExamSelection || studentsInClass.length === 0}
-                className="px-3 py-2 rounded-lg border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-800 text-xs font-semibold transition-colors inline-flex items-center gap-1.5 whitespace-nowrap disabled:opacity-50"
-              >
-                <Sparkles className="w-3.5 h-3.5" />
-                Auto KKM 75
-              </button>
-              <button
-                type="button"
-                onClick={handleSaveExamGrades}
-                disabled={!hasExamSelection || studentsInClass.length === 0}
-                className="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs sm:text-sm font-semibold transition-colors inline-flex items-center gap-1.5 whitespace-nowrap disabled:opacity-50"
-              >
-                <Save className="w-4 h-4" />
-                Simpan Nilai
-              </button>
-            </div>
+            {canEditExam ? (
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (!hasExamSelection) {
+                      onToast('error', 'Pilih Kelas, Mata Pelajaran, dan Jenis Ujian terlebih dahulu.');
+                      return;
+                    }
+                    setShowImportBox((prev) => !prev);
+                  }}
+                  disabled={!hasExamSelection}
+                  className="px-3 py-2 rounded-lg border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-xs font-semibold transition-colors inline-flex items-center gap-1.5 whitespace-nowrap disabled:opacity-50"
+                >
+                  <Upload className="w-3.5 h-3.5" />
+                  {showImportBox ? 'Tutup Impor' : 'Impor Nilai'}
+                </button>
+                <button
+                  type="button"
+                  onClick={handleAutoKkm75}
+                  disabled={!hasExamSelection || studentsInClass.length === 0}
+                  className="px-3 py-2 rounded-lg border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-800 text-xs font-semibold transition-colors inline-flex items-center gap-1.5 whitespace-nowrap disabled:opacity-50"
+                >
+                  <Sparkles className="w-3.5 h-3.5" />
+                  Auto KKM 75
+                </button>
+                <button
+                  type="button"
+                  onClick={handleSaveExamGrades}
+                  disabled={!hasExamSelection || studentsInClass.length === 0}
+                  className="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs sm:text-sm font-semibold transition-colors inline-flex items-center gap-1.5 whitespace-nowrap disabled:opacity-50"
+                >
+                  <Save className="w-4 h-4" />
+                  Simpan Nilai
+                </button>
+              </div>
+            ) : (
+              hasExamSelection && (
+                <span className="px-2.5 py-1 rounded-md bg-slate-200/80 text-slate-700 text-xs font-semibold">
+                  Mode Baca-Saja
+                </span>
+              )
+            )}
           </div>
 
           {showImportBox && (
@@ -819,13 +955,16 @@ export function GradesView({
             <TableExportToolbar
               selectedCount={selectedExamStudentIds.size}
               defaultOrientation="portrait"
-              onDeleteSelected={() =>
-                handleClearExamGrades(
-                  Array.from(selectedExamStudentIds),
-                  `${selectedExamStudentIds.size} siswa terpilih`
-                )
+              onDeleteSelected={
+                canEditExam
+                  ? () =>
+                      handleClearExamGrades(
+                        Array.from(selectedExamStudentIds),
+                        `${selectedExamStudentIds.size} siswa terpilih`
+                      )
+                  : undefined
               }
-              onDownloadTemplate={handleDownloadGradeTemplate}
+              onDownloadTemplate={canEditExam ? handleDownloadGradeTemplate : undefined}
               onExportXlsx={() => {
                 const { headers, rows } = buildExamDataset();
                 exportRowsToXlsx(`Nilai ${selectedExamType}`, headers, rows, `Nilai_${selectedClass}_${selectedSubject}_${selectedExamType}.xlsx`);
@@ -970,17 +1109,23 @@ export function GradesView({
                         >
                           {st.name}
                         </button>
+                        {st.className !== selectedClass && (
+                          <span className="ml-1.5 inline-block px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 text-[10px] font-semibold">
+                            Asal: {st.className}
+                          </span>
+                        )}
                       </td>
                       <td className="px-3 py-2.5">
                         <input
                           type="number"
                           min={0}
                           max={100}
+                          disabled={!canEditExam}
                           value={row.score}
                           onChange={(e) => handleScoreChange(st.id, e.target.value)}
                           placeholder="-"
                           aria-label={`Nilai ${st.name}`}
-                          className="w-24 px-2.5 py-1.5 text-sm font-mono-tabular text-right border border-slate-200 bg-white rounded-md focus:outline-none focus:ring-2 focus:ring-indigo-600/20 focus:border-indigo-600"
+                          className="w-24 px-2.5 py-1.5 text-sm font-mono-tabular text-right border border-slate-200 bg-white rounded-md focus:outline-none focus:ring-2 focus:ring-indigo-600/20 focus:border-indigo-600 disabled:bg-slate-100 disabled:text-slate-600 disabled:cursor-not-allowed"
                         />
                       </td>
                       <td className={`px-3 py-2.5 text-xs whitespace-nowrap ${statusColor}`}>
@@ -994,6 +1139,7 @@ export function GradesView({
                               <button
                                 key={m.id}
                                 type="button"
+                                disabled={!canEditExam}
                                 onClick={() =>
                                   setDraftScores((prev) => ({
                                     ...prev,
@@ -1006,7 +1152,7 @@ export function GradesView({
                                   active
                                     ? 'ring-2 ring-offset-2 ring-slate-900 scale-110'
                                     : 'opacity-50 hover:opacity-100'
-                                }`}
+                                } disabled:cursor-not-allowed disabled:hover:opacity-50`}
                               />
                             );
                           })}
@@ -1015,6 +1161,7 @@ export function GradesView({
                       <td className="px-3 py-2.5">
                         <input
                           type="text"
+                          disabled={!canEditExam}
                           value={row.note}
                           onChange={(e) =>
                             setDraftScores((prev) => ({
@@ -1022,20 +1169,24 @@ export function GradesView({
                               [st.id]: { ...row, note: e.target.value },
                             }))
                           }
-                          placeholder="Catatan opsional..."
-                          className="w-full px-2.5 py-1.5 text-xs border border-slate-200 bg-white rounded-md focus:outline-none focus:border-indigo-600"
+                          placeholder={canEditExam ? 'Catatan opsional...' : '-'}
+                          className="w-full px-2.5 py-1.5 text-xs border border-slate-200 bg-white rounded-md focus:outline-none focus:border-indigo-600 disabled:bg-slate-100 disabled:text-slate-600 disabled:cursor-not-allowed"
                         />
                       </td>
                       <td className="px-3 py-2.5 text-right whitespace-nowrap">
-                        <button
-                          type="button"
-                          onClick={() => handleClearExamGrades([st.id], st.name)}
-                          className="px-2 py-1 rounded border border-rose-200 text-xs text-rose-700 hover:bg-rose-50 inline-flex items-center gap-1"
-                          title="Kosongkan nilai siswa ini"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                          Hapus
-                        </button>
+                        {canEditExam ? (
+                          <button
+                            type="button"
+                            onClick={() => handleClearExamGrades([st.id], st.name)}
+                            className="px-2 py-1 rounded border border-rose-200 text-xs text-rose-700 hover:bg-rose-50 inline-flex items-center gap-1"
+                            title="Kosongkan nilai siswa ini"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                            Hapus
+                          </button>
+                        ) : (
+                          <span className="text-[11px] text-slate-400">Baca-saja</span>
+                        )}
                       </td>
                     </tr>
                   );
@@ -1072,7 +1223,7 @@ export function GradesView({
                   </span>
                 </div>
                 <p className="text-xs text-slate-500 mt-0.5">
-                  Leger nilai mendatar seluruh jenis ujian — edit nilai langsung di sel tabel dan simpan
+                  TA {session.academicYear} · Semester {session.semester} — Leger nilai mendatar seluruh jenis ujian, edit langsung dan simpan
                 </p>
               </div>
               <span className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-slate-50 group-hover:bg-slate-100 text-xs font-semibold text-slate-700 whitespace-nowrap shrink-0 transition-colors">
@@ -1099,11 +1250,17 @@ export function GradesView({
                   className="px-3 py-2 text-xs sm:text-sm border border-slate-200 rounded-lg bg-white focus:outline-none focus:border-indigo-600"
                 >
                   <option value="">--Pilih Kelas--</option>
-                  {classOptions.map((c) => (
-                    <option key={c} value={c}>
-                      Kelas {c}
-                    </option>
-                  ))}
+                  {classOptions.map((c) => {
+                    const special = isSpecialClass(c, settings.specialClassMemberships);
+                    const memberCount = special
+                      ? getSpecialClassMemberIds(c, settings.specialClassMemberships).length
+                      : 0;
+                    return (
+                      <option key={c} value={c}>
+                        {special ? `Kelas ${c} (Khusus · ${memberCount})` : `Kelas ${c}`}
+                      </option>
+                    );
+                  })}
                 </select>
               </div>
 
@@ -1127,33 +1284,47 @@ export function GradesView({
                 </select>
               </div>
 
-              <button
-                type="button"
-                onClick={handleSaveMatrix}
-                disabled={!matrixDirty || !hasMatrixSelection || matrixStudents.length === 0}
-                className={`px-4 py-2 rounded-lg text-xs sm:text-sm font-semibold transition-colors inline-flex items-center gap-1.5 whitespace-nowrap ${
-                  matrixDirty && hasMatrixSelection && matrixStudents.length > 0
-                    ? 'bg-indigo-600 hover:bg-indigo-700 text-white'
-                    : 'bg-slate-100 text-slate-400 cursor-not-allowed'
-                }`}
-              >
-                <Save className="w-4 h-4" />
-                Simpan Matriks
-              </button>
+              {canEditMatrix && (
+                <button
+                  type="button"
+                  onClick={handleSaveMatrix}
+                  disabled={!matrixDirty || !hasMatrixSelection || matrixStudents.length === 0}
+                  className={`px-4 py-2 rounded-lg text-xs sm:text-sm font-semibold transition-colors inline-flex items-center gap-1.5 whitespace-nowrap ${
+                    matrixDirty && hasMatrixSelection && matrixStudents.length > 0
+                      ? 'bg-indigo-600 hover:bg-indigo-700 text-white'
+                      : 'bg-slate-100 text-slate-400 cursor-not-allowed'
+                  }`}
+                >
+                  <Save className="w-4 h-4" />
+                  Simpan Matriks
+                </button>
+              )}
             </div>
             )}
           </div>
 
           {matrixExpanded && (
           <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100">
-            <span className="text-xs text-slate-500">
-              {selectedMatrixIds.size > 0
-                ? `${selectedMatrixIds.size} siswa dipilih`
-                : `Leger Nilai ${matrixClass} · ${matrixSubject}`}
-            </span>
+            <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
+              <span>
+                {selectedMatrixIds.size > 0
+                  ? `${selectedMatrixIds.size} siswa dipilih`
+                  : `Leger Nilai ${matrixClass} · ${matrixSubject}`}
+              </span>
+              {assignedMatrixTeachers.length > 0 && (
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-indigo-50 border border-indigo-200 text-indigo-800 text-[11px] font-medium">
+                  Guru Pengampu: {assignedMatrixTeachers.map((t) => t.name).join(', ')}
+                </span>
+              )}
+              {hasMatrixSelection && !canEditMatrix && (
+                <span className="px-2 py-0.5 rounded bg-slate-200/80 text-slate-700 text-[11px] font-semibold">
+                  Mode Baca-Saja
+                </span>
+              )}
+            </div>
             <TableExportToolbar
               selectedCount={selectedMatrixIds.size}
-              onDeleteSelected={handleDeleteMatrixSelected}
+              onDeleteSelected={canEditMatrix ? handleDeleteMatrixSelected : undefined}
               onExportXlsx={() => {
                 const { headers, rows } = buildMatrixDataset();
                 exportRowsToXlsx(`Matriks ${matrixClass}`, headers, rows, `Matriks_Nilai_${matrixClass}_${matrixSubject}.xlsx`);
@@ -1312,6 +1483,11 @@ export function GradesView({
                         >
                           {st.name}
                         </button>
+                        {st.className !== matrixClass && (
+                          <span className="ml-1.5 inline-block px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 text-[10px] font-semibold">
+                            Asal: {st.className}
+                          </span>
+                        )}
                       </td>
                       <td className="px-3 py-2 text-xs font-mono-tabular text-slate-600 whitespace-nowrap">
                         {st.nis}
@@ -1325,11 +1501,12 @@ export function GradesView({
                             type="number"
                             min={0}
                             max={100}
+                            disabled={!canEditMatrix}
                             value={matrixDraft[`${st.id}__${ex}`] ?? ''}
                             onChange={(e) => handleMatrixCellChange(st.id, ex, e.target.value)}
                             placeholder="-"
                             aria-label={`Nilai ${ex} untuk ${st.name}`}
-                            className="w-16 px-2 py-1.5 text-center text-xs font-mono-tabular border border-slate-200 rounded bg-white focus:outline-none focus:ring-2 focus:ring-indigo-600/20 focus:border-indigo-600"
+                            className="w-16 px-2 py-1.5 text-center text-xs font-mono-tabular border border-slate-200 rounded bg-white focus:outline-none focus:ring-2 focus:ring-indigo-600/20 focus:border-indigo-600 disabled:bg-slate-100 disabled:text-slate-600 disabled:cursor-not-allowed"
                           />
                         </td>
                       ))}

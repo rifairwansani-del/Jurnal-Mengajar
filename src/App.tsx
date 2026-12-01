@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Loader2 } from 'lucide-react';
 import { AccountsView } from './components/AccountsView';
 import { DashboardView } from './components/DashboardView';
@@ -7,14 +7,22 @@ import { GradesView } from './components/GradesView';
 import { JournalView } from './components/JournalView';
 import { Layout } from './components/Layout';
 import { LoginView } from './components/LoginView';
+import { PeriodTransferModal } from './components/PeriodTransferModal';
 import { ReportsView } from './components/ReportsView';
 import { ScheduleView } from './components/ScheduleView';
+import { SelfProfileModal } from './components/SelfProfileModal';
 import { SettingsView } from './components/SettingsView';
 import { StudentsView } from './components/StudentsView';
 import { TeachersView } from './components/TeachersView';
 import { usePortalStore } from './store/usePortalStore';
-import { JournalEntry, MenuId, Teacher, TeachingSchedule } from './types';
-import { getTodayISO } from './utils/portalHelpers';
+import { JournalEntry, MenuId, SemesterType, Teacher, TeachingSchedule } from './types';
+import {
+  collectAllAcademicYears,
+  getPeriodScopedDatabase,
+  getStudentsForClass,
+  getTodayISO,
+} from './utils/portalHelpers';
+import { resolveUserRoleScope } from './utils/rolePermissions';
 
 export default function App() {
   const {
@@ -43,6 +51,7 @@ export default function App() {
     deleteStudent,
     deleteStudentsBatch,
     upsertTeacher,
+    batchUpdateTeachers,
     importTeachersBatch,
     deleteTeacher,
     deleteTeachersBatch,
@@ -53,6 +62,8 @@ export default function App() {
     deleteAccountsBatch,
     updateSettings,
     setActivePeriod,
+    pullDataBetweenPeriods,
+    clearPeriodData,
     restoreDatabase,
     resetAllData,
   } = usePortalStore();
@@ -66,6 +77,11 @@ export default function App() {
   }, [db.settings.identity?.webTitle]);
 
   const [activeMenu, setActiveMenu] = useState<MenuId>('dashboard');
+  const [selfProfileOpen, setSelfProfileOpen] = useState(false);
+  const [headerTransferTarget, setHeaderTransferTarget] = useState<{
+    academicYear: string;
+    semester: SemesterType;
+  } | null>(null);
   const [draftJournal, setDraftJournal] = useState<{
     mode: 'edit' | 'duplicate';
     entry: JournalEntry;
@@ -77,6 +93,29 @@ export default function App() {
 
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [confirmState, setConfirmState] = useState<ConfirmDialogState | null>(null);
+
+  const scopedDb = useMemo(() => getPeriodScopedDatabase(db), [db]);
+  const roleScope = useMemo(() => resolveUserRoleScope(scopedDb), [scopedDb]);
+
+  useEffect(() => {
+    if (!roleScope.caps.allowedMenus.includes(activeMenu)) {
+      setActiveMenu('dashboard');
+    }
+  }, [activeMenu, roleScope.caps.allowedMenus]);
+
+  const effectiveMenu: MenuId = roleScope.caps.allowedMenus.includes(activeMenu)
+    ? activeMenu
+    : 'dashboard';
+
+  const handleSelectMenu = useCallback(
+    (menu: MenuId) => {
+      if (!roleScope.caps.allowedMenus.includes(menu)) {
+        return;
+      }
+      setActiveMenu(menu);
+    },
+    [roleScope.caps.allowedMenus]
+  );
 
   const showToast = useCallback(
     (type: 'success' | 'error' | 'info', message: string) => {
@@ -126,30 +165,44 @@ export default function App() {
 
   const handleEditJournalFromDashboard = useCallback(
     (entry: JournalEntry) => {
+      if (!roleScope.caps.canWriteJournals || !roleScope.canWriteJournalFor(entry.className, entry.subject)) {
+        showToast('error', 'Peran Anda hanya memiliki akses baca atau di luar lingkup kelas ini.');
+        return;
+      }
       setDraftJournal({ mode: 'edit', entry });
       setActiveMenu('journal');
       showToast('info', `Mode edit dibuka untuk jurnal ${entry.className} (${entry.subject}).`);
     },
-    [showToast]
+    [roleScope, showToast]
   );
 
   const handleDuplicateJournalFromDashboard = useCallback(
     (entry: JournalEntry) => {
+      if (!roleScope.caps.canWriteJournals || !roleScope.canWriteJournalFor(entry.className, entry.subject)) {
+        showToast('error', 'Peran Anda hanya memiliki akses baca atau di luar lingkup kelas ini.');
+        return;
+      }
       setDraftJournal({ mode: 'duplicate', entry });
       setActiveMenu('journal');
       showToast('info', `Salinan jurnal ${entry.className} (${entry.subject}) disiapkan.`);
     },
-    [showToast]
+    [roleScope, showToast]
   );
 
   const handleCreateJournalFromSchedule = useCallback(
     (item: TeachingSchedule) => {
+      if (!roleScope.caps.canWriteJournals || !roleScope.canWriteJournalFor(item.className, item.subject)) {
+        showToast('error', 'Anda tidak memiliki izin mengisi jurnal untuk jadwal ini.');
+        return;
+      }
       const attendance: JournalEntry['attendance'] = {};
-      db.students
-        .filter((s) => s.className === item.className)
-        .forEach((s) => {
-          attendance[s.id] = { status: 'H', note: '' };
-        });
+      getStudentsForClass(
+        scopedDb.students,
+        item.className,
+        scopedDb.settings.specialClassMemberships
+      ).forEach((s) => {
+        attendance[s.id] = { status: 'H', note: '' };
+      });
 
       const entry: JournalEntry = {
         id: `draft-${Date.now()}`,
@@ -168,7 +221,14 @@ export default function App() {
       setActiveMenu('journal');
       showToast('info', `Form jurnal disiapkan untuk ${item.className} (${item.subject}).`);
     },
-    [db.students, db.session.academicYear, db.session.semester, showToast]
+    [
+      roleScope,
+      scopedDb.students,
+      scopedDb.settings.specialClassMemberships,
+      db.session.academicYear,
+      db.session.semester,
+      showToast,
+    ]
   );
 
   const clearDraftJournal = useCallback(() => {
@@ -177,16 +237,19 @@ export default function App() {
 
   const handleOpenPrintForTeacher = useCallback(
     (teacher: Teacher) => {
+      if (!roleScope.caps.allowedMenus.includes('reports')) return;
       setDraftTeacherPrint({ teacherId: teacher.id, nonce: Date.now() });
       setActiveMenu('reports');
       showToast('info', `Pusat Laporan dibuka & disiapkan untuk ${teacher.name}.`);
     },
-    [showToast]
+    [roleScope.caps.allowedMenus, showToast]
   );
 
   const clearDraftTeacherPrint = useCallback(() => {
     setDraftTeacherPrint(null);
   }, []);
+
+  const availableAcademicYears = useMemo(() => collectAllAcademicYears(db), [db]);
 
   return (
     <>
@@ -219,24 +282,52 @@ export default function App() {
         </div>
       ) : (
         <Layout
-          activeMenu={activeMenu}
-          onSelectMenu={setActiveMenu}
+          activeMenu={effectiveMenu}
+          onSelectMenu={handleSelectMenu}
           settings={db.settings}
           session={db.session}
+          availableAcademicYears={availableAcademicYears}
           onChangePeriod={(academicYear, semester) => {
             setActivePeriod(academicYear, semester);
-            showToast('success', `Periode aktif diubah ke TA ${academicYear} (${semester}).`);
+            showToast(
+              'success',
+              roleScope.caps.canSwitchGlobalPeriod
+                ? `Periode aktif sekolah diubah ke TA ${academicYear} (${semester}).`
+                : `Tampilan periode sesi dibuka ke TA ${academicYear} (${semester}).`
+            );
           }}
+          onCreateYearAndPull={
+            roleScope.caps.canSwitchGlobalPeriod
+              ? (academicYear, semester) => {
+                  setActivePeriod(academicYear, semester);
+                  setHeaderTransferTarget({ academicYear, semester });
+                }
+              : undefined
+          }
+          onOpenSelfProfile={
+            roleScope.matchedAccount && !roleScope.caps.isAdmin
+              ? () => setSelfProfileOpen(true)
+              : undefined
+          }
           onLogout={() => {
             void logout().then(() => {
               showToast('info', 'Anda telah keluar dari sesi Portal E-Guru.');
             });
           }}
         >
-          {activeMenu === 'dashboard' && (
+          {effectiveMenu === 'dashboard' && (
             <DashboardView
               db={db}
-              onNavigate={setActiveMenu}
+              onNavigate={handleSelectMenu}
+              onChangePeriod={(academicYear, semester) => {
+                setActivePeriod(academicYear, semester);
+                showToast(
+                  'success',
+                  roleScope.caps.canSwitchGlobalPeriod
+                    ? `Periode aktif dibuka: TA ${academicYear} (${semester}).`
+                    : `Tampilan periode sesi dibuka: TA ${academicYear} (${semester}).`
+                );
+              }}
               onEditJournal={handleEditJournalFromDashboard}
               onDuplicateJournal={handleDuplicateJournalFromDashboard}
               onDeleteJournals={deleteJournals}
@@ -245,9 +336,9 @@ export default function App() {
             />
           )}
 
-          {activeMenu === 'journal' && (
+          {effectiveMenu === 'journal' && (
             <JournalView
-              db={db}
+              db={scopedDb}
               draftJournal={draftJournal}
               onClearDraft={clearDraftJournal}
               onUpsertJournal={upsertJournal}
@@ -259,9 +350,9 @@ export default function App() {
             />
           )}
 
-          {activeMenu === 'schedule' && (
+          {effectiveMenu === 'schedule' && (
             <ScheduleView
-              db={db}
+              db={scopedDb}
               onUpsertSchedule={upsertSchedule}
               onImportSchedulesBatch={importSchedulesBatch}
               onDeleteSchedule={deleteSchedule}
@@ -272,9 +363,9 @@ export default function App() {
             />
           )}
 
-          {activeMenu === 'grades' && (
+          {effectiveMenu === 'grades' && (
             <GradesView
-              db={db}
+              db={scopedDb}
               onUpsertGradesBatch={upsertGradesBatch}
               onDeleteGradesForStudents={deleteGradesForStudents}
               onToast={showToast}
@@ -282,33 +373,36 @@ export default function App() {
             />
           )}
 
-          {activeMenu === 'students' && (
+          {effectiveMenu === 'students' && (
             <StudentsView
-              db={db}
+              db={scopedDb}
               onUpsertStudent={upsertStudent}
               onImportStudentsBatch={importStudentsBatch}
               onDeleteStudent={deleteStudent}
               onDeleteStudentsBatch={deleteStudentsBatch}
+              onUpdateSettings={updateSettings}
+              onBatchUpdateTeachers={batchUpdateTeachers}
               onToast={showToast}
               onConfirm={showConfirm}
             />
           )}
 
-          {activeMenu === 'teachers' && (
+          {effectiveMenu === 'teachers' && (
             <TeachersView
-              db={db}
+              db={scopedDb}
               onUpsertTeacher={upsertTeacher}
               onImportTeachersBatch={importTeachersBatch}
               onDeleteTeacher={deleteTeacher}
               onDeleteTeachersBatch={deleteTeachersBatch}
               onSyncFromAccounts={syncTeachersFromAccounts}
+              onUpdateSettings={updateSettings}
               onOpenPrintForTeacher={handleOpenPrintForTeacher}
               onToast={showToast}
               onConfirm={showConfirm}
             />
           )}
 
-          {activeMenu === 'reports' && (
+          {effectiveMenu === 'reports' && (
             <ReportsView
               db={db}
               draftTeacherPrint={draftTeacherPrint}
@@ -318,7 +412,7 @@ export default function App() {
             />
           )}
 
-          {activeMenu === 'accounts' && (
+          {effectiveMenu === 'accounts' && (
             <AccountsView
               db={db}
               onUpsertAccount={upsertAccount}
@@ -330,10 +424,17 @@ export default function App() {
             />
           )}
 
-          {activeMenu === 'settings' && (
+          {effectiveMenu === 'settings' && (
             <SettingsView
               db={db}
               onUpdateSettings={updateSettings}
+              onBatchUpdateTeachers={batchUpdateTeachers}
+              onChangePeriod={(academicYear, semester) => {
+                setActivePeriod(academicYear, semester);
+                showToast('success', `Periode aktif dibuka: TA ${academicYear} (${semester}).`);
+              }}
+              onPullDataBetweenPeriods={pullDataBetweenPeriods}
+              onClearPeriodData={clearPeriodData}
               onRestoreDatabase={restoreDatabase}
               onResetAllData={resetAllData}
               onToast={showToast}
@@ -343,6 +444,23 @@ export default function App() {
         </Layout>
       )}
 
+      <PeriodTransferModal
+        open={Boolean(headerTransferTarget)}
+        db={db}
+        initialTargetPeriod={headerTransferTarget}
+        onClose={() => setHeaderTransferTarget(null)}
+        onPullData={pullDataBetweenPeriods}
+        onToast={showToast}
+      />
+
+      <SelfProfileModal
+        open={selfProfileOpen}
+        account={roleScope.matchedAccount}
+        session={db.session}
+        onClose={() => setSelfProfileOpen(false)}
+        onSaveAccount={upsertAccount}
+        onToast={showToast}
+      />
       <ToastContainer toasts={toasts} onDismiss={dismissToast} />
       <ConfirmModal state={confirmState} onClose={() => setConfirmState(null)} />
     </>

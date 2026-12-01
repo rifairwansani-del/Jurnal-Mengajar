@@ -37,10 +37,13 @@ import {
   PAPER_SIZE_CONFIG,
   drawPdfKopSurat,
   exportPreviewDomToWordDoc,
+  printPreviewDomExact,
   resolveActiveSigner,
   resolvePrincipalStampImage,
+  splitAttendanceColumnsIntoChunks,
 } from '../utils/exportHelpers';
 import {
+  collectAllAcademicYears,
   compareClassNames,
   compareStudentsByClassAndAbsent,
   DEFAULT_KOP_LINE_SPACING,
@@ -50,11 +53,16 @@ import {
   formatShortDateId,
   formatTeacherAssignmentsSummary,
   getAllTeacherClasses,
+  getPeriodScopedDatabase,
   getPrintFontCss,
+  getStudentsForClass,
+  getSubjectsAssignedToClassFromTeachers,
   getTeacherClassesForSubject,
   getTeacherSubjects,
   getTodayISO,
   imageUrlToPngWithMeta,
+  isNonTeachingSubjectLabel,
+  isSpecialClass,
   KOP_LINE_KEYS,
   makeGradeId,
   normalizeKopLineSpacing,
@@ -63,6 +71,11 @@ import {
   summarizeJournalRow,
 } from '../utils/portalHelpers';
 import { buildReportCharts, REPORT_CHART_OPTIONS } from '../utils/reportCharts';
+import {
+  loadUserPrintPreferences,
+  resolveUserRoleScope,
+  saveUserPrintPreferences,
+} from '../utils/rolePermissions';
 
 type ReportCategory = 'Mengajar' | 'Presensi' | 'Akademik' | 'Kesiswaan' | 'Pimpinan';
 
@@ -195,15 +208,40 @@ export function ReportsView({
   onUpdateSettings,
   onToast,
 }: ReportsViewProps) {
-  const { students, teachers, schedules, journals, grades, accounts, settings, session } = db;
+  const [reportAcademicYear, setReportAcademicYear] = useState<string>(
+    () => db.session.academicYear || db.settings.academicYear
+  );
+  const [reportSemester, setReportSemester] = useState<SemesterType>(
+    () => db.session.semester || db.settings.semester
+  );
+  const scopedReportDb = useMemo(
+    () => getPeriodScopedDatabase(db, reportAcademicYear, reportSemester),
+    [db, reportAcademicYear, reportSemester]
+  );
+  const { students, teachers, schedules, journals, grades, accounts, settings, session } =
+    scopedReportDb;
+  const roleScope = useMemo(() => resolveUserRoleScope(scopedReportDb), [scopedReportDb]);
+  const { caps } = roleScope;
+  const canSelectAnyTeacherOrSigner = caps.isAdmin || caps.isPrincipal;
+
+  const availableReportTypeOptions = useMemo(
+    () => REPORT_TYPE_OPTIONS.filter((o) => caps.allowedReportTypes.includes(o.id)),
+    [caps.allowedReportTypes]
+  );
 
   const classOptions = useMemo(() => {
     const set = new Set(settings.masterClasses);
+    Object.keys(settings.specialClassMemberships || {}).forEach((cls) => {
+      if (cls) set.add(cls);
+    });
     students.forEach((s) => {
       if (s.className) set.add(s.className);
     });
-    return Array.from(set).sort(compareClassNames);
-  }, [settings.masterClasses, students]);
+    const base = Array.from(set).sort(compareClassNames);
+    if (roleScope.allowedClasses === null) return base;
+    const allowedSet = new Set(roleScope.allowedClasses);
+    return base.filter((c) => allowedSet.has(c));
+  }, [settings.masterClasses, settings.specialClassMemberships, students, roleScope.allowedClasses]);
 
   const subjectOptions = useMemo(() => {
     const set = new Set(settings.masterSubjects);
@@ -216,56 +254,72 @@ export function ReportsView({
     grades.forEach((g) => {
       if (g.subject) set.add(g.subject);
     });
-    return Array.from(set);
-  }, [settings.masterSubjects, teachers, journals, grades]);
+    const base = Array.from(set);
+    if (roleScope.allowedSubjects === null) return base;
+    const allowedLower = new Set(roleScope.allowedSubjects.map((s) => s.toLowerCase()));
+    return base.filter((s) => allowedLower.has(s.toLowerCase()));
+  }, [settings.masterSubjects, teachers, journals, grades, roleScope.allowedSubjects]);
 
   const resolveSubjectsFromPrefs = (
-    prefs: ReportPrintPreferences | undefined,
+    prefs: Partial<ReportPrintPreferences> | undefined,
     allSubjects: string[]
   ): string[] => {
+    const allowedLower = new Set(allSubjects.map((s) => s.toLowerCase()));
     if (prefs?.selectedSubjects && prefs.selectedSubjects.length > 0) {
-      return prefs.selectedSubjects;
+      const filtered = prefs.selectedSubjects.filter((s) => allowedLower.has(s.toLowerCase()));
+      if (filtered.length > 0) return filtered;
     }
     if (prefs?.subjectFilter && prefs.subjectFilter !== 'ALL') {
-      return [prefs.subjectFilter];
+      if (allowedLower.has(prefs.subjectFilter.toLowerCase())) {
+        return [prefs.subjectFilter];
+      }
     }
     return allSubjects;
   };
 
-  const savedPrefs = settings.reportPrintPreferences;
+  const savedPrefs: ReportPrintPreferences = useMemo(() => {
+    if (caps.isAdmin) return settings.reportPrintPreferences;
+    const local = loadUserPrintPreferences(session.email);
+    return {
+      ...settings.reportPrintPreferences,
+      ...(local || {}),
+    };
+  }, [caps.isAdmin, settings.reportPrintPreferences, session.email]);
 
-  // Filters & Print Preferences (initialized from persisted settings)
-  const [selectedReportTypes, setSelectedReportTypes] = useState<ReportSectionId[]>(() =>
-    savedPrefs?.selectedReportTypes && savedPrefs.selectedReportTypes.length > 0
-      ? savedPrefs.selectedReportTypes
-      : ['journal']
-  );
+  // Filters & Print Preferences (initialized from persisted settings or user-local prefs)
+  const [selectedReportTypes, setSelectedReportTypes] = useState<ReportSectionId[]>(() => {
+    const allowedSet = new Set(caps.allowedReportTypes);
+    const filtered = (savedPrefs?.selectedReportTypes || []).filter((id) => allowedSet.has(id));
+    if (filtered.length > 0) return filtered;
+    return [caps.allowedReportTypes[0] || 'journal'];
+  });
   const [selectedChartTypes, setSelectedChartTypes] = useState<ReportChartId[]>(() =>
     savedPrefs?.selectedChartTypes && savedPrefs.selectedChartTypes.length > 0
       ? savedPrefs.selectedChartTypes
       : REPORT_CHART_OPTIONS.map((c) => c.id)
   );
-  const [selectedClasses, setSelectedClasses] = useState<string[]>(() =>
-    savedPrefs?.selectedClasses && savedPrefs.selectedClasses.length > 0
-      ? [...savedPrefs.selectedClasses].sort(compareClassNames)
-      : classOptions
-  );
+  const [selectedClasses, setSelectedClasses] = useState<string[]>(() => {
+    const allowedSet = new Set(classOptions);
+    const savedValid = (savedPrefs?.selectedClasses || []).filter((c) => allowedSet.has(c));
+    return savedValid.length > 0
+      ? [...savedValid].sort(compareClassNames)
+      : classOptions;
+  });
   const [selectedSubjects, setSelectedSubjects] = useState<string[]>(() =>
     resolveSubjectsFromPrefs(savedPrefs, subjectOptions)
   );
+  const [autoSubjectFromTeachers, setAutoSubjectFromTeachers] = useState<boolean>(true);
   const [startDate, setStartDate] = useState<string>(() => savedPrefs?.startDate || '');
   const [endDate, setEndDate] = useState<string>(() => savedPrefs?.endDate || '');
-  const [reportAcademicYear, setReportAcademicYear] = useState<string>(
-    () => session.academicYear || settings.academicYear
+  const [signerAccountId, setSignerAccountId] = useState<string>(() =>
+    canSelectAnyTeacherOrSigner
+      ? savedPrefs?.signerAccountId ?? ''
+      : roleScope.matchedAccount?.id ?? savedPrefs?.signerAccountId ?? '__AUTO__'
   );
-  const [reportSemester, setReportSemester] = useState<SemesterType>(
-    () => session.semester || settings.semester
-  );
-  const [signerAccountId, setSignerAccountId] = useState<string>(
-    () => savedPrefs?.signerAccountId ?? ''
-  );
-  const [selectedTeacherId, setSelectedTeacherId] = useState<string>(
-    () => savedPrefs?.selectedTeacherId ?? ''
+  const [selectedTeacherId, setSelectedTeacherId] = useState<string>(() =>
+    canSelectAnyTeacherOrSigner
+      ? savedPrefs?.selectedTeacherId ?? ''
+      : roleScope.matchedTeacher?.id ?? ''
   );
 
   const activeTeacher = useMemo(
@@ -273,26 +327,104 @@ export function ReportsView({
     [teachers, selectedTeacherId]
   );
 
-  const reportYearOptions = useMemo(() => {
-    const set = new Set(settings.masterAcademicYears);
-    if (session.academicYear) set.add(session.academicYear);
-    if (settings.academicYear) set.add(settings.academicYear);
-    journals.forEach((j) => {
-      if (j.academicYear) set.add(j.academicYear);
+  useEffect(() => {
+    const allowedSet = new Set(caps.allowedReportTypes);
+    setSelectedReportTypes((prev) => {
+      const filtered = prev.filter((id) => allowedSet.has(id));
+      if (filtered.length === prev.length && filtered.length > 0) return prev;
+      return filtered.length > 0 ? filtered : [caps.allowedReportTypes[0] || 'journal'];
     });
-    grades.forEach((g) => {
-      if (g.academicYear) set.add(g.academicYear);
-    });
-    schedules.forEach((sc) => {
-      if (sc.academicYear) set.add(sc.academicYear);
-    });
-    return Array.from(set).filter(Boolean).sort();
-  }, [settings.masterAcademicYears, settings.academicYear, session.academicYear, journals, grades, schedules]);
+  }, [caps.allowedReportTypes]);
+
+  useEffect(() => {
+    if (!canSelectAnyTeacherOrSigner) {
+      const ownTeacherId = roleScope.matchedTeacher?.id || '';
+      if (selectedTeacherId !== ownTeacherId) {
+        setSelectedTeacherId(ownTeacherId);
+      }
+      const ownAccId = roleScope.matchedAccount?.id || '';
+      if (signerAccountId && signerAccountId !== '__AUTO__' && signerAccountId !== ownAccId) {
+        setSignerAccountId(ownAccId || '__AUTO__');
+      }
+    } else if (selectedTeacherId && !teachers.some((t) => t.id === selectedTeacherId)) {
+      setSelectedTeacherId('');
+    }
+  }, [
+    canSelectAnyTeacherOrSigner,
+    roleScope.matchedTeacher?.id,
+    roleScope.matchedAccount?.id,
+    selectedTeacherId,
+    signerAccountId,
+    teachers,
+  ]);
+
+  const autoMatchedGuruOnceRef = useRef(false);
+  useEffect(() => {
+    if (autoMatchedGuruOnceRef.current) return;
+    if (selectedTeacherId || savedPrefs?.selectedTeacherId || draftTeacherPrint) {
+      autoMatchedGuruOnceRef.current = true;
+      return;
+    }
+    const isTeachingRole =
+      caps.isGuruMapel || caps.isWaliKelas || caps.isGuruBk;
+    if (!isTeachingRole || teachers.length === 0) return;
+    const matched = roleScope.matchedTeacher;
+    autoMatchedGuruOnceRef.current = true;
+    if (matched) {
+      const tSubjects = getTeacherSubjects(matched).filter((s) =>
+        subjectOptions.some((opt) => opt.toLowerCase() === s.toLowerCase())
+      );
+      const clsSet = new Set(classOptions);
+      const tClasses = getAllTeacherClasses(matched)
+        .filter((c) => clsSet.has(c))
+        .sort(compareClassNames);
+      setSelectedTeacherId(matched.id);
+      if (tSubjects.length > 0) setSelectedSubjects(tSubjects);
+      if (tClasses.length > 0) setSelectedClasses(tClasses);
+    }
+  }, [
+    selectedTeacherId,
+    savedPrefs?.selectedTeacherId,
+    draftTeacherPrint,
+    caps.isGuruMapel,
+    caps.isWaliKelas,
+    caps.isGuruBk,
+    roleScope.matchedTeacher,
+    teachers,
+    subjectOptions,
+    classOptions,
+  ]);
+
+  const reportYearOptions = useMemo(() => collectAllAcademicYears(db), [db]);
 
   useEffect(() => {
     if (session.academicYear) setReportAcademicYear(session.academicYear);
     if (session.semester) setReportSemester(session.semester);
   }, [session.academicYear, session.semester]);
+
+  const prevReportPeriodKeyRef = useRef(`${reportAcademicYear}__${reportSemester}`);
+  useEffect(() => {
+    const nextKey = `${reportAcademicYear}__${reportSemester}`;
+    if (prevReportPeriodKeyRef.current === nextKey) return;
+    prevReportPeriodKeyRef.current = nextKey;
+    const matchedTeacher = selectedTeacherId
+      ? teachers.find((t) => t.id === selectedTeacherId)
+      : roleScope.matchedTeacher;
+    if (matchedTeacher) {
+      const clsSet = new Set(classOptions);
+      const tClasses = getAllTeacherClasses(matchedTeacher)
+        .filter((c) => clsSet.has(c))
+        .sort(compareClassNames);
+      const tSubjects = getTeacherSubjects(matchedTeacher).filter((s) =>
+        subjectOptions.some((opt) => opt.toLowerCase() === s.toLowerCase())
+      );
+      setSelectedClasses(tClasses.length > 0 ? tClasses : classOptions);
+      setSelectedSubjects(tSubjects.length > 0 ? tSubjects : subjectOptions);
+    } else {
+      setSelectedClasses(classOptions);
+      setSelectedSubjects(subjectOptions);
+    }
+  }, [reportAcademicYear, reportSemester, classOptions, subjectOptions, teachers, selectedTeacherId, roleScope.matchedTeacher]);
 
   // Multi-select dropdown states
   const [reportDropdownOpen, setReportDropdownOpen] = useState(false);
@@ -316,12 +448,54 @@ export function ReportsView({
   const [orientation, setOrientation] = useState<PaperOrientation>(
     () => savedPrefs?.orientation || 'landscape'
   );
+  const [sheetOrientations, setSheetOrientations] = useState<Record<string, PaperOrientation>>(
+    () => ({ ...(savedPrefs?.sheetOrientations || {}) })
+  );
   const [paperSize, setPaperSize] = useState<PaperSizeId | ''>(() => savedPrefs?.paperSize || 'A4');
   const [fontFamily, setFontFamily] = useState<PrintFontFamily | ''>(
     () => savedPrefs?.fontFamily || 'Times New Roman'
   );
   const effectivePaperSize: PaperSizeId = paperSize || 'A4';
   const effectiveFontFamily: PrintFontFamily = fontFamily || 'Times New Roman';
+
+  const serializeSheetOrientations = (
+    rec: Record<string, PaperOrientation> | undefined,
+    baseOrient: PaperOrientation
+  ) => {
+    if (!rec) return '{}';
+    const entries = Object.entries(rec)
+      .filter(([, v]) => (v === 'portrait' || v === 'landscape') && v !== baseOrient)
+      .sort(([a], [b]) => a.localeCompare(b));
+    return JSON.stringify(Object.fromEntries(entries));
+  };
+
+  const getSheetOrientation = (sheetKey: string): PaperOrientation =>
+    sheetOrientations[sheetKey] || orientation;
+
+  const setSingleSheetOrientation = (sheetKey: string, next: PaperOrientation) => {
+    setSheetOrientations((prev) => {
+      if (next === orientation) {
+        if (!(sheetKey in prev)) return prev;
+        const copy = { ...prev };
+        delete copy[sheetKey];
+        return copy;
+      }
+      return { ...prev, [sheetKey]: next };
+    });
+  };
+
+  const resetSingleSheetOrientation = (sheetKey: string) => {
+    setSheetOrientations((prev) => {
+      if (!(sheetKey in prev)) return prev;
+      const copy = { ...prev };
+      delete copy[sheetKey];
+      return copy;
+    });
+  };
+
+  const resetAllSheetOrientations = () => {
+    setSheetOrientations({});
+  };
   const [sigPos, setSigPos] = useState<SignaturePositionSettings>(
     () => settings.signaturePosition
   );
@@ -444,6 +618,12 @@ export function ReportsView({
       setShowSignatureImage(nextPrefs.showSignatureImage);
     }
     if (orientation === prevPrefs.orientation) setOrientation(nextPrefs.orientation);
+    if (
+      serializeSheetOrientations(sheetOrientations, orientation) ===
+      serializeSheetOrientations(prevPrefs.sheetOrientations, prevPrefs.orientation)
+    ) {
+      setSheetOrientations({ ...(nextPrefs.sheetOrientations || {}) });
+    }
     if (paperSize === prevPrefs.paperSize) setPaperSize(nextPrefs.paperSize);
     if (fontFamily === prevPrefs.fontFamily) setFontFamily(nextPrefs.fontFamily);
     if (JSON.stringify(sigPos) === JSON.stringify(prev.signaturePosition)) {
@@ -481,6 +661,7 @@ export function ReportsView({
     showTtdGuru,
     showSignatureImage,
     orientation,
+    sheetOrientations,
     paperSize,
     fontFamily,
     sigPos,
@@ -545,6 +726,7 @@ export function ReportsView({
   };
 
   const applyTeacherPrintPreset = (teacherId: string, announce = true) => {
+    setAutoSubjectFromTeachers(true);
     if (!teacherId) {
       setSelectedTeacherId('');
       setSelectedClasses(classOptions);
@@ -553,7 +735,7 @@ export function ReportsView({
         setSignerAccountId('');
       }
       if (announce) {
-        onToast('info', 'Filter guru direset ke semua kelas dan mata pelajaran.');
+        onToast('info', 'Filter guru direset; mata pelajaran tetap otomatis mengikuti Data Guru per kelas.');
       }
       return;
     }
@@ -584,15 +766,30 @@ export function ReportsView({
     onClearDraftTeacherPrint?.();
   }, [draftTeacherPrint]);
 
+  const teacherAssignmentOutOfSync = useMemo(() => {
+    if (!activeTeacher) return false;
+    const tSubjs = getTeacherSubjects(activeTeacher);
+    const tCls = getAllTeacherClasses(activeTeacher).sort(compareClassNames);
+    const expectedSubjs = tSubjs.length > 0 ? tSubjs : subjectOptions;
+    const expectedCls = tCls.length > 0 ? tCls : classOptions;
+    const sameSubjs =
+      expectedSubjs.length === selectedSubjects.length &&
+      expectedSubjs.every((s) => selectedSubjects.includes(s));
+    const sameCls =
+      expectedCls.length === selectedClasses.length &&
+      expectedCls.every((c) => selectedClasses.includes(c));
+    return !sameSubjs || !sameCls;
+  }, [activeTeacher, selectedSubjects, selectedClasses, subjectOptions, classOptions]);
+
   const activeSigner = useMemo(() => {
     if (signerAccountId && signerAccountId !== '__AUTO__') {
-      return resolveActiveSigner(db, signerAccountId);
+      return resolveActiveSigner(scopedReportDb, signerAccountId);
     }
-    const resolved = resolveActiveSigner(db, undefined);
+    const resolved = resolveActiveSigner(scopedReportDb, undefined);
     if (activeTeacher) {
       const matchedAcc = findAccountForTeacher(activeTeacher);
       if (matchedAcc) {
-        return resolveActiveSigner(db, matchedAcc.id);
+        return resolveActiveSigner(scopedReportDb, matchedAcc.id);
       }
       return {
         ...resolved,
@@ -606,7 +803,7 @@ export function ReportsView({
       };
     }
     return resolved;
-  }, [db, signerAccountId, activeTeacher, accounts]);
+  }, [scopedReportDb, signerAccountId, activeTeacher, accounts]);
 
   const updateSigPos = (patch: Partial<SignaturePositionSettings>) => {
     setSigPos((prev) => ({
@@ -616,11 +813,13 @@ export function ReportsView({
   };
 
   const hasUnsavedChanges = useMemo(() => {
-    const prefs = settings.reportPrintPreferences;
+    const prefs = savedPrefs;
     const savedSig = settings.signaturePosition;
+    const allowedReportSet = new Set(caps.allowedReportTypes);
+    const savedReportTypes = (prefs.selectedReportTypes || []).filter((r) => allowedReportSet.has(r));
     const reportTypesChanged =
-      selectedReportTypes.length !== prefs.selectedReportTypes.length ||
-      selectedReportTypes.some((r, i) => r !== prefs.selectedReportTypes[i]);
+      selectedReportTypes.length !== savedReportTypes.length ||
+      selectedReportTypes.some((r, i) => r !== savedReportTypes[i]);
     const savedCharts =
       prefs.selectedChartTypes && prefs.selectedChartTypes.length > 0
         ? prefs.selectedChartTypes
@@ -628,17 +827,20 @@ export function ReportsView({
     const chartTypesChanged =
       selectedChartTypes.length !== savedCharts.length ||
       selectedChartTypes.some((c, i) => c !== savedCharts[i]);
+    const allowedClassSet = new Set(classOptions);
+    const savedValidClasses = (prefs.selectedClasses || []).filter((c) => allowedClassSet.has(c));
     const savedClasses =
-      prefs.selectedClasses && prefs.selectedClasses.length > 0
-        ? [...prefs.selectedClasses].sort(compareClassNames)
+      savedValidClasses.length > 0
+        ? [...savedValidClasses].sort(compareClassNames)
         : classOptions;
     const classesChanged =
       selectedClasses.length !== savedClasses.length ||
       selectedClasses.some((c, i) => c !== savedClasses[i]);
     const savedSubjects = resolveSubjectsFromPrefs(prefs, subjectOptions);
     const subjectsChanged =
-      selectedSubjects.length !== savedSubjects.length ||
-      selectedSubjects.some((s, i) => s !== savedSubjects[i]);
+      !autoSubjectFromTeachers &&
+      (selectedSubjects.length !== savedSubjects.length ||
+        selectedSubjects.some((s, i) => s !== savedSubjects[i]));
     const prefsChanged =
       reportTypesChanged ||
       chartTypesChanged ||
@@ -653,8 +855,13 @@ export function ReportsView({
       showTtdGuru !== prefs.showTtdGuru ||
       showSignatureImage !== prefs.showSignatureImage ||
       orientation !== prefs.orientation ||
+      serializeSheetOrientations(sheetOrientations, orientation) !==
+        serializeSheetOrientations(prefs.sheetOrientations, prefs.orientation) ||
       paperSize !== prefs.paperSize ||
       fontFamily !== prefs.fontFamily;
+    if (!caps.isAdmin) {
+      return prefsChanged;
+    }
     const sigChanged =
       sigPos.preset !== savedSig.preset ||
       sigPos.principalX !== savedSig.principalX ||
@@ -683,7 +890,9 @@ export function ReportsView({
       kopLineSpacing !== savedKopLineSpacing;
     return prefsChanged || sigChanged || kopChanged;
   }, [
-    settings.reportPrintPreferences,
+    savedPrefs,
+    caps.isAdmin,
+    caps.allowedReportTypes,
     settings.signaturePosition,
     settings.kopSurat.logoLeftSize,
     settings.kopSurat.logoRightSize,
@@ -694,6 +903,7 @@ export function ReportsView({
     selectedChartTypes,
     selectedClasses,
     selectedSubjects,
+    autoSubjectFromTeachers,
     startDate,
     endDate,
     signerAccountId,
@@ -703,6 +913,7 @@ export function ReportsView({
     showTtdGuru,
     showSignatureImage,
     orientation,
+    sheetOrientations,
     paperSize,
     fontFamily,
     sigPos,
@@ -724,6 +935,47 @@ export function ReportsView({
       onToast('error', 'Pilih Posisi Blok Pengesahan terlebih dahulu.');
       return;
     }
+
+    const cleanSheetOrientations: Record<string, PaperOrientation> = {};
+    Object.entries(sheetOrientations).forEach(([k, v]) => {
+      if ((v === 'portrait' || v === 'landscape') && v !== orientation) {
+        cleanSheetOrientations[k] = v;
+      }
+    });
+
+    const nextPrintPrefs: ReportPrintPreferences = {
+      ...savedPrefs,
+      selectedReportTypes,
+      selectedChartTypes,
+      selectedClasses,
+      selectedSubjects: autoSubjectFromTeachers ? [] : selectedSubjects,
+      subjectFilter:
+        !autoSubjectFromTeachers && selectedSubjects.length === 1
+          ? selectedSubjects[0]
+          : 'ALL',
+      startDate,
+      endDate,
+      signerAccountId: signerAccountId === '__AUTO__' ? '' : signerAccountId,
+      selectedTeacherId,
+      showKop,
+      showTtdKepsek,
+      showTtdGuru,
+      showSignatureImage,
+      orientation,
+      sheetOrientations: cleanSheetOrientations,
+      paperSize,
+      fontFamily,
+    };
+
+    if (!caps.isAdmin) {
+      saveUserPrintPreferences(session.email, nextPrintPrefs);
+      onToast(
+        'success',
+        'Pengaturan cetak pribadi Anda berhasil disimpan di perangkat ini (tanpa mengubah pengaturan global sekolah).'
+      );
+      return;
+    }
+
     const safeLeftSize = Math.max(28, Math.min(150, kopLeftSize));
     const safeRightSize = Math.max(28, Math.min(150, kopRightSize));
     const safeLineSpacing = normalizeKopLineSpacing(kopLineSpacing);
@@ -736,50 +988,52 @@ export function ReportsView({
         lineSpacing: safeLineSpacing,
       },
       signaturePosition: sigPos,
-      reportPrintPreferences: {
-        ...prev.reportPrintPreferences,
-        selectedReportTypes,
-        selectedChartTypes,
-        selectedClasses,
-        selectedSubjects,
-        subjectFilter: selectedSubjects.length === 1 ? selectedSubjects[0] : 'ALL',
-        startDate,
-        endDate,
-        signerAccountId: signerAccountId === '__AUTO__' ? '' : signerAccountId,
-        selectedTeacherId,
-        showKop,
-        showTtdKepsek,
-        showTtdGuru,
-        showSignatureImage,
-        orientation,
-        paperSize,
-        fontFamily,
-      },
+      reportPrintPreferences: nextPrintPrefs,
     }));
     onToast('success', 'Pengaturan cetak laporan resmi berhasil disimpan permanen.');
   };
 
   const handleRevertToSaved = () => {
-    const prefs = settings.reportPrintPreferences;
+    const prefs = savedPrefs;
+    const allowedSet = new Set(caps.allowedReportTypes);
+    const savedTypes = prefs.selectedReportTypes.filter((id) => allowedSet.has(id));
     setSelectedReportTypes(
-      prefs.selectedReportTypes.length > 0 ? prefs.selectedReportTypes : ['journal']
+      savedTypes.length > 0 ? savedTypes : [caps.allowedReportTypes[0] || 'journal']
     );
     setSelectedChartTypes(
       prefs.selectedChartTypes && prefs.selectedChartTypes.length > 0
         ? prefs.selectedChartTypes
         : REPORT_CHART_OPTIONS.map((c) => c.id)
     );
-    setSelectedClasses(prefs.selectedClasses.length > 0 ? prefs.selectedClasses : classOptions);
+    const allowedClassSet = new Set(classOptions);
+    const savedClasses = prefs.selectedClasses.filter((c) => allowedClassSet.has(c));
+    setSelectedClasses(savedClasses.length > 0 ? savedClasses : classOptions);
     setSelectedSubjects(resolveSubjectsFromPrefs(prefs, subjectOptions));
+    setAutoSubjectFromTeachers(
+      !(
+        prefs.selectedSubjects &&
+        prefs.selectedSubjects.length > 0 &&
+        prefs.selectedSubjects.length < subjectOptions.length
+      )
+    );
     setStartDate(prefs.startDate);
     setEndDate(prefs.endDate);
-    setSignerAccountId(prefs.signerAccountId);
-    setSelectedTeacherId(prefs.selectedTeacherId ?? '');
+    setSignerAccountId(
+      canSelectAnyTeacherOrSigner
+        ? prefs.signerAccountId
+        : roleScope.matchedAccount?.id || prefs.signerAccountId || '__AUTO__'
+    );
+    setSelectedTeacherId(
+      canSelectAnyTeacherOrSigner
+        ? prefs.selectedTeacherId ?? ''
+        : roleScope.matchedTeacher?.id || ''
+    );
     setShowKop(prefs.showKop);
     setShowTtdKepsek(prefs.showTtdKepsek);
     setShowTtdGuru(prefs.showTtdGuru);
     setShowSignatureImage(prefs.showSignatureImage);
     setOrientation(prefs.orientation);
+    setSheetOrientations({ ...(prefs.sheetOrientations || {}) });
     setPaperSize(prefs.paperSize);
     setFontFamily(prefs.fontFamily);
     setSigPos(settings.signaturePosition);
@@ -863,7 +1117,15 @@ export function ReportsView({
       document.head.appendChild(styleEl);
     }
     const cfg = PAPER_SIZE_CONFIG[effectivePaperSize];
-    styleEl.textContent = `@media print { @page { size: ${cfg.cssPageSize} ${orientation}; margin: 12mm; } }`;
+    styleEl.textContent = `
+      @media print {
+        @page { size: ${cfg.cssPageSize} ${orientation}; margin: 12mm; }
+        @page page_portrait { size: ${cfg.cssPageSize} portrait; margin: 12mm; }
+        @page page_landscape { size: ${cfg.cssPageSize} landscape; margin: 12mm; }
+        [data-report-sheet="true"][data-orientation="portrait"] { page: page_portrait; }
+        [data-report-sheet="true"][data-orientation="landscape"] { page: page_landscape; }
+      }
+    `;
   }, [orientation, effectivePaperSize]);
 
   // Free drag handler inside signature zone (always active even from preset layout)
@@ -1057,6 +1319,7 @@ export function ReportsView({
   };
 
   const toggleSubjectSelection = (subj: string) => {
+    setAutoSubjectFromTeachers(false);
     setSelectedSubjects((prev) => {
       const nextSet = new Set(prev);
       if (nextSet.has(subj)) {
@@ -1071,6 +1334,7 @@ export function ReportsView({
   };
 
   const toggleReportTypeSelection = (id: ReportSectionId) => {
+    if (!caps.allowedReportTypes.includes(id)) return;
     setSelectedReportTypes((prev) => {
       const nextSet = new Set(prev);
       if (nextSet.has(id)) {
@@ -1078,7 +1342,7 @@ export function ReportsView({
       } else {
         nextSet.add(id);
       }
-      return REPORT_TYPE_OPTIONS.map((o) => o.id).filter((optId) => nextSet.has(optId));
+      return availableReportTypeOptions.map((o) => o.id).filter((optId) => nextSet.has(optId));
     });
   };
 
@@ -1094,6 +1358,38 @@ export function ReportsView({
     });
   };
 
+  const getAutoSubjectsForClass = (cls: string): string[] => {
+    const fromTeachers = getSubjectsAssignedToClassFromTeachers(teachers, cls, activeTeacher);
+    if (fromTeachers.length > 0) return fromTeachers;
+
+    const fromSchedules = Array.from(
+      new Set(
+        schedules
+          .filter(
+            (sc) =>
+              sc.academicYear === reportAcademicYear &&
+              sc.semester === reportSemester &&
+              sc.className.trim().toLowerCase() === cls.trim().toLowerCase() &&
+              (!activeTeacher ||
+                sc.teacherName.trim().toLowerCase() === activeTeacher.name.trim().toLowerCase()) &&
+              !isNonTeachingSubjectLabel(sc.subject)
+          )
+          .map((sc) => sc.subject.trim())
+          .filter(Boolean)
+      )
+    );
+    if (fromSchedules.length > 0) return fromSchedules;
+
+    if (activeTeacher) {
+      const tSubjs = getTeacherSubjects(activeTeacher).filter(
+        (s) => !isNonTeachingSubjectLabel(s)
+      );
+      if (tSubjs.length > 0) return tSubjs;
+    }
+
+    return selectedSubjects.length > 0 ? selectedSubjects : subjectOptions;
+  };
+
   const filteredJournals = useMemo(() => {
     const clsSet = new Set(selectedClasses);
     const subjSet = new Set(selectedSubjects);
@@ -1103,7 +1399,17 @@ export function ReportsView({
           return false;
         }
         if (!clsSet.has(j.className)) return false;
-        if (!subjSet.has(j.subject)) return false;
+        if (autoSubjectFromTeachers) {
+          const classSubjs = getAutoSubjectsForClass(j.className);
+          if (
+            classSubjs.length > 0 &&
+            !classSubjs.some((s) => s.toLowerCase() === j.subject.toLowerCase())
+          ) {
+            return false;
+          }
+        } else if (!subjSet.has(j.subject)) {
+          return false;
+        }
         if (activeTeacher) {
           const assignedClasses = getTeacherClassesForSubject(activeTeacher, j.subject);
           if (assignedClasses.length > 0 && !assignedClasses.includes(j.className)) {
@@ -1123,6 +1429,9 @@ export function ReportsView({
     reportSemester,
     selectedClasses,
     selectedSubjects,
+    autoSubjectFromTeachers,
+    teachers,
+    schedules,
     activeTeacher,
     startDate,
     endDate,
@@ -1133,6 +1442,9 @@ export function ReportsView({
   }, [selectedSubjects]);
 
   const getSubjectsForClassSheet = (cls: string): string[] => {
+    if (autoSubjectFromTeachers) {
+      return getAutoSubjectsForClass(cls);
+    }
     if (!activeTeacher) return activeGradeSubjects;
     return activeGradeSubjects.filter((subj) => {
       const assignedClasses = getTeacherClassesForSubject(activeTeacher, subj);
@@ -1140,30 +1452,76 @@ export function ReportsView({
     });
   };
 
-  const getAttendanceBlockForClass = (cls: string) => {
+  const findPeriodGrade = (cls: string, subj: string, ex: string, studentId: string) => {
+    const id = makeGradeId(reportAcademicYear, reportSemester, cls, subj, ex, studentId);
+    return (
+      grades.find((g) => g.id === id) ||
+      grades.find(
+        (g) =>
+          g.academicYear === reportAcademicYear &&
+          g.semester === reportSemester &&
+          g.className === cls &&
+          g.subject === subj &&
+          g.examType === ex &&
+          g.studentId === studentId
+      )
+    );
+  };
+
+  const getJournalsForClassAndSubject = (cls: string, subj?: string | null) => {
+    const subjLower = subj ? subj.trim().toLowerCase() : null;
+    return filteredJournals.filter(
+      (j) =>
+        j.className === cls &&
+        (!subjLower || j.subject.trim().toLowerCase() === subjLower)
+    );
+  };
+
+  const getAttendanceBlockForClass = (cls: string, subj?: string | null) => {
+    const classJournals = getJournalsForClassAndSubject(cls, subj);
+    const recordedStudentIds = new Set<string>();
+    classJournals.forEach((j) => {
+      Object.keys(j.attendance || {}).forEach((sid) => recordedStudentIds.add(sid));
+    });
+    const memberIds = new Set(
+      getStudentsForClass(students, cls, settings.specialClassMemberships).map((s) => s.id)
+    );
     const classStudents = students
-      .filter((s) => s.className === cls)
+      .filter((s) => memberIds.has(s.id) || recordedStudentIds.has(s.id))
       .sort(compareStudentsByClassAndAbsent);
-    const classJournals = filteredJournals.filter((j) => j.className === cls);
     return { classStudents, classJournals };
   };
 
   const getGradeBlockForClassAndSubject = (cls: string, subj: string) => {
+    const historicalIds = new Set(
+      grades
+        .filter(
+          (g) =>
+            g.academicYear === reportAcademicYear &&
+            g.semester === reportSemester &&
+            g.className === cls &&
+            g.subject === subj
+        )
+        .map((g) => g.studentId)
+    );
+    const memberIds = new Set(
+      getStudentsForClass(students, cls, settings.specialClassMemberships).map((s) => s.id)
+    );
     const classStudents = students
-      .filter((s) => s.className === cls)
+      .filter((s) => memberIds.has(s.id) || historicalIds.has(s.id))
       .sort(compareStudentsByClassAndAbsent);
     const rows = classStudents.map((st, idx) => {
       const scores: Record<string, number | null> = {};
       const nums: number[] = [];
       settings.masterExamTypes.forEach((ex) => {
-        const id = makeGradeId(reportAcademicYear, reportSemester, cls, subj, ex, st.id);
-        const found = grades.find((g) => g.id === id);
+        const found = findPeriodGrade(cls, subj, ex, st.id);
         const val = found ? found.score : null;
         scores[ex] = val;
         if (val !== null) nums.push(val);
       });
       const avg = nums.length > 0 ? nums.reduce((a, b) => a + b, 0) / nums.length : null;
       return {
+        studentId: st.id,
         no: idx + 1,
         nis: st.nis,
         nisn: st.nisn || '-',
@@ -1177,8 +1535,8 @@ export function ReportsView({
   };
 
   // 3. Monthly Attendance Aggregator
-  const getMonthlyAttendanceForClass = (cls: string) => {
-    const { classStudents, classJournals } = getAttendanceBlockForClass(cls);
+  const getMonthlyAttendanceForClass = (cls: string, subj?: string | null) => {
+    const { classStudents, classJournals } = getAttendanceBlockForClass(cls, subj);
     const months = Array.from(
       new Set(classJournals.map((j) => j.date.slice(0, 7)).filter(Boolean))
     ).sort();
@@ -1221,8 +1579,8 @@ export function ReportsView({
     return { months, rows, classJournals, classAvgPct };
   };
 
-  // 4. Monitoring S/I/A/D (Summary + Chronology)
-  const monitoringAbsenceData = useMemo(() => {
+  // 4. Monitoring S/I/A/D (Summary + Chronology per class & subject)
+  const getMonitoringAbsenceForClass = (cls: string, subj?: string | null) => {
     const studentLookup = new Map(students.map((s) => [s.id, s]));
     const summaryMap = new Map<
       string,
@@ -1248,7 +1606,7 @@ export function ReportsView({
       note: string;
     }[] = [];
 
-    filteredJournals.forEach((j) => {
+    getJournalsForClassAndSubject(cls, subj).forEach((j) => {
       Object.entries(j.attendance).forEach(([studentId, rec]) => {
         if (!rec || rec.status === 'H') return;
         const st = studentLookup.get(studentId);
@@ -1269,7 +1627,7 @@ export function ReportsView({
           studentId,
           nis: st.nis,
           name: st.name,
-          className: st.className,
+          className: j.className,
           S: 0,
           I: 0,
           A: 0,
@@ -1298,12 +1656,7 @@ export function ReportsView({
     );
 
     return { summary, chronology };
-  }, [filteredJournals, students]);
-
-  const getMonitoringAbsenceForClass = (cls: string) => ({
-    summary: monitoringAbsenceData.summary.filter((it) => it.className === cls),
-    chronology: monitoringAbsenceData.chronology.filter((c) => c.className === cls),
-  });
+  };
 
   // 6. Ketuntasan & Remedial (< KKM 75)
   const getRemedialDataForClassAndSubject = (cls: string, subj: string) => {
@@ -1353,11 +1706,31 @@ export function ReportsView({
 
   // 7. Leger Gabungan Kelas (Cross-Subject & Ranking)
   const getCombinedLegerForClass = (cls: string) => {
+    const historicalIds = new Set(
+      grades
+        .filter(
+          (g) =>
+            g.academicYear === reportAcademicYear &&
+            g.semester === reportSemester &&
+            g.className === cls
+        )
+        .map((g) => g.studentId)
+    );
+    const memberIds = new Set(
+      getStudentsForClass(students, cls, settings.specialClassMemberships).map((s) => s.id)
+    );
     const classStudents = students
-      .filter((s) => s.className === cls)
+      .filter((s) => memberIds.has(s.id) || historicalIds.has(s.id))
       .sort(compareStudentsByClassAndAbsent);
 
-    const subjectsWithData = settings.masterSubjects.filter((subj) =>
+    const classAutoSubjects = getSubjectsForClassSheet(cls);
+    const candidateSubjects = Array.from(
+      new Set([
+        ...classAutoSubjects,
+        ...(!activeTeacher ? settings.masterSubjects : []),
+      ])
+    );
+    const subjectsWithData = candidateSubjects.filter((subj) =>
       grades.some(
         (g) =>
           g.academicYear === reportAcademicYear &&
@@ -1368,7 +1741,11 @@ export function ReportsView({
       )
     );
     const subjects =
-      subjectsWithData.length > 0 ? subjectsWithData : settings.masterSubjects.slice(0, 5);
+      subjectsWithData.length > 0
+        ? subjectsWithData
+        : classAutoSubjects.length > 0
+        ? classAutoSubjects
+        : settings.masterSubjects.slice(0, 5);
 
     const rawRows = classStudents.map((st) => {
       const subjAvgs: Record<string, number | null> = {};
@@ -1376,8 +1753,7 @@ export function ReportsView({
       subjects.forEach((subj) => {
         const nums: number[] = [];
         settings.masterExamTypes.forEach((ex) => {
-          const id = makeGradeId(reportAcademicYear, reportSemester, cls, subj, ex, st.id);
-          const found = grades.find((g) => g.id === id);
+          const found = findPeriodGrade(cls, subj, ex, st.id);
           if (found && found.score !== null) nums.push(found.score);
         });
         const sAvg = nums.length > 0 ? nums.reduce((a, b) => a + b, 0) / nums.length : null;
@@ -1420,12 +1796,10 @@ export function ReportsView({
   };
 
   // 8. Daftar Peserta Didik (Kesiswaan)
-  const studentRosterRows = useMemo(() => {
-    const clsSet = new Set(selectedClasses);
-    return students
-      .filter((s) => clsSet.has(s.className))
-      .sort(compareStudentsByClassAndAbsent);
-  }, [students, selectedClasses]);
+  const getRosterStudentsForClass = (cls: string) =>
+    getStudentsForClass(students, cls, settings.specialClassMemberships).sort(
+      compareStudentsByClassAndAbsent
+    );
 
   // 9. Aktivitas & Penilaian Guru (Pimpinan)
   const teacherActivityData = useMemo(() => {
@@ -1574,8 +1948,11 @@ export function ReportsView({
   ]);
 
   const orderedSelectedReportTypes = useMemo(
-    () => REPORT_TYPE_OPTIONS.map((o) => o.id).filter((id) => selectedReportTypes.includes(id)),
-    [selectedReportTypes]
+    () =>
+      availableReportTypeOptions
+        .map((o) => o.id)
+        .filter((id) => selectedReportTypes.includes(id)),
+    [availableReportTypeOptions, selectedReportTypes]
   );
 
   const orderedSelectedClasses = useMemo(
@@ -1585,32 +1962,70 @@ export function ReportsView({
 
   const reportTitle = useMemo(() => {
     if (orderedSelectedReportTypes.length === 0) return 'LAPORAN ADMINISTRASI MENGAJAR';
-    if (orderedSelectedReportTypes.length === REPORT_TYPE_OPTIONS.length) {
+    if (
+      availableReportTypeOptions.length > 0 &&
+      orderedSelectedReportTypes.length === availableReportTypeOptions.length
+    ) {
       return 'PAKET LENGKAP LAPORAN PORTAL E-GURU';
     }
     if (orderedSelectedReportTypes.length === 1) {
-      const opt = REPORT_TYPE_OPTIONS.find((o) => o.id === orderedSelectedReportTypes[0]);
+      const opt = availableReportTypeOptions.find((o) => o.id === orderedSelectedReportTypes[0]);
       return opt ? opt.officialTitle : 'LAPORAN ADMINISTRASI MENGAJAR';
     }
-    const labels = REPORT_TYPE_OPTIONS.filter((o) => orderedSelectedReportTypes.includes(o.id)).map((o) =>
-      o.label.toUpperCase()
-    );
+    const labels = availableReportTypeOptions
+      .filter((o) => orderedSelectedReportTypes.includes(o.id))
+      .map((o) => o.label.toUpperCase());
     if (labels.length <= 3) return `LAPORAN TERPADU: ${labels.join(' · ')}`;
     return `LAPORAN TERPADU (${labels.length} JENIS): ${labels.slice(0, 2).join(' · ')} & Lainnya`;
-  }, [orderedSelectedReportTypes]);
+  }, [availableReportTypeOptions, orderedSelectedReportTypes]);
 
   const reportSlug = useMemo(() => {
-    if (orderedSelectedReportTypes.length === REPORT_TYPE_OPTIONS.length) return 'paket_lengkap';
+    if (
+      availableReportTypeOptions.length > 0 &&
+      orderedSelectedReportTypes.length === availableReportTypeOptions.length
+    ) {
+      return 'paket_lengkap';
+    }
     if (orderedSelectedReportTypes.length === 0) return 'kosong';
     return orderedSelectedReportTypes.slice(0, 3).join('_');
-  }, [orderedSelectedReportTypes]);
+  }, [availableReportTypeOptions, orderedSelectedReportTypes]);
+
+  const effectiveSelectedSubjects = useMemo(() => {
+    if (!autoSubjectFromTeachers) return selectedSubjects;
+    const seen = new Set<string>();
+    const list: string[] = [];
+    const targetClasses = orderedSelectedClasses.length > 0 ? orderedSelectedClasses : classOptions;
+    targetClasses.forEach((cls) => {
+      getAutoSubjectsForClass(cls).forEach((subj) => {
+        const lower = subj.toLowerCase();
+        if (!seen.has(lower)) {
+          seen.add(lower);
+          list.push(subj);
+        }
+      });
+    });
+    return list.length > 0 ? list : subjectOptions;
+  }, [
+    autoSubjectFromTeachers,
+    selectedSubjects,
+    orderedSelectedClasses,
+    classOptions,
+    teachers,
+    activeTeacher,
+    schedules,
+    reportAcademicYear,
+    reportSemester,
+    subjectOptions,
+  ]);
 
   const subjectLabel =
-    selectedSubjects.length === 0
+    effectiveSelectedSubjects.length === 0
       ? 'Belum Dipilih'
-      : selectedSubjects.length === subjectOptions.length && subjectOptions.length > 0
+      : !autoSubjectFromTeachers &&
+        effectiveSelectedSubjects.length === subjectOptions.length &&
+        subjectOptions.length > 0
       ? 'Semua Mata Pelajaran'
-      : selectedSubjects.join(', ');
+      : effectiveSelectedSubjects.join(', ');
 
   const includeCharts = orderedSelectedReportTypes.includes('charts');
 
@@ -1619,9 +2034,11 @@ export function ReportsView({
     return buildReportCharts({
       selectedChartTypes,
       selectedClasses: orderedSelectedClasses,
-      selectedSubjects,
-      subjectFilter: selectedSubjects.length === 1 ? selectedSubjects[0] : 'ALL',
+      selectedSubjects: effectiveSelectedSubjects,
+      subjectFilter:
+        effectiveSelectedSubjects.length === 1 ? effectiveSelectedSubjects[0] : 'ALL',
       students,
+      specialClassMemberships: settings.specialClassMemberships,
       journals: filteredJournals,
       grades,
       academicYear: reportAcademicYear,
@@ -1632,8 +2049,9 @@ export function ReportsView({
     includeCharts,
     selectedChartTypes,
     orderedSelectedClasses,
-    selectedSubjects,
+    effectiveSelectedSubjects,
     students,
+    settings.specialClassMemberships,
     filteredJournals,
     grades,
     reportAcademicYear,
@@ -1660,21 +2078,71 @@ export function ReportsView({
       'students_roster',
     ]);
 
+    const journalBasedTypes = new Set<ReportSectionId>([
+      'journal',
+      'attendance',
+      'attendance_monthly',
+      'attendance_monitoring',
+    ]);
+
+    const deduplicateSubjects = (list: string[]) => {
+      const seen = new Set<string>();
+      const out: string[] = [];
+      list.forEach((s) => {
+        const trimmed = s.trim();
+        const lower = trimmed.toLowerCase();
+        if (trimmed && !seen.has(lower)) {
+          seen.add(lower);
+          out.push(trimmed);
+        }
+      });
+      return out;
+    };
+
+    const getVisibleJournalSubjectsForClass = (cls: string, classSubjects: string[]) => {
+      const classJournals = filteredJournals.filter((j) => j.className === cls);
+      const journalSubjectsMap = new Map<string, string>();
+      classJournals.forEach((j) => {
+        const clean = j.subject.trim();
+        const lower = clean.toLowerCase();
+        if (clean && !journalSubjectsMap.has(lower)) {
+          journalSubjectsMap.set(lower, clean);
+        }
+      });
+
+      const matchedFromClass = classSubjects.filter((subj) =>
+        journalSubjectsMap.has(subj.trim().toLowerCase())
+      );
+      const matchedLowerSet = new Set(matchedFromClass.map((s) => s.trim().toLowerCase()));
+      const extraFromJournals = Array.from(journalSubjectsMap.entries())
+        .filter(([lower]) => !matchedLowerSet.has(lower))
+        .map(([, original]) => original);
+
+      const withData = deduplicateSubjects([...matchedFromClass, ...extraFromJournals]);
+      if (withData.length > 0) return withData;
+      if (classSubjects.length === 1) return [classSubjects[0]];
+      return [];
+    };
+
     const sheets: {
       key: string;
       reportType: ReportSectionId;
       className: string | null;
+      subject: string | null;
       label: string;
       officialTitle: string;
       subtitle: string;
     }[] = [];
 
     orderedSelectedClasses.forEach((cls) => {
-      const classSubjects = getSubjectsForClassSheet(cls);
+      const classSubjects = deduplicateSubjects(getSubjectsForClassSheet(cls));
       const classSubjectLabel =
         classSubjects.length === 0
           ? subjectLabel
-          : !activeTeacher && classSubjects.length === subjectOptions.length && subjectOptions.length > 0
+          : !activeTeacher &&
+            !autoSubjectFromTeachers &&
+            classSubjects.length === subjectOptions.length &&
+            subjectOptions.length > 0
           ? 'Semua Mata Pelajaran'
           : classSubjects.join(', ');
       const teacherSuffix = activeTeacher ? ` · Guru: ${activeTeacher.name}` : '';
@@ -1682,18 +2150,70 @@ export function ReportsView({
         if (!classScopedTypes.has(reportType)) return;
         const opt = REPORT_TYPE_OPTIONS.find((o) => o.id === reportType);
         if (!opt) return;
-        const subtitle =
-          reportType === 'students_roster' || reportType === 'grades_leger'
-            ? `Kelas ${cls} · Tahun Ajaran ${reportAcademicYear} · Semester ${reportSemester}${teacherSuffix}`
-            : `Kelas ${cls} · Tahun Ajaran ${reportAcademicYear} · Semester ${reportSemester} · Mata Pelajaran: ${classSubjectLabel} · Rentang Tanggal: ${dateRangeLabel}${teacherSuffix}`;
-        sheets.push({
-          key: `${cls}__${reportType}`,
-          reportType,
-          className: cls,
-          label: opt.label,
-          officialTitle: opt.officialTitle,
-          subtitle,
-        });
+
+        if (reportType === 'students_roster' || reportType === 'grades_leger') {
+          sheets.push({
+            key: `${cls}__${reportType}`,
+            reportType,
+            className: cls,
+            subject: null,
+            label: opt.label,
+            officialTitle: opt.officialTitle,
+            subtitle: `Kelas ${cls} · Tahun Ajaran ${reportAcademicYear} · Semester ${reportSemester}${teacherSuffix}`,
+          });
+          return;
+        }
+
+        let targetSubjects: string[] = [];
+        if (journalBasedTypes.has(reportType)) {
+          targetSubjects = getVisibleJournalSubjectsForClass(cls, classSubjects);
+        } else if (reportType === 'grades') {
+          const withGrades = classSubjects.filter((subj) => {
+            const { rows } = getGradeBlockForClassAndSubject(cls, subj);
+            return rows.some((r) => r.avg !== null);
+          });
+          targetSubjects =
+            withGrades.length > 0
+              ? withGrades
+              : classSubjects.length === 1
+              ? [classSubjects[0]]
+              : [];
+        } else if (reportType === 'grades_remedial') {
+          const withRemedial = classSubjects.filter((subj) => {
+            const rem = getRemedialDataForClassAndSubject(cls, subj);
+            return rem.assessedCount > 0;
+          });
+          targetSubjects =
+            withRemedial.length > 0
+              ? withRemedial
+              : classSubjects.length === 1
+              ? [classSubjects[0]]
+              : [];
+        }
+
+        if (targetSubjects.length > 0) {
+          targetSubjects.forEach((subj) => {
+            sheets.push({
+              key: `${cls}__${subj.toLowerCase()}__${reportType}`,
+              reportType,
+              className: cls,
+              subject: subj,
+              label: opt.label,
+              officialTitle: opt.officialTitle,
+              subtitle: `Kelas ${cls} · Tahun Ajaran ${reportAcademicYear} · Semester ${reportSemester} · Mata Pelajaran: ${subj} · Rentang Tanggal: ${dateRangeLabel}${teacherSuffix}`,
+            });
+          });
+        } else {
+          sheets.push({
+            key: `${cls}__empty__${reportType}`,
+            reportType,
+            className: cls,
+            subject: null,
+            label: opt.label,
+            officialTitle: opt.officialTitle,
+            subtitle: `Kelas ${cls} · Tahun Ajaran ${reportAcademicYear} · Semester ${reportSemester} · Mata Pelajaran: ${classSubjectLabel} · Rentang Tanggal: ${dateRangeLabel}${teacherSuffix}`,
+          });
+        }
       });
     });
 
@@ -1703,6 +2223,7 @@ export function ReportsView({
         key: 'global__teacher_activity',
         reportType: 'teacher_activity',
         className: null,
+        subject: null,
         label: opt.label,
         officialTitle: opt.officialTitle,
         subtitle: `Tahun Ajaran ${reportAcademicYear} · Semester ${reportSemester} · Rentang Tanggal: ${dateRangeLabel}`,
@@ -1715,6 +2236,7 @@ export function ReportsView({
         key: 'global__charts',
         reportType: 'charts',
         className: null,
+        subject: null,
         label: opt.label,
         officialTitle: opt.officialTitle,
         subtitle: `Kelas: ${orderedSelectedClasses.length > 0 ? orderedSelectedClasses.join(', ') : 'Belum Dipilih'} · Tahun Ajaran ${reportAcademicYear} · Semester ${reportSemester} · Mata Pelajaran: ${subjectLabel}`,
@@ -1731,8 +2253,43 @@ export function ReportsView({
     dateRangeLabel,
     activeTeacher,
     activeGradeSubjects,
+    autoSubjectFromTeachers,
+    teachers,
+    schedules,
+    filteredJournals,
+    grades,
+    students,
+    settings.specialClassMemberships,
+    settings.masterExamTypes,
     subjectOptions.length,
   ]);
+
+  const customOrientationKeys = useMemo(
+    () =>
+      Object.keys(sheetOrientations).filter(
+        (k) => sheetOrientations[k] && sheetOrientations[k] !== orientation
+      ),
+    [sheetOrientations, orientation]
+  );
+
+  const applyOrientationToReportType = (
+    reportType: ReportSectionId,
+    next: PaperOrientation
+  ) => {
+    setSheetOrientations((prev) => {
+      const updated = { ...prev };
+      reportSheets.forEach((s) => {
+        if (s.reportType === reportType) {
+          if (next === orientation) {
+            delete updated[s.key];
+          } else {
+            updated[s.key] = next;
+          }
+        }
+      });
+      return updated;
+    });
+  };
 
   // Build Workbook for XLSX / XLS (grouped per class first, separate sheet per report type)
   const buildWorkbook = () => {
@@ -1752,9 +2309,10 @@ export function ReportsView({
 
     reportSheets.forEach((sheet) => {
       const cls = sheet.className;
+      const subjFilter = sheet.subject;
 
       if (sheet.reportType === 'journal' && cls) {
-        const classJournals = filteredJournals.filter((j) => j.className === cls);
+        const classJournals = getJournalsForClassAndSubject(cls, subjFilter);
         const jRows: (string | number)[][] = [
           [
             'No',
@@ -1788,11 +2346,14 @@ export function ReportsView({
             ];
           }),
         ];
-        appendUniqueSheet(XLSX.utils.aoa_to_sheet(jRows), `${cls} Jurnal`);
+        appendUniqueSheet(
+          XLSX.utils.aoa_to_sheet(jRows),
+          subjFilter ? `${cls} Jur ${subjFilter}` : `${cls} Jurnal`
+        );
       }
 
       if (sheet.reportType === 'attendance' && cls) {
-        const { classStudents, classJournals } = getAttendanceBlockForClass(cls);
+        const { classStudents, classJournals } = getAttendanceBlockForClass(cls, subjFilter);
         const header = [
           'No',
           'NIS',
@@ -1831,11 +2392,14 @@ export function ReportsView({
             pct,
           ];
         });
-        appendUniqueSheet(XLSX.utils.aoa_to_sheet([header, ...body]), `${cls} Hadir`);
+        appendUniqueSheet(
+          XLSX.utils.aoa_to_sheet([header, ...body]),
+          subjFilter ? `${cls} Hdr ${subjFilter}` : `${cls} Hadir`
+        );
       }
 
       if (sheet.reportType === 'attendance_monthly' && cls) {
-        const { months, rows } = getMonthlyAttendanceForClass(cls);
+        const { months, rows } = getMonthlyAttendanceForClass(cls, subjFilter);
         const header = [
           'No',
           'NIS',
@@ -1867,11 +2431,14 @@ export function ReportsView({
           r.totals.D,
           r.pct !== null ? `${r.pct.toFixed(0)}%` : '-',
         ]);
-        appendUniqueSheet(XLSX.utils.aoa_to_sheet([header, ...body]), `${cls} Presensi`);
+        appendUniqueSheet(
+          XLSX.utils.aoa_to_sheet([header, ...body]),
+          subjFilter ? `${cls} Prs ${subjFilter}` : `${cls} Presensi`
+        );
       }
 
       if (sheet.reportType === 'attendance_monitoring' && cls) {
-        const clsMonitoring = getMonitoringAbsenceForClass(cls);
+        const clsMonitoring = getMonitoringAbsenceForClass(cls, subjFilter);
         const sumHeader = ['No', 'NIS', 'Nama Siswa', 'Kelas', 'S', 'I', 'A', 'D', 'Total', 'Status Pembinaan'];
         const sumBody = clsMonitoring.summary.map((item, idx) => [
           idx + 1,
@@ -1885,7 +2452,10 @@ export function ReportsView({
           item.total,
           item.action,
         ]);
-        appendUniqueSheet(XLSX.utils.aoa_to_sheet([sumHeader, ...sumBody]), `${cls} Rekap SIAD`);
+        appendUniqueSheet(
+          XLSX.utils.aoa_to_sheet([sumHeader, ...sumBody]),
+          subjFilter ? `${cls} Rekap ${subjFilter}` : `${cls} Rekap SIAD`
+        );
 
         const logHeader = ['No', 'Tanggal', 'Jam', 'Kelas', 'Mapel', 'NIS', 'Nama Siswa', 'Status', 'Keterangan'];
         const logBody = clsMonitoring.chronology.map((c, idx) => [
@@ -1899,84 +2469,73 @@ export function ReportsView({
           c.status,
           c.note,
         ]);
-        appendUniqueSheet(XLSX.utils.aoa_to_sheet([logHeader, ...logBody]), `${cls} Log SIAD`);
+        appendUniqueSheet(
+          XLSX.utils.aoa_to_sheet([logHeader, ...logBody]),
+          subjFilter ? `${cls} Log ${subjFilter}` : `${cls} Log SIAD`
+        );
       }
 
       if (sheet.reportType === 'grades' && cls) {
-        const classGradeSubjects = getSubjectsForClassSheet(cls);
-        const visibleSubjects = classGradeSubjects.filter((subj) => {
-          const { rows } = getGradeBlockForClassAndSubject(cls, subj);
-          return rows.some((r) => r.avg !== null) || classGradeSubjects.length === 1;
-        });
-        if (visibleSubjects.length === 0) {
+        if (!subjFilter) {
           appendUniqueSheet(
             XLSX.utils.aoa_to_sheet([[`Belum ada nilai tercatat untuk kelas ${cls} pada mata pelajaran terpilih.`]]),
             `${cls} Nilai`
           );
         } else {
-          visibleSubjects.forEach((subj) => {
-            const { rows } = getGradeBlockForClassAndSubject(cls, subj);
-            const header = [
-              'No',
-              'NIS',
-              'NISN',
-              'Nama Siswa',
-              ...settings.masterExamTypes,
-              'Rata-rata',
-              'Status',
-            ];
-            const body = rows.map((r) => [
-              r.no,
-              r.nis,
-              r.nisn,
-              r.name,
-              ...settings.masterExamTypes.map((ex) => (r.scores[ex] !== null ? r.scores[ex] : '')),
-              r.avg !== null ? Number(r.avg.toFixed(1)) : '',
-              r.status,
-            ]);
-            appendUniqueSheet(XLSX.utils.aoa_to_sheet([header, ...body]), `${cls} Nilai ${subj}`);
-          });
+          const { rows } = getGradeBlockForClassAndSubject(cls, subjFilter);
+          const header = [
+            'No',
+            'NIS',
+            'NISN',
+            'Nama Siswa',
+            ...settings.masterExamTypes,
+            'Rata-rata',
+            'Status',
+          ];
+          const body = rows.map((r) => [
+            r.no,
+            r.nis,
+            r.nisn,
+            r.name,
+            ...settings.masterExamTypes.map((ex) => (r.scores[ex] !== null ? r.scores[ex] : '')),
+            r.avg !== null ? Number(r.avg.toFixed(1)) : '',
+            r.status,
+          ]);
+          appendUniqueSheet(XLSX.utils.aoa_to_sheet([header, ...body]), `${cls} Nilai ${subjFilter}`);
         }
       }
 
       if (sheet.reportType === 'grades_remedial' && cls) {
-        const classGradeSubjects = getSubjectsForClassSheet(cls);
-        const visibleSubjects = classGradeSubjects.filter((subj) => {
-          const rem = getRemedialDataForClassAndSubject(cls, subj);
-          return rem.assessedCount > 0 || classGradeSubjects.length === 1;
-        });
-        if (visibleSubjects.length === 0) {
+        if (!subjFilter) {
           appendUniqueSheet(
             XLSX.utils.aoa_to_sheet([[`Belum ada data ketuntasan/remedial untuk kelas ${cls} pada mata pelajaran terpilih.`]]),
             `${cls} Remedial`
           );
         } else {
-          visibleSubjects.forEach((subj) => {
-            const rem = getRemedialDataForClassAndSubject(cls, subj);
-            const header = [
-              'No',
-              'NIS',
-              'Nama Siswa',
-              'Tertinggi',
-              'Terendah',
-              'Komponen < KKM',
-              'Rata-rata',
-              'Selisih KKM',
-              'Rekomendasi',
-            ];
-            const body = rem.remedialList.map((r) => [
-              r.no,
-              r.nis,
-              r.name,
-              r.maxScore,
-              r.minScore,
-              r.belowItems,
-              Number(r.avg.toFixed(1)),
-              Number(r.gap.toFixed(1)),
-              r.rekomendasi,
-            ]);
-            appendUniqueSheet(XLSX.utils.aoa_to_sheet([header, ...body]), `${cls} Remed ${subj}`);
-          });
+          const rem = getRemedialDataForClassAndSubject(cls, subjFilter);
+          const header = [
+            'No',
+            'NIS',
+            'Nama Siswa',
+            'Tertinggi',
+            'Terendah',
+            'Komponen < KKM',
+            'Rata-rata',
+            'Selisih KKM',
+            'Rekomendasi',
+          ];
+          const body = rem.remedialList.map((r) => [
+            r.no,
+            r.nis,
+            r.name,
+            r.maxScore,
+            r.minScore,
+            r.belowItems,
+            Number(r.avg.toFixed(1)),
+            Number(r.gap.toFixed(1)),
+            r.rekomendasi,
+          ]);
+          appendUniqueSheet(XLSX.utils.aoa_to_sheet([header, ...body]), `${cls} Remed ${subjFilter}`);
         }
       }
 
@@ -1996,7 +2555,7 @@ export function ReportsView({
       }
 
       if (sheet.reportType === 'students_roster' && cls) {
-        const clsStudents = studentRosterRows.filter((s) => s.className === cls);
+        const clsStudents = getRosterStudentsForClass(cls);
         const header = [
           'No',
           'NIS',
@@ -2017,7 +2576,7 @@ export function ReportsView({
           st.nisn,
           st.name,
           st.gender,
-          st.className,
+          st.className !== cls ? `${cls} (Asal: ${st.className})` : st.className,
           st.absentNo || '-',
           `${st.birthPlace || '-'}, ${st.birthDate || '-'}`,
           st.phone || '-',
@@ -2130,8 +2689,10 @@ export function ReportsView({
     setIsGeneratingPdf(true);
     try {
       const paperCfg = PAPER_SIZE_CONFIG[effectivePaperSize];
+      const firstSheetOrient: PaperOrientation =
+        reportSheets.length > 0 ? getSheetOrientation(reportSheets[0].key) : orientation;
       const doc = new jsPDF({
-        orientation,
+        orientation: firstSheetOrient,
         unit: 'mm',
         format: paperCfg.jsPdfFormat,
       });
@@ -2142,11 +2703,7 @@ export function ReportsView({
           : 'helvetica';
       doc.setFont(pdfFont, 'normal');
 
-      const pageWidth = doc.internal.pageSize.getWidth();
-      const pageHeight = doc.internal.pageSize.getHeight();
       const marginX = 12;
-      const usableWidth = pageWidth - marginX * 2;
-      const centerX = pageWidth / 2;
 
       const [leftLogoInfo, rightLogoInfo, kepsekSigInfo, guruSigInfo, stampInfo] =
         await Promise.all([
@@ -2159,7 +2716,7 @@ export function ReportsView({
             ? imageUrlToPngWithMeta(activeSigner.signatureImage)
             : Promise.resolve(null),
           sigPos.showStamp
-            ? imageUrlToPngWithMeta(resolvePrincipalStampImage(db))
+            ? imageUrlToPngWithMeta(resolvePrincipalStampImage(scopedReportDb))
             : Promise.resolve(null),
         ]);
 
@@ -2252,15 +2809,21 @@ export function ReportsView({
       };
 
       reportSheets.forEach((sheet, sheetIdx) => {
+        const sheetOrient = getSheetOrientation(sheet.key);
         if (sheetIdx > 0) {
-          doc.addPage();
+          doc.addPage(paperCfg.jsPdfFormat, sheetOrient);
         }
+        const pageWidth = doc.internal.pageSize.getWidth();
+        const pageHeight = doc.internal.pageSize.getHeight();
+        const usableWidth = pageWidth - marginX * 2;
+        const centerX = pageWidth / 2;
+        const sheetStartPage = doc.getNumberOfPages();
         let cursorY = 12;
 
         const ensureSpace = (minMm = 36) => {
           if (cursorY > pageHeight - minMm) {
-            doc.addPage();
-            cursorY = 14;
+            doc.addPage(paperCfg.jsPdfFormat, sheetOrient);
+            cursorY = 15;
           }
         };
 
@@ -2316,12 +2879,13 @@ export function ReportsView({
         cursorY += 2;
 
         const cls = sheet.className;
+        const subjFilter = sheet.subject;
 
         if (sheet.reportType === 'journal' && cls) {
-          const classJournals = filteredJournals.filter((j) => j.className === cls);
+          const classJournals = getJournalsForClassAndSubject(cls, subjFilter);
           autoTable(doc, {
             startY: cursorY,
-            margin: { left: marginX, right: marginX },
+            margin: { left: marginX, right: marginX, top: 14, bottom: 14 },
             styles: commonTableStyles,
             headStyles: commonHeadStyles,
             head: [
@@ -2338,7 +2902,7 @@ export function ReportsView({
             ],
             body:
               classJournals.length === 0
-                ? [['-', '-', '-', cls, '-', `Belum ada data jurnal untuk kelas ${cls}`, '-', '-']]
+                ? [['-', '-', '-', cls, subjFilter || '-', `Belum ada data jurnal untuk kelas ${cls}${subjFilter ? ` (${subjFilter})` : ''}`, '-', '-']]
                 : classJournals.map((j, idx) => {
                     const sum = summarizeJournalRow(j);
                     return [
@@ -2358,73 +2922,140 @@ export function ReportsView({
         }
 
         if (sheet.reportType === 'attendance' && cls) {
-          const { classStudents, classJournals } = getAttendanceBlockForClass(cls);
-          drawSectionTitle(`Leger Kehadiran Mendatar — Kelas ${cls}`);
-          autoTable(doc, {
-            startY: cursorY,
-            margin: { left: marginX, right: marginX },
-            styles: { ...commonTableStyles, fontSize: 7.5 },
-            headStyles: commonHeadStyles,
-            head: [
-              [
-                'No',
-                'NIS',
-                'NISN',
-                'Nama Siswa',
-                ...classJournals.map((j) => formatCompactDateId(j.date)),
-                'H',
-                'S',
-                'I',
-                'A',
-                'D',
-                '%',
-              ],
-            ],
-            body:
-              classStudents.length === 0
-                ? [['-', '-', '-', 'Belum ada siswa di kelas ini']]
-                : classStudents.map((st, idx) => {
-                    const counts: Record<AttendanceStatus, number> = {
-                      H: 0,
-                      S: 0,
-                      I: 0,
-                      A: 0,
-                      D: 0,
-                    };
-                    const cells = classJournals.map((j) => {
-                      const code = j.attendance[st.id]?.status ?? 'H';
-                      counts[code] += 1;
-                      return code;
-                    });
-                    const pct =
-                      classJournals.length > 0
-                        ? `${((counts.H / classJournals.length) * 100).toFixed(0)}%`
-                        : '-';
-                    return [
-                      idx + 1,
-                      st.nis,
-                      st.nisn || '-',
-                      st.name,
-                      ...cells,
-                      counts.H,
-                      counts.S,
-                      counts.I,
-                      counts.A,
-                      counts.D,
-                      pct,
-                    ];
-                  }),
+          const { classStudents, classJournals } = getAttendanceBlockForClass(cls, subjFilter);
+          const { chunks: attChunks, nameMaxMm } = splitAttendanceColumnsIntoChunks({
+            students: classStudents,
+            items: classJournals,
+            usableWidthMm: usableWidth,
+            orientation: sheetOrient,
+            paperSize: effectivePaperSize,
           });
-          cursorY =
-            (doc as unknown as { lastAutoTable: { finalY: number } }).lastAutoTable.finalY + 8;
+
+          attChunks.forEach((chunk, chunkIdx) => {
+            if (chunkIdx > 0) {
+              doc.addPage(paperCfg.jsPdfFormat, sheetOrient);
+              cursorY = 16;
+              doc.setFont(pdfFont, 'bold');
+              doc.setFontSize(9.5);
+              doc.setTextColor(30, 41, 59);
+              doc.text(
+                `SAMBUNGAN LEGER KEHADIRAN — KELAS ${cls}${subjFilter ? ` (${subjFilter})` : ''} · BAGIAN ${chunkIdx + 1} DARI ${attChunks.length}`,
+                marginX,
+                cursorY
+              );
+              cursorY += 4.5;
+              doc.setTextColor(0, 0, 0);
+            }
+
+            const rangeLabel =
+              chunk.items.length > 0
+                ? `Pertemuan ${chunk.startIndex + 1}–${chunk.endIndex}`
+                : 'Rekap Total';
+            const partSuffix =
+              attChunks.length > 1
+                ? ` · Bagian ${chunkIdx + 1}/${attChunks.length} (${rangeLabel}${
+                    chunk.includeSummary && chunk.items.length > 0 ? ' + Rekap' : ''
+                  })`
+                : '';
+
+            drawSectionTitle(
+              `Leger Kehadiran Mendatar — Kelas ${cls}${subjFilter ? ` (${subjFilter})` : ''}${partSuffix}`
+            );
+
+            const headRow: string[] = [
+              'No',
+              'NIS',
+              'NISN',
+              'Nama Siswa',
+              ...chunk.items.map((j) => formatCompactDateId(j.date)),
+              ...(chunk.includeSummary ? ['H', 'S', 'I', 'A', 'D', '%'] : []),
+            ];
+
+            autoTable(doc, {
+              startY: cursorY,
+              margin: { left: marginX, right: marginX, top: 14, bottom: 14 },
+              horizontalPageBreak: chunk.items.length > 12,
+              horizontalPageBreakRepeat: chunk.items.length > 12 ? [0, 1, 2, 3] : undefined,
+              styles: { ...commonTableStyles, fontSize: 7.5, cellPadding: 1.2 },
+              headStyles: commonHeadStyles,
+              columnStyles: {
+                0: { halign: 'center', cellWidth: 7.5 },
+                1: { cellWidth: 'wrap' },
+                2: { cellWidth: 'wrap' },
+                3: { cellWidth: Math.min(nameMaxMm, 52) },
+              },
+              head: [headRow],
+              body:
+                classStudents.length === 0
+                  ? [['-', '-', '-', 'Belum ada siswa di kelas ini']]
+                  : classStudents.map((st, idx) => {
+                      const totalCounts: Record<AttendanceStatus, number> = {
+                        H: 0,
+                        S: 0,
+                        I: 0,
+                        A: 0,
+                        D: 0,
+                      };
+                      if (chunk.includeSummary) {
+                        classJournals.forEach((j) => {
+                          const code = j.attendance[st.id]?.status ?? 'H';
+                          totalCounts[code] += 1;
+                        });
+                      }
+                      const cells = chunk.items.map((j) => j.attendance[st.id]?.status ?? 'H');
+                      const pct =
+                        classJournals.length > 0
+                          ? `${((totalCounts.H / classJournals.length) * 100).toFixed(0)}%`
+                          : '-';
+                      return [
+                        idx + 1,
+                        st.nis,
+                        st.nisn || '-',
+                        st.name,
+                        ...cells,
+                        ...(chunk.includeSummary
+                          ? [
+                              totalCounts.H,
+                              totalCounts.S,
+                              totalCounts.I,
+                              totalCounts.A,
+                              totalCounts.D,
+                              pct,
+                            ]
+                          : []),
+                      ];
+                    }),
+            });
+
+            cursorY =
+              (doc as unknown as { lastAutoTable: { finalY: number } }).lastAutoTable.finalY + 6;
+
+            if (chunkIdx < attChunks.length - 1) {
+              doc.setFont(pdfFont, 'italic');
+              doc.setFontSize(7.5);
+              doc.setTextColor(71, 85, 105);
+              doc.text(
+                `Catatan: Kolom tanggal leger kehadiran masih menyambung ke halaman berikutnya (Bagian ${chunkIdx + 2} dari ${attChunks.length}).`,
+                marginX,
+                Math.min(pageHeight - 10, cursorY)
+              );
+              doc.setTextColor(0, 0, 0);
+            } else {
+              cursorY += 2;
+            }
+          });
         }
 
         if (sheet.reportType === 'attendance_monthly' && cls) {
-          const { months, rows } = getMonthlyAttendanceForClass(cls);
-          drawSectionTitle(`Rekap Presensi Bulanan — Kelas ${cls}`);
+          const { months, rows } = getMonthlyAttendanceForClass(cls, subjFilter);
+          drawSectionTitle(
+            `Rekap Presensi Bulanan — Kelas ${cls}${subjFilter ? ` (${subjFilter})` : ''}`
+          );
           autoTable(doc, {
             startY: cursorY,
-            margin: { left: marginX, right: marginX },
+            margin: { left: marginX, right: marginX, top: 14, bottom: 14 },
+            horizontalPageBreak: 11 + months.length > 10,
+            horizontalPageBreakRepeat: 11 + months.length > 10 ? [0, 1, 2, 3] : undefined,
             styles: commonTableStyles,
             headStyles: commonHeadStyles,
             head: [
@@ -2469,17 +3100,19 @@ export function ReportsView({
         }
 
         if (sheet.reportType === 'attendance_monitoring' && cls) {
-          const clsMonitoring = getMonitoringAbsenceForClass(cls);
-          drawSectionTitle(`Monitoring Ketidakhadiran (S/I/A/D) — Rekap Siswa Kelas ${cls}`);
+          const clsMonitoring = getMonitoringAbsenceForClass(cls, subjFilter);
+          drawSectionTitle(
+            `Monitoring Ketidakhadiran (S/I/A/D) — Rekap Siswa Kelas ${cls}${subjFilter ? ` (${subjFilter})` : ''}`
+          );
           autoTable(doc, {
             startY: cursorY,
-            margin: { left: marginX, right: marginX },
+            margin: { left: marginX, right: marginX, top: 14, bottom: 14 },
             styles: commonTableStyles,
             headStyles: commonHeadStyles,
             head: [['No', 'NIS', 'Nama Siswa', 'Kelas', 'S', 'I', 'A', 'D', 'Total', 'Pembinaan']],
             body:
               clsMonitoring.summary.length === 0
-                ? [['-', '-', `Seluruh siswa kelas ${cls} hadir 100% pada periode ini`, cls, 0, 0, 0, 0, 0, '-']]
+                ? [['-', '-', `Seluruh siswa kelas ${cls}${subjFilter ? ` (${subjFilter})` : ''} tercatat Hadir 100% pada periode ini`, cls, 0, 0, 0, 0, 0, '-']]
                 : clsMonitoring.summary.map((it, idx) => [
                     idx + 1,
                     it.nis,
@@ -2496,16 +3129,18 @@ export function ReportsView({
           cursorY =
             (doc as unknown as { lastAutoTable: { finalY: number } }).lastAutoTable.finalY + 6;
 
-          drawSectionTitle(`Kronologi Ketidakhadiran (S/I/A/D) — Kelas ${cls}`);
+          drawSectionTitle(
+            `Kronologi Ketidakhadiran (S/I/A/D) — Kelas ${cls}${subjFilter ? ` (${subjFilter})` : ''}`
+          );
           autoTable(doc, {
             startY: cursorY,
-            margin: { left: marginX, right: marginX },
+            margin: { left: marginX, right: marginX, top: 14, bottom: 14 },
             styles: commonTableStyles,
             headStyles: commonHeadStyles,
             head: [['No', 'Tanggal', 'Jam', 'Kelas', 'Mapel', 'Nama Siswa', 'Status', 'Keterangan']],
             body:
               clsMonitoring.chronology.length === 0
-                ? [['-', '-', '-', cls, '-', `Belum ada catatan ketidakhadiran di kelas ${cls}`, '-', '-']]
+                ? [['-', '-', '-', cls, subjFilter || '-', `Belum ada catatan ketidakhadiran di kelas ${cls}${subjFilter ? ` (${subjFilter})` : ''}`, '-', '-']]
                 : clsMonitoring.chronology.map((c, idx) => [
                     idx + 1,
                     formatShortDateId(c.date),
@@ -2522,12 +3157,7 @@ export function ReportsView({
         }
 
         if (sheet.reportType === 'grades' && cls) {
-          const classGradeSubjects = getSubjectsForClassSheet(cls);
-          const visibleSubjects = classGradeSubjects.filter((subj) => {
-            const { rows } = getGradeBlockForClassAndSubject(cls, subj);
-            return rows.some((r) => r.avg !== null) || classGradeSubjects.length === 1;
-          });
-          if (visibleSubjects.length === 0) {
+          if (!subjFilter) {
             doc.setFont(pdfFont, 'normal');
             doc.setFontSize(9);
             doc.text(
@@ -2537,43 +3167,38 @@ export function ReportsView({
             );
             cursorY += 12;
           } else {
-            visibleSubjects.forEach((subj) => {
-              const { rows } = getGradeBlockForClassAndSubject(cls, subj);
-              drawSectionTitle(`Rekap Nilai Mapel — Kelas ${cls} (${subj})`);
-              autoTable(doc, {
-                startY: cursorY,
-                margin: { left: marginX, right: marginX },
-                styles: commonTableStyles,
-                headStyles: commonHeadStyles,
-                head: [['No', 'NIS', 'NISN', 'Nama Siswa', ...settings.masterExamTypes, 'Rata-rata', 'Status']],
-                body:
-                  rows.length === 0
-                    ? [['-', '-', '-', `Belum ada siswa di kelas ${cls}`]]
-                    : rows.map((r) => [
-                        r.no,
-                        r.nis,
-                        r.nisn,
-                        r.name,
-                        ...settings.masterExamTypes.map((ex) =>
-                          r.scores[ex] !== null ? String(r.scores[ex]) : '-'
-                        ),
-                        r.avg !== null ? r.avg.toFixed(1) : '-',
-                        r.status,
-                      ]),
-              });
-              cursorY =
-                (doc as unknown as { lastAutoTable: { finalY: number } }).lastAutoTable.finalY + 8;
+            const { rows } = getGradeBlockForClassAndSubject(cls, subjFilter);
+            drawSectionTitle(`Rekap Nilai Mapel — Kelas ${cls} (${subjFilter})`);
+            autoTable(doc, {
+              startY: cursorY,
+              margin: { left: marginX, right: marginX, top: 14, bottom: 14 },
+              horizontalPageBreak: 6 + settings.masterExamTypes.length > 10,
+              horizontalPageBreakRepeat: 6 + settings.masterExamTypes.length > 10 ? [0, 1, 2, 3] : undefined,
+              styles: commonTableStyles,
+              headStyles: commonHeadStyles,
+              head: [['No', 'NIS', 'NISN', 'Nama Siswa', ...settings.masterExamTypes, 'Rata-rata', 'Status']],
+              body:
+                rows.length === 0
+                  ? [['-', '-', '-', `Belum ada siswa di kelas ${cls}`]]
+                  : rows.map((r) => [
+                      r.no,
+                      r.nis,
+                      r.nisn,
+                      r.name,
+                      ...settings.masterExamTypes.map((ex) =>
+                        r.scores[ex] !== null ? String(r.scores[ex]) : '-'
+                      ),
+                      r.avg !== null ? r.avg.toFixed(1) : '-',
+                      r.status,
+                    ]),
             });
+            cursorY =
+              (doc as unknown as { lastAutoTable: { finalY: number } }).lastAutoTable.finalY + 8;
           }
         }
 
         if (sheet.reportType === 'grades_remedial' && cls) {
-          const classGradeSubjects = getSubjectsForClassSheet(cls);
-          const visibleSubjects = classGradeSubjects.filter((subj) => {
-            const rem = getRemedialDataForClassAndSubject(cls, subj);
-            return rem.assessedCount > 0 || classGradeSubjects.length === 1;
-          });
-          if (visibleSubjects.length === 0) {
+          if (!subjFilter) {
             doc.setFont(pdfFont, 'normal');
             doc.setFontSize(9);
             doc.text(
@@ -2583,50 +3208,48 @@ export function ReportsView({
             );
             cursorY += 12;
           } else {
-            visibleSubjects.forEach((subj) => {
-              const rem = getRemedialDataForClassAndSubject(cls, subj);
-              const dayaLabel = rem.dayaSerap !== null ? `${rem.dayaSerap.toFixed(0)}%` : '-';
-              drawSectionTitle(
-                `Ketuntasan & Remedial (< KKM 75) — ${cls} (${subj}) · Daya Serap: ${dayaLabel} (${rem.tuntasCount}/${rem.assessedCount})`
-              );
-              autoTable(doc, {
-                startY: cursorY,
-                margin: { left: marginX, right: marginX },
-                styles: commonTableStyles,
-                headStyles: commonHeadStyles,
-                head: [
-                  [
-                    'No',
-                    'NIS',
-                    'Nama Siswa',
-                    'Max',
-                    'Min',
-                    'Komponen < KKM',
-                    'Rata-rata',
-                    'Selisih',
-                    'Rekomendasi',
-                  ],
+            const rem = getRemedialDataForClassAndSubject(cls, subjFilter);
+            const dayaLabel = rem.dayaSerap !== null ? `${rem.dayaSerap.toFixed(0)}%` : '-';
+            drawSectionTitle(
+              `Ketuntasan & Remedial (< KKM 75) — ${cls} (${subjFilter}) · Daya Serap: ${dayaLabel} (${rem.tuntasCount}/${rem.assessedCount})`
+            );
+            autoTable(doc, {
+              startY: cursorY,
+              margin: { left: marginX, right: marginX, top: 14, bottom: 14 },
+              styles: commonTableStyles,
+              headStyles: commonHeadStyles,
+              head: [
+                [
+                  'No',
+                  'NIS',
+                  'Nama Siswa',
+                  'Max',
+                  'Min',
+                  'Komponen < KKM',
+                  'Rata-rata',
+                  'Selisih',
+                  'Rekomendasi',
                 ],
-                body:
-                  rem.assessedCount === 0
-                    ? [['-', '-', `Belum ada nilai tercatat untuk kelas ${cls} (${subj})`, '-', '-', '-', '-', '-', '-']]
-                    : rem.remedialList.length === 0
-                    ? [['-', '-', 'Seluruh siswa yang dinilai sudah tuntas (>= KKM 75)', '-', '-', '-', '-', '-', '-']]
-                    : rem.remedialList.map((r) => [
-                        r.no,
-                        r.nis,
-                        r.name,
-                        r.maxScore,
-                        r.minScore,
-                        r.belowItems,
-                        r.avg.toFixed(1),
-                        `-${r.gap.toFixed(1)}`,
-                        r.rekomendasi,
-                      ]),
-              });
-              cursorY =
-                (doc as unknown as { lastAutoTable: { finalY: number } }).lastAutoTable.finalY + 8;
+              ],
+              body:
+                rem.assessedCount === 0
+                  ? [['-', '-', `Belum ada nilai tercatat untuk kelas ${cls} (${subjFilter})`, '-', '-', '-', '-', '-', '-']]
+                  : rem.remedialList.length === 0
+                  ? [['-', '-', 'Seluruh siswa yang dinilai sudah tuntas (>= KKM 75)', '-', '-', '-', '-', '-', '-']]
+                  : rem.remedialList.map((r) => [
+                      r.no,
+                      r.nis,
+                      r.name,
+                      r.maxScore,
+                      r.minScore,
+                      r.belowItems,
+                      r.avg.toFixed(1),
+                      `-${r.gap.toFixed(1)}`,
+                      r.rekomendasi,
+                    ]),
             });
+            cursorY =
+              (doc as unknown as { lastAutoTable: { finalY: number } }).lastAutoTable.finalY + 8;
           }
         }
 
@@ -2635,7 +3258,9 @@ export function ReportsView({
           drawSectionTitle(`Leger Gabungan Kelas & Peringkat — Kelas ${cls}`);
           autoTable(doc, {
             startY: cursorY,
-            margin: { left: marginX, right: marginX },
+            margin: { left: marginX, right: marginX, top: 14, bottom: 14 },
+            horizontalPageBreak: 6 + subjects.length > 10,
+            horizontalPageBreakRepeat: 6 + subjects.length > 10 ? [0, 1, 2] : undefined,
             styles: { ...commonTableStyles, fontSize: 7.5 },
             headStyles: commonHeadStyles,
             head: [['Rank', 'NIS', 'Nama Siswa', ...subjects, 'Jumlah', 'Rata-rata', 'Status']],
@@ -2659,11 +3284,13 @@ export function ReportsView({
         }
 
         if (sheet.reportType === 'students_roster' && cls) {
-          const clsStudents = studentRosterRows.filter((s) => s.className === cls);
+          const clsStudents = getRosterStudentsForClass(cls);
           drawSectionTitle(`Daftar Peserta Didik & Wali Kelas — Kelas ${cls} (${clsStudents.length} Siswa)`);
           autoTable(doc, {
             startY: cursorY,
-            margin: { left: marginX, right: marginX },
+            margin: { left: marginX, right: marginX, top: 14, bottom: 14 },
+            horizontalPageBreak: true,
+            horizontalPageBreakRepeat: [0, 1, 2],
             styles: { ...commonTableStyles, fontSize: 7.5 },
             headStyles: commonHeadStyles,
             head: [
@@ -2689,7 +3316,7 @@ export function ReportsView({
                     `${st.nis} / ${st.nisn || '-'}`,
                     st.name,
                     st.gender,
-                    st.className,
+                    st.className !== cls ? `${cls} (Asal: ${st.className})` : st.className,
                     st.absentNo || '-',
                     `${st.birthPlace || '-'}, ${st.birthDate || '-'}`,
                     st.phone || '-',
@@ -2706,7 +3333,7 @@ export function ReportsView({
           drawSectionTitle('Aktivitas & Penilaian Kinerja Guru — Ringkasan');
           autoTable(doc, {
             startY: cursorY,
-            margin: { left: marginX, right: marginX },
+            margin: { left: marginX, right: marginX, top: 14, bottom: 14 },
             styles: commonTableStyles,
             headStyles: commonHeadStyles,
             head: [
@@ -2742,7 +3369,7 @@ export function ReportsView({
           drawSectionTitle('Riwayat Pelaksanaan KBM Terbaru');
           autoTable(doc, {
             startY: cursorY,
-            margin: { left: marginX, right: marginX },
+            margin: { left: marginX, right: marginX, top: 14, bottom: 14 },
             styles: commonTableStyles,
             headStyles: commonHeadStyles,
             head: [['No', 'Tanggal', 'Jam', 'Kelas', 'Mata Pelajaran', 'Materi Pokok', '% Hadir']],
@@ -2771,7 +3398,7 @@ export function ReportsView({
             doc.text('Belum ada jenis diagram grafik yang dipilih.', marginX, cursorY + 4);
             cursorY += 10;
           } else {
-            const cols = effectivePaperSize === 'A5' && orientation === 'portrait' ? 1 : 2;
+            const cols = effectivePaperSize === 'A5' && sheetOrient === 'portrait' ? 1 : 2;
             const gapMm = 4;
             const cardW = (usableWidth - gapMm * (cols - 1)) / cols;
             const imgW = cardW - 5;
@@ -2825,7 +3452,7 @@ export function ReportsView({
               ? Math.max(48, Math.max(sigPos.principalY, sigPos.teacherY) * PX_TO_MM + 38)
               : 48;
           if (cursorY > pageHeight - neededH) {
-            doc.addPage();
+            doc.addPage(paperCfg.jsPdfFormat, sheetOrient);
             cursorY = 14;
           }
           const sigBaseY = cursorY + 4;
@@ -2892,6 +3519,38 @@ export function ReportsView({
             );
           }
         }
+
+        const sheetEndPage = doc.getNumberOfPages();
+        const totalSheetPages = sheetEndPage - sheetStartPage + 1;
+        if (totalSheetPages > 1) {
+          const contdTitle = `${sheet.officialTitle.toUpperCase()}${cls ? ` (Kelas ${cls}${subjFilter ? ` · ${subjFilter}` : ''})` : ''}`;
+          for (let p = sheetStartPage; p <= sheetEndPage; p++) {
+            const pageInSheet = p - sheetStartPage + 1;
+            doc.setPage(p);
+            const curPageW = doc.internal.pageSize.getWidth();
+            const curPageH = doc.internal.pageSize.getHeight();
+            doc.setFont(pdfFont, 'italic');
+            doc.setFontSize(7.5);
+            doc.setTextColor(71, 85, 105);
+            if (p > sheetStartPage) {
+              doc.text(
+                `LANJUTAN — ${contdTitle} · Hal. ${pageInSheet} dari ${totalSheetPages}`,
+                marginX,
+                9
+              );
+            }
+            if (p < sheetEndPage) {
+              doc.text(
+                `Catatan: Data laporan masih menyambung ke halaman berikutnya (Hal. ${pageInSheet} dari ${totalSheetPages})`,
+                curPageW - marginX,
+                curPageH - 6,
+                { align: 'right' }
+              );
+            }
+            doc.setTextColor(0, 0, 0);
+          }
+          doc.setPage(sheetEndPage);
+        }
       });
 
       doc.save(`Laporan_E-Guru_${reportSlug}_${getTodayISO()}.pdf`);
@@ -2903,10 +3562,25 @@ export function ReportsView({
     }
   };
 
-  const handlePrintDirect = () => {
+  const handlePrintDirect = async () => {
     if (!validateBeforeExport()) return;
-    onToast('info', 'Membuka dialog cetak laporan resmi...');
-    window.print();
+    if (!previewRef.current) {
+      window.print();
+      return;
+    }
+    onToast('info', 'Menyiapkan halaman cetak bersambung resmi...');
+    try {
+      await printPreviewDomExact({
+        previewElement: previewRef.current,
+        title: reportSheets[0]?.officialTitle || 'Laporan Resmi Portal E-Guru',
+        orientation,
+        paperSize: effectivePaperSize,
+        cssPageSize: activePaperCfg.cssPageSize,
+        fontFamily: effectiveFontFamily,
+      });
+    } catch {
+      window.print();
+    }
   };
 
   const activePaperCfg = PAPER_SIZE_CONFIG[effectivePaperSize];
@@ -2914,7 +3588,7 @@ export function ReportsView({
     orientation === 'landscape' ? activePaperCfg.heightMm : activePaperCfg.widthMm;
   const chartCols = effectivePaperSize === 'A5' && orientation === 'portrait' ? 1 : 2;
 
-  const principalStampImage = resolvePrincipalStampImage(db);
+  const principalStampImage = resolvePrincipalStampImage(scopedReportDb);
   const stampOnKepsek = sigPos.showStamp;
   const stampOnGuru = false;
 
@@ -3142,7 +3816,7 @@ export function ReportsView({
                   Filter &amp; Pengaturan Cetak Laporan Resmi
                 </h2>
                 <span className="text-[11px] font-medium text-slate-500">
-                  · TA {reportAcademicYear} ({reportSemester}) · {selectedReportTypes.length} laporan · {selectedClasses.length} kelas · {selectedSubjects.length} mapel · {effectivePaperSize}
+                  · TA {reportAcademicYear} ({reportSemester}) · {selectedReportTypes.length} laporan · {selectedClasses.length} kelas · {effectiveSelectedSubjects.length} mapel{autoSubjectFromTeachers ? ' (Otomatis)' : ''} · {effectivePaperSize}
                 </span>
               </div>
               <p className="text-xs text-slate-500 mt-0.5">
@@ -3227,44 +3901,85 @@ export function ReportsView({
               className="text-xs font-semibold text-slate-700 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
             >
               <UserCheck className="w-4 h-4 text-indigo-600" />
-              Siap Cetak per Guru:
+              {canSelectAnyTeacherOrSigner ? 'Siap Cetak per Guru:' : 'Profil Guru Cetak:'}
             </label>
             <select
               id="rep-teacher-preset"
+              disabled={!canSelectAnyTeacherOrSigner}
               value={selectedTeacherId}
-              onChange={(e) => applyTeacherPrintPreset(e.target.value, true)}
-              className="w-full sm:max-w-md px-3 py-1.5 text-xs sm:text-sm border border-slate-200 rounded-lg bg-slate-50 focus:bg-white focus:outline-none focus:border-indigo-600 text-slate-800 font-medium"
+              onChange={(e) => {
+                if (!canSelectAnyTeacherOrSigner) return;
+                applyTeacherPrintPreset(e.target.value, true);
+              }}
+              className="w-full sm:max-w-md px-3 py-1.5 text-xs sm:text-sm border border-slate-200 rounded-lg bg-slate-50 focus:bg-white focus:outline-none focus:border-indigo-600 text-slate-800 font-medium disabled:bg-slate-100 disabled:text-slate-600 disabled:cursor-not-allowed"
             >
-              <option value="">--Semua Guru (Filter Manual)--</option>
-              {teachers.map((t) => {
-                const summaryText = formatTeacherAssignmentsSummary(t);
-                return (
-                  <option key={t.id} value={t.id}>
-                    {t.name}
-                    {summaryText && summaryText !== '-' ? ` — ${summaryText}` : ''}
-                  </option>
-                );
-              })}
+              {canSelectAnyTeacherOrSigner ? (
+                <>
+                  <option value="">--Semua Guru (Filter Manual)--</option>
+                  {teachers.map((t) => {
+                    const summaryText = formatTeacherAssignmentsSummary(
+                      t,
+                      settings.specialClassMemberships
+                    );
+                    return (
+                      <option key={t.id} value={t.id}>
+                        {t.name}
+                        {summaryText && summaryText !== '-' ? ` — ${summaryText}` : ''}
+                      </option>
+                    );
+                  })}
+                </>
+              ) : roleScope.matchedTeacher ? (
+                <option value={roleScope.matchedTeacher.id}>
+                  {roleScope.matchedTeacher.name} ({caps.role})
+                </option>
+              ) : (
+                <option value="">{session.userName} ({caps.role})</option>
+              )}
             </select>
             {activeTeacher && (
-              <button
-                type="button"
-                onClick={() => applyTeacherPrintPreset('', true)}
-                className="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-xs font-medium text-slate-600 inline-flex items-center gap-1 whitespace-nowrap self-start sm:self-auto"
-                title="Kembali ke filter manual semua kelas & mapel"
-              >
-                <RotateCcw className="w-3 h-3" />
-                Reset Guru
-              </button>
+              <div className="flex flex-wrap items-center gap-1.5 self-start sm:self-auto">
+                {teacherAssignmentOutOfSync && (
+                  <button
+                    type="button"
+                    onClick={() => applyTeacherPrintPreset(activeTeacher.id, true)}
+                    className="px-2.5 py-1.5 rounded-lg border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-xs font-semibold text-indigo-700 inline-flex items-center gap-1 whitespace-nowrap"
+                    title="Data guru berubah — klik untuk menyamakan ulang filter mapel & kelas"
+                  >
+                    <UserCheck className="w-3 h-3" />
+                    Terapkan Ulang
+                  </button>
+                )}
+                {canSelectAnyTeacherOrSigner && (
+                  <button
+                    type="button"
+                    onClick={() => applyTeacherPrintPreset('', true)}
+                    className="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-xs font-medium text-slate-600 inline-flex items-center gap-1 whitespace-nowrap"
+                    title="Kembali ke filter manual semua kelas & mapel"
+                  >
+                    <RotateCcw className="w-3 h-3" />
+                    Reset Guru
+                  </button>
+                )}
+              </div>
             )}
           </div>
-          {activeTeacher && (
+          {activeTeacher ? (
             <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-indigo-800 bg-indigo-50 border border-indigo-200 rounded-lg px-2.5 py-1.5">
               <span className="font-semibold">Penugasan Aktif:</span>
               <span>
-                {formatTeacherAssignmentsSummary(activeTeacher) || 'Belum ada mapel/kelas ditetapkan'}
+                {formatTeacherAssignmentsSummary(
+                  activeTeacher,
+                  settings.specialClassMemberships
+                ) || 'Belum ada mapel/kelas ditetapkan'}
               </span>
             </div>
+          ) : (
+            !caps.isAdmin && (
+              <div className="text-[11px] text-slate-600 bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-1.5">
+                <strong>Cakupan ({caps.role}):</strong> {roleScope.scopeSummary}
+              </div>
+            )
           )}
         </div>
 
@@ -3284,9 +3999,10 @@ export function ReportsView({
               <span className="truncate text-slate-800">
                 {selectedReportTypes.length === 0
                   ? '--Pilih Jenis Laporan--'
-                  : selectedReportTypes.length === REPORT_TYPE_OPTIONS.length
-                  ? `Semua Laporan (${REPORT_TYPE_OPTIONS.length})`
-                  : REPORT_TYPE_OPTIONS.filter((o) => selectedReportTypes.includes(o.id))
+                  : selectedReportTypes.length === availableReportTypeOptions.length
+                  ? `Semua Laporan (${availableReportTypeOptions.length})`
+                  : availableReportTypeOptions
+                      .filter((o) => selectedReportTypes.includes(o.id))
                       .map((o) => o.label)
                       .join(', ')}
               </span>
@@ -3299,11 +4015,11 @@ export function ReportsView({
                   <button
                     type="button"
                     onClick={() =>
-                      setSelectedReportTypes(REPORT_TYPE_OPTIONS.map((o) => o.id))
+                      setSelectedReportTypes(availableReportTypeOptions.map((o) => o.id))
                     }
                     className="font-semibold text-indigo-600 hover:underline"
                   >
-                    Pilih Semua ({REPORT_TYPE_OPTIONS.length})
+                    Pilih Semua ({availableReportTypeOptions.length})
                   </button>
                   <button
                     type="button"
@@ -3328,7 +4044,7 @@ export function ReportsView({
                   >
                     --Pilih Jenis Laporan--
                   </button>
-                  {REPORT_TYPE_OPTIONS.map((opt) => (
+                  {availableReportTypeOptions.map((opt) => (
                     <label
                       key={opt.id}
                       className="flex items-start gap-2.5 px-2.5 py-2 rounded-lg hover:bg-slate-50 cursor-pointer text-slate-800"
@@ -3413,20 +4129,36 @@ export function ReportsView({
                   >
                     --Pilih Kelas--
                   </button>
-                  {classOptions.map((cls) => (
-                    <label
-                      key={cls}
-                      className="flex items-center gap-2.5 px-2.5 py-1.5 rounded-lg hover:bg-slate-50 cursor-pointer text-sm text-slate-800"
-                    >
-                      <input
-                        type="checkbox"
-                        checked={selectedClasses.includes(cls)}
-                        onChange={() => toggleClassSelection(cls)}
-                        className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-600"
-                      />
-                      <span>{cls}</span>
-                    </label>
-                  ))}
+                  {classOptions.map((cls) => {
+                    const mappedSubjs = getSubjectsAssignedToClassFromTeachers(
+                      teachers,
+                      cls,
+                      activeTeacher
+                    );
+                    return (
+                      <label
+                        key={cls}
+                        className="flex items-center gap-2.5 px-2.5 py-1.5 rounded-lg hover:bg-slate-50 cursor-pointer text-sm text-slate-800"
+                      >
+                        <input
+                          type="checkbox"
+                          checked={selectedClasses.includes(cls)}
+                          onChange={() => toggleClassSelection(cls)}
+                          className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-600"
+                        />
+                        <span className="truncate">
+                          {isSpecialClass(cls, settings.specialClassMemberships)
+                            ? `${cls} (Khusus)`
+                            : cls}
+                        </span>
+                        {mappedSubjs.length > 0 && (
+                          <span className="ml-auto text-[10px] px-1.5 py-0.5 rounded bg-indigo-50 border border-indigo-200 text-indigo-700 font-medium truncate max-w-[110px]">
+                            {mappedSubjs.join(', ')}
+                          </span>
+                        )}
+                      </label>
+                    );
+                  })}
                 </div>
               </div>
             )}
@@ -3434,7 +4166,10 @@ export function ReportsView({
 
           <div className="relative" ref={subjectDropdownRef}>
             <span className="block text-xs font-semibold text-slate-700 mb-1.5">
-              Mata Pelajaran (Multi-Select)
+              Mata Pelajaran{' '}
+              <span className="text-[11px] font-semibold text-indigo-600">
+                {autoSubjectFromTeachers ? '(Otomatis · Data Guru)' : '(Filter Manual)'}
+              </span>
             </span>
             <button
               type="button"
@@ -3442,7 +4177,11 @@ export function ReportsView({
               className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg bg-white text-left flex items-center justify-between gap-2 focus:outline-none focus:border-indigo-600"
             >
               <span className="truncate text-slate-800">
-                {selectedSubjects.length === 0
+                {autoSubjectFromTeachers
+                  ? effectiveSelectedSubjects.length > 0
+                    ? `Otomatis: ${effectiveSelectedSubjects.join(', ')}`
+                    : 'Otomatis sesuai Data Guru'
+                  : selectedSubjects.length === 0
                   ? '--Pilih Mapel--'
                   : selectedSubjects.length === subjectOptions.length && subjectOptions.length > 0
                   ? `Semua Mata Pelajaran (${subjectOptions.length})`
@@ -3453,37 +4192,43 @@ export function ReportsView({
 
             {subjectDropdownOpen && (
               <div className="absolute left-0 right-0 mt-1.5 z-30 bg-white border border-slate-200 rounded-xl shadow-lg p-2 space-y-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAutoSubjectFromTeachers(true);
+                    setSubjectDropdownOpen(false);
+                  }}
+                  className={`w-full text-left px-2.5 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
+                    autoSubjectFromTeachers
+                      ? 'bg-indigo-50 text-indigo-700 border border-indigo-200'
+                      : 'bg-slate-50 text-slate-700 hover:bg-indigo-50 hover:text-indigo-700'
+                  }`}
+                >
+                  ✓ Otomatis sesuai Data Guru per Kelas
+                </button>
                 <div className="flex items-center justify-between px-2 py-1 border-b border-slate-100 text-xs">
                   <button
                     type="button"
-                    onClick={() => setSelectedSubjects(subjectOptions)}
+                    onClick={() => {
+                      setAutoSubjectFromTeachers(false);
+                      setSelectedSubjects(subjectOptions);
+                    }}
                     className="font-semibold text-indigo-600 hover:underline"
                   >
-                    Pilih Semua
+                    Pilih Semua Manual
                   </button>
                   <button
                     type="button"
-                    onClick={() => setSelectedSubjects([])}
+                    onClick={() => {
+                      setAutoSubjectFromTeachers(false);
+                      setSelectedSubjects([]);
+                    }}
                     className="text-slate-500 hover:text-slate-700"
                   >
                     Kosongkan
                   </button>
                 </div>
                 <div className="max-h-48 overflow-y-auto space-y-0.5 pt-1">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setSelectedSubjects([]);
-                      setSubjectDropdownOpen(false);
-                    }}
-                    className={`w-full text-left px-2.5 py-1.5 rounded-lg text-sm transition-colors ${
-                      selectedSubjects.length === 0
-                        ? 'bg-indigo-50 text-indigo-700 font-semibold'
-                        : 'text-slate-600 hover:bg-slate-50'
-                    }`}
-                  >
-                    --Pilih Mapel--
-                  </button>
                   {subjectOptions.map((subj) => (
                     <label
                       key={subj}
@@ -3491,7 +4236,11 @@ export function ReportsView({
                     >
                       <input
                         type="checkbox"
-                        checked={selectedSubjects.includes(subj)}
+                        checked={
+                          autoSubjectFromTeachers
+                            ? effectiveSelectedSubjects.includes(subj)
+                            : selectedSubjects.includes(subj)
+                        }
                         onChange={() => toggleSubjectSelection(subj)}
                         className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-600"
                       />
@@ -3654,29 +4403,44 @@ export function ReportsView({
               />
               TTD Pemilik Akun
             </label>
-            <div className="inline-flex items-center p-1 bg-slate-100 rounded-lg text-xs">
-              <button
-                type="button"
-                onClick={() => setOrientation('portrait')}
-                className={`px-2.5 py-1 rounded-md font-medium transition-colors ${
-                  orientation === 'portrait'
-                    ? 'bg-white text-slate-900 shadow-xs'
-                    : 'text-slate-600 hover:text-slate-900'
-                }`}
+            <div className="inline-flex items-center gap-1.5">
+              <div
+                className="inline-flex items-center p-1 bg-slate-100 rounded-lg text-xs"
+                title="Orientasi kertas default untuk seluruh halaman yang tidak diatur khusus"
               >
-                Portrait
-              </button>
-              <button
-                type="button"
-                onClick={() => setOrientation('landscape')}
-                className={`px-2.5 py-1 rounded-md font-medium transition-colors ${
-                  orientation === 'landscape'
-                    ? 'bg-white text-slate-900 shadow-xs'
-                    : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                Landscape
-              </button>
+                <button
+                  type="button"
+                  onClick={() => setOrientation('portrait')}
+                  className={`px-2.5 py-1 rounded-md font-medium transition-colors ${
+                    orientation === 'portrait'
+                      ? 'bg-white text-slate-900 shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  Portrait
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setOrientation('landscape')}
+                  className={`px-2.5 py-1 rounded-md font-medium transition-colors ${
+                    orientation === 'landscape'
+                      ? 'bg-white text-slate-900 shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  Landscape
+                </button>
+              </div>
+              {customOrientationKeys.length > 0 && (
+                <button
+                  type="button"
+                  onClick={resetAllSheetOrientations}
+                  title="Kembalikan seluruh halaman kustom agar mengikuti orientasi default global"
+                  className="px-2 py-1 rounded-md border border-amber-200 bg-amber-50 hover:bg-amber-100 text-amber-800 text-[11px] font-semibold transition-colors"
+                >
+                  Reset {customOrientationKeys.length} kustom
+                </button>
+              )}
             </div>
           </div>
         </div>
@@ -3752,7 +4516,7 @@ export function ReportsView({
                 onChange={(e) => {
                   const nextId = e.target.value;
                   setSignerAccountId(nextId);
-                  if (nextId && nextId !== '__AUTO__') {
+                  if (canSelectAnyTeacherOrSigner && nextId && nextId !== '__AUTO__') {
                     const matchedTeacher = findTeacherForAccount(nextId);
                     if (
                       matchedTeacher &&
@@ -3765,9 +4529,16 @@ export function ReportsView({
                 }}
                 className="w-full px-3 py-2 text-xs sm:text-sm border border-slate-200 rounded-lg bg-white focus:outline-none focus:border-indigo-600"
               >
-                <option value="">--Pilih Penandatangan--</option>
+                {canSelectAnyTeacherOrSigner && (
+                  <option value="">--Pilih Penandatangan--</option>
+                )}
                 <option value="__AUTO__">Otomatis Sesuai Akun Login ({activeSigner.name})</option>
-                {accounts.map((acc) => (
+                {(canSelectAnyTeacherOrSigner
+                  ? accounts
+                  : roleScope.matchedAccount
+                  ? [roleScope.matchedAccount]
+                  : []
+                ).map((acc) => (
                   <option key={acc.id} value={acc.id}>
                     {acc.name} — {acc.role}
                   </option>
@@ -4706,11 +5477,20 @@ export function ReportsView({
           ) : (
             reportSheets.map((sheet, sheetIdx) => {
               const cls = sheet.className;
+              const sheetOrient = getSheetOrientation(sheet.key);
+              const sheetPaperWidthMm =
+                sheetOrient === 'landscape' ? activePaperCfg.heightMm : activePaperCfg.widthMm;
+              const sheetChartCols =
+                effectivePaperSize === 'A5' && sheetOrient === 'portrait' ? 1 : 2;
+              const isCustomOrient = sheetOrient !== orientation;
+              const sameTypeCount = reportSheets.filter(
+                (s) => s.reportType === sheet.reportType
+              ).length;
 
               const renderSignatureZone = () => {
                 if (!showTtdKepsek && !showTtdGuru) return null;
                 return (
-                  <div className="print-avoid-break" style={{ marginTop: '24px', paddingTop: '8px' }}>
+                  <div data-sig-zone="true" className="print-avoid-break" style={{ marginTop: '24px', paddingTop: '8px' }}>
                     {sigPos.preset === 'bebas' ? (
                       <div
                         ref={sheetIdx === 0 ? sigCanvasRef : undefined}
@@ -5071,14 +5851,641 @@ export function ReportsView({
                 );
               };
 
+              const renderSheetTopBar = (partInfo?: { partIdx: number; totalParts: number }) => (
+                <div
+                  data-export-ignore="true"
+                  className="no-print mb-3 pb-2 border-b border-dashed border-slate-200 flex flex-wrap items-center justify-between gap-2 text-[11px] font-sans text-slate-500"
+                >
+                  <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                    <span className="font-semibold text-indigo-700">
+                      {reportSheets.length > 1
+                        ? `Lembaran ${sheetIdx + 1} dari ${reportSheets.length}`
+                        : 'Lembaran 1'}
+                      {cls ? ` · Kelas ${cls}` : ''}
+                      {sheet.subject ? ` · ${sheet.subject}` : ''} — {sheet.label}
+                      {partInfo && partInfo.totalParts > 1
+                        ? ` (Bagian ${partInfo.partIdx + 1}/${partInfo.totalParts})`
+                        : ''}
+                    </span>
+                    {isCustomOrient && (
+                      <span className="px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-800 text-[10px] font-semibold">
+                        Orientasi Kustom
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                    <div
+                      className="inline-flex items-center p-0.5 bg-slate-100 border border-slate-200 rounded-md text-[10px]"
+                      role="group"
+                      aria-label={`Orientasi ${sheet.label}${cls ? ` Kelas ${cls}` : ''}`}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => setSingleSheetOrientation(sheet.key, 'portrait')}
+                        className={`px-2 py-0.5 rounded font-semibold transition-colors ${
+                          sheetOrient === 'portrait'
+                            ? 'bg-white text-slate-900 shadow-xs'
+                            : 'text-slate-600 hover:text-slate-900'
+                        }`}
+                      >
+                        Portrait
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setSingleSheetOrientation(sheet.key, 'landscape')}
+                        className={`px-2 py-0.5 rounded font-semibold transition-colors ${
+                          sheetOrient === 'landscape'
+                            ? 'bg-white text-slate-900 shadow-xs'
+                            : 'text-slate-600 hover:text-slate-900'
+                        }`}
+                      >
+                        Landscape
+                      </button>
+                    </div>
+                    {sameTypeCount > 1 && (
+                      <button
+                        type="button"
+                        onClick={() => applyOrientationToReportType(sheet.reportType, sheetOrient)}
+                        title={`Terapkan orientasi ${
+                          sheetOrient === 'portrait' ? 'Portrait' : 'Landscape'
+                        } ke seluruh lembaran ${sheet.label}`}
+                        className="px-2 py-0.5 rounded border border-slate-200 bg-white hover:bg-slate-50 text-slate-600 text-[10px] font-medium transition-colors"
+                      >
+                        Samakan semua {sheet.label}
+                      </button>
+                    )}
+                    {isCustomOrient && (
+                      <button
+                        type="button"
+                        onClick={() => resetSingleSheetOrientation(sheet.key)}
+                        title="Kembalikan orientasi halaman ini ke default global"
+                        className="px-2 py-0.5 rounded border border-amber-200 bg-amber-50 hover:bg-amber-100 text-amber-800 text-[10px] font-medium transition-colors"
+                      >
+                        Ikuti Default
+                      </button>
+                    )}
+                  </div>
+                </div>
+              );
+
+              const renderKopBlock = () => {
+                if (!showKop) return null;
+                return (
+                  <div
+                    data-kop-wrapper="true"
+                    style={{ borderBottom: '4px double #000000', paddingBottom: '10px', marginBottom: '16px' }}
+                  >
+                    <table data-layout-table="true" style={{ width: '100%', borderCollapse: 'collapse' }}>
+                      <tbody>
+                        <tr>
+                          <td
+                            style={{
+                              width: `${Math.max(76, kopLeftSize + 14)}px`,
+                              textAlign: 'center',
+                              verticalAlign: 'middle',
+                              padding: '0 6px',
+                              border: 'none',
+                            }}
+                          >
+                            {settings.kopSurat.logoLeft && (
+                              <img
+                                src={settings.kopSurat.logoLeft}
+                                alt="Logo Instansi Kiri"
+                                style={{
+                                  width: `${kopLeftSize}px`,
+                                  height: `${kopLeftSize}px`,
+                                  objectFit: 'contain',
+                                  display: 'inline-block',
+                                }}
+                              />
+                            )}
+                          </td>
+                          <td
+                            style={{
+                              fontFamily: getPrintFontCss(settings.kopSurat.fontFamily),
+                              verticalAlign: 'middle',
+                              lineHeight: `${Math.round(kopLineSpacing * 100)}%`,
+                              padding: '0 4px',
+                              border: 'none',
+                            }}
+                          >
+                            {KOP_LINE_KEYS.map((key, idx) => {
+                              const text = settings.kopSurat[key];
+                              if (!text) return null;
+                              const s = resolveKopLineStyle(settings.kopSurat, key);
+                              return (
+                                <div
+                                  key={key}
+                                  style={{
+                                    margin: 0,
+                                    padding: 0,
+                                    lineHeight: `${Math.round(kopLineSpacing * 100)}%`,
+                                    fontSize: `${s.fontSize}pt`,
+                                    fontWeight: s.bold ? 700 : 400,
+                                    fontStyle: s.italic ? 'italic' : 'normal',
+                                    textDecoration: s.underline ? 'underline' : 'none',
+                                    textAlign: s.align,
+                                    ...(s.align === 'justify' ? { textAlignLast: 'justify' as const } : {}),
+                                    ...(idx < 3 ? { textTransform: 'uppercase' as const } : {}),
+                                    ...(key === 'line4' ? { marginTop: '3px' } : {}),
+                                  }}
+                                >
+                                  {text}
+                                </div>
+                              );
+                            })}
+                          </td>
+                          <td
+                            style={{
+                              width: `${Math.max(76, kopRightSize + 14)}px`,
+                              textAlign: 'center',
+                              verticalAlign: 'middle',
+                              padding: '0 6px',
+                              border: 'none',
+                            }}
+                          >
+                            {settings.kopSurat.logoRight && (
+                              <img
+                                src={settings.kopSurat.logoRight}
+                                alt="Logo Sekolah Kanan"
+                                style={{
+                                  width: `${kopRightSize}px`,
+                                  height: `${kopRightSize}px`,
+                                  objectFit: 'contain',
+                                  display: 'inline-block',
+                                }}
+                              />
+                            )}
+                          </td>
+                        </tr>
+                      </tbody>
+                    </table>
+                  </div>
+                );
+              };
+
+              const renderDocTitleBlock = () => (
+                <div data-doc-title="true" style={{ textAlign: 'center', marginBottom: '14px' }}>
+                  <h2
+                    style={{
+                      fontSize: '12pt',
+                      fontWeight: 700,
+                      textTransform: 'uppercase',
+                      textDecoration: 'underline',
+                      textUnderlineOffset: '3px',
+                      margin: 0,
+                    }}
+                  >
+                    {sheet.officialTitle}
+                  </h2>
+                  <p style={{ fontSize: '9pt', marginTop: '4px', marginBottom: 0, color: '#334155' }}>
+                    {sheet.subtitle}
+                  </p>
+                </div>
+              );
+
+              if (sheet.reportType === 'attendance' && cls) {
+                const subjFilter = sheet.subject;
+                const { classStudents, classJournals } = getAttendanceBlockForClass(cls, subjFilter);
+                const { chunks: attChunks, nameMaxMm } = splitAttendanceColumnsIntoChunks({
+                  students: classStudents,
+                  items: classJournals,
+                  usableWidthMm: sheetPaperWidthMm - 24,
+                  orientation: sheetOrient,
+                  paperSize: effectivePaperSize,
+                });
+
+                return (
+                  <React.Fragment key={sheet.key}>
+                    {attChunks.map((chunk, chunkIdx) => {
+                      const isFirstPart = chunkIdx === 0;
+                      const isLastPart = chunkIdx === attChunks.length - 1;
+                      const hasPageBreak = sheetIdx > 0 || chunkIdx > 0;
+                      const rangeDesc =
+                        chunk.items.length > 0
+                          ? `Pertemuan ${chunk.startIndex + 1}–${chunk.endIndex}`
+                          : 'Rekap Total';
+                      const partSuffix =
+                        attChunks.length > 1
+                          ? ` · Bagian ${chunkIdx + 1} dari ${attChunks.length} (${rangeDesc}${
+                              chunk.includeSummary && chunk.items.length > 0 ? ' + Rekap' : ''
+                            })`
+                          : '';
+
+                      return (
+                        <div
+                          key={`${sheet.key}__att_part_${chunk.partIndex}`}
+                          data-report-sheet="true"
+                          data-orientation={sheetOrient}
+                          data-page-break={hasPageBreak ? 'true' : 'false'}
+                          style={{
+                            width: `${sheetPaperWidthMm}mm`,
+                            minWidth: `${sheetPaperWidthMm}mm`,
+                            padding: '12mm',
+                            fontFamily: getPrintFontCss(effectiveFontFamily),
+                            backgroundColor: '#ffffff',
+                            color: '#000000',
+                          }}
+                          className={`mx-auto bg-white border border-slate-200 shadow-sm text-black print:!w-full print:!min-w-0 print:!p-0 print:!border-0 print:!shadow-none print:!m-0 ${
+                            hasPageBreak ? 'print-page-break' : ''
+                          }`}
+                        >
+                          {renderSheetTopBar(
+                            attChunks.length > 1
+                              ? { partIdx: chunkIdx, totalParts: attChunks.length }
+                              : undefined
+                          )}
+
+                          {isFirstPart ? (
+                            <>
+                              {renderKopBlock()}
+                              {renderDocTitleBlock()}
+                            </>
+                          ) : (
+                            <div
+                              data-doc-title="true"
+                              style={{
+                                borderBottom: '1.5px solid #334155',
+                                paddingBottom: '6px',
+                                marginBottom: '12px',
+                                display: 'flex',
+                                justifyContent: 'space-between',
+                                alignItems: 'baseline',
+                                gap: '12px',
+                              }}
+                            >
+                              <div>
+                                <div
+                                  style={{
+                                    fontSize: '9.5pt',
+                                    fontWeight: 700,
+                                    textTransform: 'uppercase',
+                                    color: '#0f172a',
+                                  }}
+                                >
+                                  LANJUTAN — {sheet.officialTitle} (Kelas {cls}
+                                  {subjFilter ? ` · ${subjFilter}` : ''})
+                                </div>
+                                <div
+                                  style={{
+                                    fontSize: '7.5pt',
+                                    fontStyle: 'italic',
+                                    color: '#475569',
+                                    marginTop: '2px',
+                                  }}
+                                >
+                                  Sambungan kolom tanggal dari halaman sebelumnya · Bagian{' '}
+                                  {chunkIdx + 1} dari {attChunks.length}
+                                </div>
+                              </div>
+                              <div
+                                style={{
+                                  fontSize: '8pt',
+                                  fontWeight: 700,
+                                  color: '#1e293b',
+                                  whiteSpace: 'nowrap',
+                                }}
+                              >
+                                Bagian {chunkIdx + 1}/{attChunks.length}
+                              </div>
+                            </div>
+                          )}
+
+                          <div style={{ marginBottom: isLastPart ? '20px' : '10px' }}>
+                            <h3 style={{ fontSize: '10pt', fontWeight: 700, marginBottom: '6px' }}>
+                              Leger Kehadiran Mendatar — Kelas {cls}
+                              {subjFilter ? ` (${subjFilter})` : ''}
+                              {partSuffix}
+                            </h3>
+                            <table
+                              className="report-data-table"
+                              data-repeat-cols="4"
+                              style={{
+                                width: '100%',
+                                borderCollapse: 'collapse',
+                                fontSize: '7.5pt',
+                              }}
+                            >
+                              <thead>
+                                <tr style={{ backgroundColor: '#f1f5f9' }}>
+                                  <th
+                                    style={{
+                                      border: '1px solid #000',
+                                      padding: '4px 3px',
+                                      textAlign: 'center',
+                                      width: '26px',
+                                    }}
+                                  >
+                                    No
+                                  </th>
+                                  <th
+                                    style={{
+                                      border: '1px solid #000',
+                                      padding: '4px',
+                                      whiteSpace: 'nowrap',
+                                    }}
+                                  >
+                                    NIS
+                                  </th>
+                                  <th
+                                    style={{
+                                      border: '1px solid #000',
+                                      padding: '4px',
+                                      whiteSpace: 'nowrap',
+                                    }}
+                                  >
+                                    NISN
+                                  </th>
+                                  <th
+                                    style={{
+                                      border: '1px solid #000',
+                                      padding: '4px 6px',
+                                      textAlign: 'left',
+                                      maxWidth: `${nameMaxMm}mm`,
+                                    }}
+                                  >
+                                    Nama Siswa
+                                  </th>
+                                  {chunk.items.map((j) => (
+                                    <th
+                                      key={j.id}
+                                      style={{
+                                        border: '1px solid #000',
+                                        padding: '4px 2px',
+                                        textAlign: 'center',
+                                        whiteSpace: 'nowrap',
+                                      }}
+                                    >
+                                      {formatCompactDateId(j.date)}
+                                    </th>
+                                  ))}
+                                  {chunk.includeSummary && (
+                                    <>
+                                      <th
+                                        style={{
+                                          border: '1px solid #000',
+                                          borderLeft: '2px solid #000',
+                                          padding: '4px 3px',
+                                          textAlign: 'center',
+                                        }}
+                                      >
+                                        H
+                                      </th>
+                                      <th
+                                        style={{
+                                          border: '1px solid #000',
+                                          padding: '4px 3px',
+                                          textAlign: 'center',
+                                        }}
+                                      >
+                                        S
+                                      </th>
+                                      <th
+                                        style={{
+                                          border: '1px solid #000',
+                                          padding: '4px 3px',
+                                          textAlign: 'center',
+                                        }}
+                                      >
+                                        I
+                                      </th>
+                                      <th
+                                        style={{
+                                          border: '1px solid #000',
+                                          padding: '4px 3px',
+                                          textAlign: 'center',
+                                        }}
+                                      >
+                                        A
+                                      </th>
+                                      <th
+                                        style={{
+                                          border: '1px solid #000',
+                                          padding: '4px 3px',
+                                          textAlign: 'center',
+                                        }}
+                                      >
+                                        D
+                                      </th>
+                                      <th
+                                        style={{
+                                          border: '1px solid #000',
+                                          padding: '4px 5px',
+                                          textAlign: 'right',
+                                          whiteSpace: 'nowrap',
+                                        }}
+                                      >
+                                        %
+                                      </th>
+                                    </>
+                                  )}
+                                </tr>
+                              </thead>
+                              <tbody>
+                                {classStudents.length === 0 ? (
+                                  <tr>
+                                    <td
+                                      colSpan={
+                                        4 + chunk.items.length + (chunk.includeSummary ? 6 : 0)
+                                      }
+                                      style={{
+                                        border: '1px solid #000',
+                                        padding: '10px',
+                                        textAlign: 'center',
+                                        color: '#64748b',
+                                      }}
+                                    >
+                                      Belum ada data siswa di kelas {cls}.
+                                    </td>
+                                  </tr>
+                                ) : (
+                                  classStudents.map((st, idx) => {
+                                    const totalCounts: Record<AttendanceStatus, number> = {
+                                      H: 0,
+                                      S: 0,
+                                      I: 0,
+                                      A: 0,
+                                      D: 0,
+                                    };
+                                    if (chunk.includeSummary) {
+                                      classJournals.forEach((j) => {
+                                        const code = j.attendance[st.id]?.status ?? 'H';
+                                        totalCounts[code] += 1;
+                                      });
+                                    }
+                                    const codes = chunk.items.map(
+                                      (j) => j.attendance[st.id]?.status ?? 'H'
+                                    );
+                                    const pct =
+                                      classJournals.length > 0
+                                        ? `${((totalCounts.H / classJournals.length) * 100).toFixed(0)}%`
+                                        : '-';
+                                    return (
+                                      <tr key={st.id}>
+                                        <td
+                                          style={{
+                                            border: '1px solid #000',
+                                            padding: '3.5px 3px',
+                                            textAlign: 'center',
+                                          }}
+                                          className="tabular-nums"
+                                        >
+                                          {idx + 1}
+                                        </td>
+                                        <td
+                                          style={{
+                                            border: '1px solid #000',
+                                            padding: '3.5px 4px',
+                                            whiteSpace: 'nowrap',
+                                          }}
+                                          className="tabular-nums"
+                                        >
+                                          {st.nis}
+                                        </td>
+                                        <td
+                                          style={{
+                                            border: '1px solid #000',
+                                            padding: '3.5px 4px',
+                                            whiteSpace: 'nowrap',
+                                          }}
+                                          className="tabular-nums"
+                                        >
+                                          {st.nisn || '-'}
+                                        </td>
+                                        <td
+                                          style={{
+                                            border: '1px solid #000',
+                                            padding: '3.5px 5px',
+                                            maxWidth: `${nameMaxMm}mm`,
+                                            whiteSpace: 'normal',
+                                            wordBreak: 'break-word',
+                                            lineHeight: 1.2,
+                                          }}
+                                        >
+                                          {st.name}
+                                        </td>
+                                        {codes.map((c, cIdx) => (
+                                          <td
+                                            key={cIdx}
+                                            style={{
+                                              border: '1px solid #000',
+                                              padding: '3.5px 2px',
+                                              textAlign: 'center',
+                                              fontWeight: 600,
+                                            }}
+                                          >
+                                            {c}
+                                          </td>
+                                        ))}
+                                        {chunk.includeSummary && (
+                                          <>
+                                            <td
+                                              style={{
+                                                border: '1px solid #000',
+                                                borderLeft: '2px solid #000',
+                                                padding: '3.5px 3px',
+                                                textAlign: 'center',
+                                              }}
+                                            >
+                                              {totalCounts.H}
+                                            </td>
+                                            <td
+                                              style={{
+                                                border: '1px solid #000',
+                                                padding: '3.5px 3px',
+                                                textAlign: 'center',
+                                              }}
+                                            >
+                                              {totalCounts.S}
+                                            </td>
+                                            <td
+                                              style={{
+                                                border: '1px solid #000',
+                                                padding: '3.5px 3px',
+                                                textAlign: 'center',
+                                              }}
+                                            >
+                                              {totalCounts.I}
+                                            </td>
+                                            <td
+                                              style={{
+                                                border: '1px solid #000',
+                                                padding: '3.5px 3px',
+                                                textAlign: 'center',
+                                              }}
+                                            >
+                                              {totalCounts.A}
+                                            </td>
+                                            <td
+                                              style={{
+                                                border: '1px solid #000',
+                                                padding: '3.5px 3px',
+                                                textAlign: 'center',
+                                              }}
+                                            >
+                                              {totalCounts.D}
+                                            </td>
+                                            <td
+                                              style={{
+                                                border: '1px solid #000',
+                                                padding: '3.5px 5px',
+                                                textAlign: 'right',
+                                                fontWeight: 700,
+                                              }}
+                                            >
+                                              {pct}
+                                            </td>
+                                          </>
+                                        )}
+                                      </tr>
+                                    );
+                                  })
+                                )}
+                              </tbody>
+                            </table>
+                          </div>
+
+                          {!isLastPart ? (
+                            <div
+                              style={{
+                                marginTop: '8px',
+                                paddingTop: '5px',
+                                borderTop: '1px dashed #64748b',
+                                display: 'flex',
+                                justifyContent: 'space-between',
+                                alignItems: 'center',
+                                fontSize: '7.5pt',
+                                fontStyle: 'italic',
+                                color: '#334155',
+                              }}
+                            >
+                              <span>
+                                Catatan: Kolom tanggal leger kehadiran masih menyambung ke halaman
+                                selanjutnya (Bagian {chunkIdx + 2} dari {attChunks.length}).
+                              </span>
+                              <span style={{ fontWeight: 600, fontStyle: 'normal' }}>
+                                Bagian {chunkIdx + 1}/{attChunks.length}
+                              </span>
+                            </div>
+                          ) : (
+                            renderSignatureZone()
+                          )}
+                        </div>
+                      );
+                    })}
+                  </React.Fragment>
+                );
+              }
+
               return (
                 <div
                   key={sheet.key}
                   data-report-sheet="true"
+                  data-orientation={sheetOrient}
                   data-page-break={sheetIdx > 0 ? 'true' : 'false'}
                   style={{
-                    width: `${activePaperWidthMm}mm`,
-                    minWidth: `${activePaperWidthMm}mm`,
+                    width: `${sheetPaperWidthMm}mm`,
+                    minWidth: `${sheetPaperWidthMm}mm`,
                     padding: '12mm',
                     fontFamily: getPrintFontCss(effectiveFontFamily),
                     backgroundColor: '#ffffff',
@@ -5088,140 +6495,18 @@ export function ReportsView({
                     sheetIdx > 0 ? 'print-page-break' : ''
                   }`}
                 >
-                  {/* Screen-only page indicator */}
-                  {reportSheets.length > 1 && (
-                    <div
-                      data-export-ignore="true"
-                      className="no-print mb-3 pb-2 border-b border-dashed border-slate-200 flex items-center justify-between text-[11px] font-sans text-slate-500"
-                    >
-                      <span className="font-semibold text-indigo-700">
-                        Lembaran {sheetIdx + 1} dari {reportSheets.length}
-                        {cls ? ` · Kelas ${cls}` : ''} — {sheet.label}
-                      </span>
-                      <span>Lembaran terpisah saat cetak / unduh PDF &amp; Word</span>
-                    </div>
-                  )}
+                  {renderSheetTopBar()}
+                  {renderKopBlock()}
+                  {renderDocTitleBlock()}
 
-                  {/* KOP SURAT DINAS */}
-                  {showKop && (
-                    <div
-                      data-kop-wrapper="true"
-                      style={{ borderBottom: '4px double #000000', paddingBottom: '10px', marginBottom: '16px' }}
-                    >
-                      <table data-layout-table="true" style={{ width: '100%', borderCollapse: 'collapse' }}>
-                        <tbody>
-                          <tr>
-                            <td
-                              style={{
-                                width: `${Math.max(76, kopLeftSize + 14)}px`,
-                                textAlign: 'center',
-                                verticalAlign: 'middle',
-                                padding: '0 6px',
-                                border: 'none',
-                              }}
-                            >
-                              {settings.kopSurat.logoLeft && (
-                                <img
-                                  src={settings.kopSurat.logoLeft}
-                                  alt="Logo Instansi Kiri"
-                                  style={{
-                                    width: `${kopLeftSize}px`,
-                                    height: `${kopLeftSize}px`,
-                                    objectFit: 'contain',
-                                    display: 'inline-block',
-                                  }}
-                                />
-                              )}
-                            </td>
-                            <td
-                              style={{
-                                fontFamily: getPrintFontCss(settings.kopSurat.fontFamily),
-                                verticalAlign: 'middle',
-                                lineHeight: `${Math.round(kopLineSpacing * 100)}%`,
-                                padding: '0 4px',
-                                border: 'none',
-                              }}
-                            >
-                              {KOP_LINE_KEYS.map((key, idx) => {
-                                const text = settings.kopSurat[key];
-                                if (!text) return null;
-                                const s = resolveKopLineStyle(settings.kopSurat, key);
-                                return (
-                                  <div
-                                    key={key}
-                                    style={{
-                                      margin: 0,
-                                      padding: 0,
-                                      lineHeight: `${Math.round(kopLineSpacing * 100)}%`,
-                                      fontSize: `${s.fontSize}pt`,
-                                      fontWeight: s.bold ? 700 : 400,
-                                      fontStyle: s.italic ? 'italic' : 'normal',
-                                      textDecoration: s.underline ? 'underline' : 'none',
-                                      textAlign: s.align,
-                                      ...(s.align === 'justify' ? { textAlignLast: 'justify' as const } : {}),
-                                      ...(idx < 3 ? { textTransform: 'uppercase' as const } : {}),
-                                      ...(key === 'line4' ? { marginTop: '3px' } : {}),
-                                    }}
-                                  >
-                                    {text}
-                                  </div>
-                                );
-                              })}
-                            </td>
-                            <td
-                              style={{
-                                width: `${Math.max(76, kopRightSize + 14)}px`,
-                                textAlign: 'center',
-                                verticalAlign: 'middle',
-                                padding: '0 6px',
-                                border: 'none',
-                              }}
-                            >
-                              {settings.kopSurat.logoRight && (
-                                <img
-                                  src={settings.kopSurat.logoRight}
-                                  alt="Logo Sekolah Kanan"
-                                  style={{
-                                    width: `${kopRightSize}px`,
-                                    height: `${kopRightSize}px`,
-                                    objectFit: 'contain',
-                                    display: 'inline-block',
-                                  }}
-                                />
-                              )}
-                            </td>
-                          </tr>
-                        </tbody>
-                      </table>
-                    </div>
-                  )}
-
-                  {/* Judul Dokumen per Lembaran */}
-                  <div style={{ textAlign: 'center', marginBottom: '14px' }}>
-                    <h2
-                      style={{
-                        fontSize: '12pt',
-                        fontWeight: 700,
-                        textTransform: 'uppercase',
-                        textDecoration: 'underline',
-                        textUnderlineOffset: '3px',
-                        margin: 0,
-                      }}
-                    >
-                      {sheet.officialTitle}
-                    </h2>
-                    <p style={{ fontSize: '9pt', marginTop: '4px', marginBottom: 0, color: '#334155' }}>
-                      {sheet.subtitle}
-                    </p>
-                  </div>
-
-                  {/* 1. Jurnal Mengajar per Kelas */}
+                  {/* 1. Jurnal Mengajar per Kelas & Mata Pelajaran */}
                   {sheet.reportType === 'journal' && cls && (() => {
-                    const classJournals = filteredJournals.filter((j) => j.className === cls);
+                    const subjFilter = sheet.subject;
+                    const classJournals = getJournalsForClassAndSubject(cls, subjFilter);
                     return (
                       <div style={{ marginBottom: '20px' }}>
                         <h3 style={{ fontSize: '10pt', fontWeight: 700, marginBottom: '6px' }}>
-                          Jurnal Kegiatan Mengajar — Kelas {cls}
+                          Jurnal Kegiatan Mengajar — Kelas {cls}{subjFilter ? ` (${subjFilter})` : ''}
                         </h3>
                         <table className="report-data-table" style={{ width: '100%', borderCollapse: 'collapse', fontSize: '8pt' }}>
                           <thead>
@@ -5240,7 +6525,7 @@ export function ReportsView({
                             {classJournals.length === 0 ? (
                               <tr>
                                 <td colSpan={8} style={{ border: '1px solid #000', padding: '12px', textAlign: 'center', color: '#64748b' }}>
-                                  Tidak ada catatan jurnal mengajar untuk kelas {cls} pada filter terpilih.
+                                  Tidak ada catatan jurnal mengajar untuk kelas {cls}{subjFilter ? ` (${subjFilter})` : ''} pada filter terpilih.
                                 </td>
                               </tr>
                             ) : (
@@ -5278,83 +6563,12 @@ export function ReportsView({
                     );
                   })()}
 
-                  {/* 2. Leger Kehadiran Mendatar per Kelas */}
-                  {sheet.reportType === 'attendance' && cls && (() => {
-                    const { classStudents, classJournals } = getAttendanceBlockForClass(cls);
-                    return (
-                      <div style={{ marginBottom: '20px' }}>
-                        <h3 style={{ fontSize: '10pt', fontWeight: 700, marginBottom: '6px' }}>
-                          Leger Kehadiran Mendatar — Kelas {cls}
-                        </h3>
-                        <table className="report-data-table" style={{ width: '100%', borderCollapse: 'collapse', fontSize: '7.5pt' }}>
-                          <thead>
-                            <tr style={{ backgroundColor: '#f1f5f9' }}>
-                              <th style={{ border: '1px solid #000', padding: '4px', textAlign: 'center', width: '28px' }}>No</th>
-                              <th style={{ border: '1px solid #000', padding: '4px', whiteSpace: 'nowrap' }}>NIS</th>
-                              <th style={{ border: '1px solid #000', padding: '4px', whiteSpace: 'nowrap' }}>NISN</th>
-                              <th style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'left' }}>Nama Siswa</th>
-                              {classJournals.map((j) => (
-                                <th key={j.id} style={{ border: '1px solid #000', padding: '4px', textAlign: 'center', whiteSpace: 'nowrap' }}>
-                                  {formatCompactDateId(j.date)}
-                                </th>
-                              ))}
-                              <th style={{ border: '1px solid #000', padding: '4px', textAlign: 'center' }}>H</th>
-                              <th style={{ border: '1px solid #000', padding: '4px', textAlign: 'center' }}>S</th>
-                              <th style={{ border: '1px solid #000', padding: '4px', textAlign: 'center' }}>I</th>
-                              <th style={{ border: '1px solid #000', padding: '4px', textAlign: 'center' }}>A</th>
-                              <th style={{ border: '1px solid #000', padding: '4px', textAlign: 'center' }}>D</th>
-                              <th style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'right', whiteSpace: 'nowrap' }}>%</th>
-                            </tr>
-                          </thead>
-                          <tbody>
-                            {classStudents.length === 0 ? (
-                              <tr>
-                                <td colSpan={10 + classJournals.length} style={{ border: '1px solid #000', padding: '10px', textAlign: 'center', color: '#64748b' }}>
-                                  Belum ada data siswa di kelas {cls}.
-                                </td>
-                              </tr>
-                            ) : (
-                              classStudents.map((st, idx) => {
-                                const counts: Record<AttendanceStatus, number> = { H: 0, S: 0, I: 0, A: 0, D: 0 };
-                                const codes = classJournals.map((j) => {
-                                  const code = j.attendance[st.id]?.status ?? 'H';
-                                  counts[code] += 1;
-                                  return code;
-                                });
-                                const pct =
-                                  classJournals.length > 0
-                                    ? `${((counts.H / classJournals.length) * 100).toFixed(0)}%`
-                                    : '-';
-                                return (
-                                  <tr key={st.id}>
-                                    <td style={{ border: '1px solid #000', padding: '4px', textAlign: 'center' }} className="tabular-nums">{idx + 1}</td>
-                                    <td style={{ border: '1px solid #000', padding: '4px', whiteSpace: 'nowrap' }} className="tabular-nums">{st.nis}</td>
-                                    <td style={{ border: '1px solid #000', padding: '4px', whiteSpace: 'nowrap' }} className="tabular-nums">{st.nisn || '-'}</td>
-                                    <td style={{ border: '1px solid #000', padding: '4px 6px', whiteSpace: 'nowrap' }}>{st.name}</td>
-                                    {codes.map((c, cIdx) => (
-                                      <td key={cIdx} style={{ border: '1px solid #000', padding: '4px', textAlign: 'center', fontWeight: 600 }}>
-                                        {c}
-                                      </td>
-                                    ))}
-                                    <td style={{ border: '1px solid #000', padding: '4px', textAlign: 'center' }}>{counts.H}</td>
-                                    <td style={{ border: '1px solid #000', padding: '4px', textAlign: 'center' }}>{counts.S}</td>
-                                    <td style={{ border: '1px solid #000', padding: '4px', textAlign: 'center' }}>{counts.I}</td>
-                                    <td style={{ border: '1px solid #000', padding: '4px', textAlign: 'center' }}>{counts.A}</td>
-                                    <td style={{ border: '1px solid #000', padding: '4px', textAlign: 'center' }}>{counts.D}</td>
-                                    <td style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'right', fontWeight: 700 }}>{pct}</td>
-                                  </tr>
-                                );
-                              })
-                            )}
-                          </tbody>
-                        </table>
-                      </div>
-                    );
-                  })()}
+                  {/* 2. Leger Kehadiran Mendatar ditangani pada blok khusus multi-halaman di atas */}
 
-                  {/* 3. Rekap Presensi Bulanan per Kelas */}
+                  {/* 3. Rekap Presensi Bulanan per Kelas & Mata Pelajaran */}
                   {sheet.reportType === 'attendance_monthly' && cls && (() => {
-                    const { months, rows, classAvgPct } = getMonthlyAttendanceForClass(cls);
+                    const subjFilter = sheet.subject;
+                    const { months, rows, classAvgPct } = getMonthlyAttendanceForClass(cls, subjFilter);
                     return (
                       <div style={{ marginBottom: '20px' }}>
                         <table data-layout-table="true" style={{ width: '100%', borderCollapse: 'collapse', marginBottom: '6px' }}>
@@ -5362,7 +6576,7 @@ export function ReportsView({
                             <tr>
                               <td style={{ border: 'none', padding: 0, textAlign: 'left', verticalAlign: 'baseline' }}>
                                 <h3 style={{ fontSize: '10pt', fontWeight: 700, margin: 0 }}>
-                                  Rekap Presensi Bulanan — Kelas {cls}
+                                  Rekap Presensi Bulanan — Kelas {cls}{subjFilter ? ` (${subjFilter})` : ''}
                                 </h3>
                               </td>
                               <td style={{ border: 'none', padding: 0, textAlign: 'right', verticalAlign: 'baseline', fontSize: '8pt', color: '#334155' }}>
@@ -5401,7 +6615,7 @@ export function ReportsView({
                               </tr>
                             ) : (
                               rows.map((r) => (
-                                <tr key={`m-${cls}-${r.nis}-${r.no}`}>
+                                <tr key={`m-${cls}-${subjFilter || 'all'}-${r.nis}-${r.no}`}>
                                   <td style={{ border: '1px solid #000', padding: '4px', textAlign: 'center' }} className="tabular-nums">{r.no}</td>
                                   <td style={{ border: '1px solid #000', padding: '4px', whiteSpace: 'nowrap' }} className="tabular-nums">{r.nis}</td>
                                   <td style={{ border: '1px solid #000', padding: '4px', whiteSpace: 'nowrap' }} className="tabular-nums">{r.nisn}</td>
@@ -5432,14 +6646,15 @@ export function ReportsView({
                     );
                   })()}
 
-                  {/* 4. Monitoring S/I/A/D per Kelas */}
+                  {/* 4. Monitoring S/I/A/D per Kelas & Mata Pelajaran */}
                   {sheet.reportType === 'attendance_monitoring' && cls && (() => {
-                    const clsMonitoring = getMonitoringAbsenceForClass(cls);
+                    const subjFilter = sheet.subject;
+                    const clsMonitoring = getMonitoringAbsenceForClass(cls, subjFilter);
                     return (
                       <div style={{ marginBottom: '20px' }}>
                         <div style={{ marginBottom: '14px' }}>
                           <h3 style={{ fontSize: '10pt', fontWeight: 700, marginBottom: '6px' }}>
-                            Monitoring S/I/A/D — Rekap Akumulasi Ketidakhadiran Kelas {cls}
+                            Monitoring S/I/A/D — Rekap Akumulasi Ketidakhadiran Kelas {cls}{subjFilter ? ` (${subjFilter})` : ''}
                           </h3>
                           <table className="report-data-table" style={{ width: '100%', borderCollapse: 'collapse', fontSize: '8pt' }}>
                             <thead>
@@ -5460,7 +6675,7 @@ export function ReportsView({
                               {clsMonitoring.summary.length === 0 ? (
                                 <tr>
                                   <td colSpan={10} style={{ border: '1px solid #000', padding: '10px', textAlign: 'center', color: '#64748b' }}>
-                                    Seluruh siswa kelas {cls} tercatat Hadir (H) 100% pada periode filter ini.
+                                    Seluruh siswa kelas {cls}{subjFilter ? ` (${subjFilter})` : ''} tercatat Hadir (H) 100% pada periode filter ini.
                                   </td>
                                 </tr>
                               ) : (
@@ -5485,7 +6700,7 @@ export function ReportsView({
 
                         <div>
                           <h3 style={{ fontSize: '10pt', fontWeight: 700, marginBottom: '6px' }}>
-                            Kronologi Ketidakhadiran (S/I/A/D) — Kelas {cls}
+                            Kronologi Ketidakhadiran (S/I/A/D) — Kelas {cls}{subjFilter ? ` (${subjFilter})` : ''}
                           </h3>
                           <table className="report-data-table" style={{ width: '100%', borderCollapse: 'collapse', fontSize: '8pt' }}>
                             <thead>
@@ -5504,7 +6719,7 @@ export function ReportsView({
                               {clsMonitoring.chronology.length === 0 ? (
                                 <tr>
                                   <td colSpan={8} style={{ border: '1px solid #000', padding: '10px', textAlign: 'center', color: '#64748b' }}>
-                                    Belum ada catatan ketidakhadiran di kelas {cls} pada periode filter ini.
+                                    Belum ada catatan ketidakhadiran di kelas {cls}{subjFilter ? ` (${subjFilter})` : ''} pada periode filter ini.
                                   </td>
                                 </tr>
                               ) : (
@@ -5528,162 +6743,148 @@ export function ReportsView({
                     );
                   })()}
 
-                  {/* 5. Rekap Nilai Mapel per Kelas */}
+                  {/* 5. Rekap Nilai Mapel per Kelas & Mata Pelajaran */}
                   {sheet.reportType === 'grades' && cls && (() => {
-                    const classGradeSubjects = getSubjectsForClassSheet(cls);
-                    const visibleSubjects = classGradeSubjects.filter((subj) => {
-                      const { rows } = getGradeBlockForClassAndSubject(cls, subj);
-                      return rows.some((r) => r.avg !== null) || classGradeSubjects.length === 1;
-                    });
-                    return (
-                      <div style={{ marginBottom: '20px' }}>
-                        {visibleSubjects.length === 0 ? (
+                    const subj = sheet.subject;
+                    if (!subj) {
+                      return (
+                        <div style={{ marginBottom: '20px' }}>
                           <div style={{ border: '1px solid #000', padding: '12px', textAlign: 'center', fontSize: '9pt', color: '#64748b' }}>
                             Belum ada nilai tercatat untuk kelas {cls} pada mata pelajaran terpilih.
                           </div>
-                        ) : (
-                          visibleSubjects.map((subj) => {
-                            const { rows } = getGradeBlockForClassAndSubject(cls, subj);
-                            return (
-                              <div key={`${cls}-${subj}`} style={{ marginBottom: '16px' }}>
-                                <h3 style={{ fontSize: '10pt', fontWeight: 700, marginBottom: '6px' }}>
-                                  Rekap Matriks Nilai — Kelas {cls} ({subj})
-                                </h3>
-                                <table className="report-data-table" style={{ width: '100%', borderCollapse: 'collapse', fontSize: '8pt' }}>
-                                  <thead>
-                                    <tr style={{ backgroundColor: '#f1f5f9' }}>
-                                      <th style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'center', width: '30px' }}>No</th>
-                                      <th style={{ border: '1px solid #000', padding: '4px 6px', whiteSpace: 'nowrap' }}>NIS</th>
-                                      <th style={{ border: '1px solid #000', padding: '4px 6px', whiteSpace: 'nowrap' }}>NISN</th>
-                                      <th style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'left' }}>Nama Siswa</th>
-                                      {settings.masterExamTypes.map((ex) => (
-                                        <th key={ex} style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'center', whiteSpace: 'nowrap' }}>
-                                          {ex}
-                                        </th>
-                                      ))}
-                                      <th style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'right', whiteSpace: 'nowrap' }}>Rata-rata</th>
-                                      <th style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'left', whiteSpace: 'nowrap' }}>Status</th>
-                                    </tr>
-                                  </thead>
-                                  <tbody>
-                                    {rows.length === 0 ? (
-                                      <tr>
-                                        <td
-                                          colSpan={6 + settings.masterExamTypes.length}
-                                          style={{ border: '1px solid #000', padding: '10px', textAlign: 'center', color: '#64748b' }}
-                                        >
-                                          Belum ada siswa di kelas {cls}.
-                                        </td>
-                                      </tr>
-                                    ) : (
-                                      rows.map((r) => (
-                                        <tr key={r.nis + r.name}>
-                                          <td style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'center' }}>{r.no}</td>
-                                          <td style={{ border: '1px solid #000', padding: '4px 6px', whiteSpace: 'nowrap' }}>{r.nis}</td>
-                                          <td style={{ border: '1px solid #000', padding: '4px 6px', whiteSpace: 'nowrap' }} className="tabular-nums">{r.nisn}</td>
-                                          <td style={{ border: '1px solid #000', padding: '4px 6px', whiteSpace: 'nowrap' }}>{r.name}</td>
-                                          {settings.masterExamTypes.map((ex) => (
-                                            <td key={ex} style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'center' }}>
-                                              {r.scores[ex] !== null ? r.scores[ex] : '-'}
-                                            </td>
-                                          ))}
-                                          <td style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'right', fontWeight: 700 }}>
-                                            {r.avg !== null ? r.avg.toFixed(1) : '-'}
-                                          </td>
-                                          <td style={{ border: '1px solid #000', padding: '4px 6px', whiteSpace: 'nowrap' }}>{r.status}</td>
-                                        </tr>
-                                      ))
-                                    )}
-                                  </tbody>
-                                </table>
-                              </div>
-                            );
-                          })
-                        )}
+                        </div>
+                      );
+                    }
+                    const { rows } = getGradeBlockForClassAndSubject(cls, subj);
+                    return (
+                      <div style={{ marginBottom: '20px' }}>
+                        <h3 style={{ fontSize: '10pt', fontWeight: 700, marginBottom: '6px' }}>
+                          Rekap Matriks Nilai — Kelas {cls} ({subj})
+                        </h3>
+                        <table className="report-data-table" style={{ width: '100%', borderCollapse: 'collapse', fontSize: '8pt' }}>
+                          <thead>
+                            <tr style={{ backgroundColor: '#f1f5f9' }}>
+                              <th style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'center', width: '30px' }}>No</th>
+                              <th style={{ border: '1px solid #000', padding: '4px 6px', whiteSpace: 'nowrap' }}>NIS</th>
+                              <th style={{ border: '1px solid #000', padding: '4px 6px', whiteSpace: 'nowrap' }}>NISN</th>
+                              <th style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'left' }}>Nama Siswa</th>
+                              {settings.masterExamTypes.map((ex) => (
+                                <th key={ex} style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'center', whiteSpace: 'nowrap' }}>
+                                  {ex}
+                                </th>
+                              ))}
+                              <th style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'right', whiteSpace: 'nowrap' }}>Rata-rata</th>
+                              <th style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'left', whiteSpace: 'nowrap' }}>Status</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {rows.length === 0 ? (
+                              <tr>
+                                <td
+                                  colSpan={6 + settings.masterExamTypes.length}
+                                  style={{ border: '1px solid #000', padding: '10px', textAlign: 'center', color: '#64748b' }}
+                                >
+                                  Belum ada siswa di kelas {cls}.
+                                </td>
+                              </tr>
+                            ) : (
+                              rows.map((r, idx) => (
+                                <tr key={`${cls}-${subj}-${r.studentId}-${idx}`}>
+                                  <td style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'center' }}>{r.no}</td>
+                                  <td style={{ border: '1px solid #000', padding: '4px 6px', whiteSpace: 'nowrap' }}>{r.nis}</td>
+                                  <td style={{ border: '1px solid #000', padding: '4px 6px', whiteSpace: 'nowrap' }} className="tabular-nums">{r.nisn}</td>
+                                  <td style={{ border: '1px solid #000', padding: '4px 6px', whiteSpace: 'nowrap' }}>{r.name}</td>
+                                  {settings.masterExamTypes.map((ex) => (
+                                    <td key={ex} style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'center' }}>
+                                      {r.scores[ex] !== null ? r.scores[ex] : '-'}
+                                    </td>
+                                  ))}
+                                  <td style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'right', fontWeight: 700 }}>
+                                    {r.avg !== null ? r.avg.toFixed(1) : '-'}
+                                  </td>
+                                  <td style={{ border: '1px solid #000', padding: '4px 6px', whiteSpace: 'nowrap' }}>{r.status}</td>
+                                </tr>
+                              ))
+                            )}
+                          </tbody>
+                        </table>
                       </div>
                     );
                   })()}
 
-                  {/* 6. Ketuntasan & Remedial (< KKM 75) per Kelas */}
+                  {/* 6. Ketuntasan & Remedial (< KKM 75) per Kelas & Mata Pelajaran */}
                   {sheet.reportType === 'grades_remedial' && cls && (() => {
-                    const classGradeSubjects = getSubjectsForClassSheet(cls);
-                    const visibleSubjects = classGradeSubjects.filter((subj) => {
-                      const rem = getRemedialDataForClassAndSubject(cls, subj);
-                      return rem.assessedCount > 0 || classGradeSubjects.length === 1;
-                    });
-                    return (
-                      <div style={{ marginBottom: '20px' }}>
-                        {visibleSubjects.length === 0 ? (
+                    const subj = sheet.subject;
+                    if (!subj) {
+                      return (
+                        <div style={{ marginBottom: '20px' }}>
                           <div style={{ border: '1px solid #000', padding: '12px', textAlign: 'center', fontSize: '9pt', color: '#64748b' }}>
                             Belum ada data ketuntasan &amp; remedial untuk kelas {cls} pada mata pelajaran terpilih.
                           </div>
-                        ) : (
-                          visibleSubjects.map((subj) => {
-                            const rem = getRemedialDataForClassAndSubject(cls, subj);
-                            return (
-                              <div key={`rem-${cls}-${subj}`} style={{ marginBottom: '16px' }}>
-                                <table data-layout-table="true" style={{ width: '100%', borderCollapse: 'collapse', marginBottom: '6px' }}>
-                                  <tbody>
-                                    <tr>
-                                      <td style={{ border: 'none', padding: 0, textAlign: 'left', verticalAlign: 'baseline' }}>
-                                        <h3 style={{ fontSize: '10pt', fontWeight: 700, margin: 0 }}>
-                                          Ketuntasan &amp; Remedial (&lt; KKM 75) — Kelas {cls} ({subj})
-                                        </h3>
-                                      </td>
-                                      <td style={{ border: 'none', padding: 0, textAlign: 'right', verticalAlign: 'baseline', fontSize: '8pt', color: '#334155' }}>
-                                        Daya Serap: <strong>{rem.dayaSerap !== null ? `${rem.dayaSerap.toFixed(0)}%` : '-'}</strong> · Tuntas: {rem.tuntasCount}/{rem.assessedCount} · Remedial: {rem.remedialCount} · Rata Kelas: {rem.classAvg !== null ? rem.classAvg.toFixed(1) : '-'}
-                                      </td>
-                                    </tr>
-                                  </tbody>
-                                </table>
-                                <table className="report-data-table" style={{ width: '100%', borderCollapse: 'collapse', fontSize: '8pt' }}>
-                                  <thead>
-                                    <tr style={{ backgroundColor: '#f1f5f9' }}>
-                                      <th style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'center', width: '28px' }}>No</th>
-                                      <th style={{ border: '1px solid #000', padding: '4px 6px', whiteSpace: 'nowrap' }}>NIS</th>
-                                      <th style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'left' }}>Nama Siswa</th>
-                                      <th style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'center' }}>Tertinggi</th>
-                                      <th style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'center' }}>Terendah</th>
-                                      <th style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'left' }}>Komponen &lt; KKM</th>
-                                      <th style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'right' }}>Rata-rata</th>
-                                      <th style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'right' }}>Selisih</th>
-                                      <th style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'left' }}>Rekomendasi</th>
-                                    </tr>
-                                  </thead>
-                                  <tbody>
-                                    {rem.assessedCount === 0 ? (
-                                      <tr>
-                                        <td colSpan={9} style={{ border: '1px solid #000', padding: '10px', textAlign: 'center', color: '#64748b' }}>
-                                          Belum ada nilai tercatat untuk kelas {cls} ({subj}).
-                                        </td>
-                                      </tr>
-                                    ) : rem.remedialList.length === 0 ? (
-                                      <tr>
-                                        <td colSpan={9} style={{ border: '1px solid #000', padding: '10px', textAlign: 'center', color: '#15803d', fontWeight: 600 }}>
-                                          Seluruh {rem.assessedCount} siswa yang dinilai telah mencapai KKM (&ge; 75) — Daya serap 100%.
-                                        </td>
-                                      </tr>
-                                    ) : (
-                                      rem.remedialList.map((r) => (
-                                        <tr key={`${cls}-${subj}-rem-${r.nis}-${r.no}`}>
-                                          <td style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'center' }}>{r.no}</td>
-                                          <td style={{ border: '1px solid #000', padding: '4px 6px', whiteSpace: 'nowrap' }}>{r.nis}</td>
-                                          <td style={{ border: '1px solid #000', padding: '4px 6px', whiteSpace: 'nowrap' }}>{r.name}</td>
-                                          <td style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'center' }}>{r.maxScore}</td>
-                                          <td style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'center' }}>{r.minScore}</td>
-                                          <td style={{ border: '1px solid #000', padding: '4px 6px' }}>{r.belowItems}</td>
-                                          <td style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'right', fontWeight: 700 }}>{r.avg.toFixed(1)}</td>
-                                          <td style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'right' }}>-{r.gap.toFixed(1)}</td>
-                                          <td style={{ border: '1px solid #000', padding: '4px 6px', whiteSpace: 'nowrap' }}>{r.rekomendasi}</td>
-                                        </tr>
-                                      ))
-                                    )}
-                                  </tbody>
-                                </table>
-                              </div>
-                            );
-                          })
-                        )}
+                        </div>
+                      );
+                    }
+                    const rem = getRemedialDataForClassAndSubject(cls, subj);
+                    return (
+                      <div style={{ marginBottom: '20px' }}>
+                        <table data-layout-table="true" style={{ width: '100%', borderCollapse: 'collapse', marginBottom: '6px' }}>
+                          <tbody>
+                            <tr>
+                              <td style={{ border: 'none', padding: 0, textAlign: 'left', verticalAlign: 'baseline' }}>
+                                <h3 style={{ fontSize: '10pt', fontWeight: 700, margin: 0 }}>
+                                  Ketuntasan &amp; Remedial (&lt; KKM 75) — Kelas {cls} ({subj})
+                                </h3>
+                              </td>
+                              <td style={{ border: 'none', padding: 0, textAlign: 'right', verticalAlign: 'baseline', fontSize: '8pt', color: '#334155' }}>
+                                Daya Serap: <strong>{rem.dayaSerap !== null ? `${rem.dayaSerap.toFixed(0)}%` : '-'}</strong> · Tuntas: {rem.tuntasCount}/{rem.assessedCount} · Remedial: {rem.remedialCount} · Rata Kelas: {rem.classAvg !== null ? rem.classAvg.toFixed(1) : '-'}
+                              </td>
+                            </tr>
+                          </tbody>
+                        </table>
+                        <table className="report-data-table" style={{ width: '100%', borderCollapse: 'collapse', fontSize: '8pt' }}>
+                          <thead>
+                            <tr style={{ backgroundColor: '#f1f5f9' }}>
+                              <th style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'center', width: '28px' }}>No</th>
+                              <th style={{ border: '1px solid #000', padding: '4px 6px', whiteSpace: 'nowrap' }}>NIS</th>
+                              <th style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'left' }}>Nama Siswa</th>
+                              <th style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'center' }}>Tertinggi</th>
+                              <th style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'center' }}>Terendah</th>
+                              <th style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'left' }}>Komponen &lt; KKM</th>
+                              <th style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'right' }}>Rata-rata</th>
+                              <th style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'right' }}>Selisih</th>
+                              <th style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'left' }}>Rekomendasi</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {rem.assessedCount === 0 ? (
+                              <tr>
+                                <td colSpan={9} style={{ border: '1px solid #000', padding: '10px', textAlign: 'center', color: '#64748b' }}>
+                                  Belum ada nilai tercatat untuk kelas {cls} ({subj}).
+                                </td>
+                              </tr>
+                            ) : rem.remedialList.length === 0 ? (
+                              <tr>
+                                <td colSpan={9} style={{ border: '1px solid #000', padding: '10px', textAlign: 'center', color: '#15803d', fontWeight: 600 }}>
+                                  Seluruh {rem.assessedCount} siswa yang dinilai telah mencapai KKM (&ge; 75) — Daya serap 100%.
+                                </td>
+                              </tr>
+                            ) : (
+                              rem.remedialList.map((r) => (
+                                <tr key={`${cls}-${subj}-rem-${r.nis}-${r.no}`}>
+                                  <td style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'center' }}>{r.no}</td>
+                                  <td style={{ border: '1px solid #000', padding: '4px 6px', whiteSpace: 'nowrap' }}>{r.nis}</td>
+                                  <td style={{ border: '1px solid #000', padding: '4px 6px', whiteSpace: 'nowrap' }}>{r.name}</td>
+                                  <td style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'center' }}>{r.maxScore}</td>
+                                  <td style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'center' }}>{r.minScore}</td>
+                                  <td style={{ border: '1px solid #000', padding: '4px 6px' }}>{r.belowItems}</td>
+                                  <td style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'right', fontWeight: 700 }}>{r.avg.toFixed(1)}</td>
+                                  <td style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'right' }}>-{r.gap.toFixed(1)}</td>
+                                  <td style={{ border: '1px solid #000', padding: '4px 6px', whiteSpace: 'nowrap' }}>{r.rekomendasi}</td>
+                                </tr>
+                              ))
+                            )}
+                          </tbody>
+                        </table>
                       </div>
                     );
                   })()}
@@ -5750,7 +6951,7 @@ export function ReportsView({
 
                   {/* 8. Daftar Peserta Didik per Kelas */}
                   {sheet.reportType === 'students_roster' && cls && (() => {
-                    const clsStudents = studentRosterRows.filter((s) => s.className === cls);
+                    const clsStudents = getRosterStudentsForClass(cls);
                     return (
                       <div style={{ marginBottom: '20px' }}>
                         <h3 style={{ fontSize: '10pt', fontWeight: 700, marginBottom: '6px' }}>
@@ -5788,7 +6989,9 @@ export function ReportsView({
                                   </td>
                                   <td style={{ border: '1px solid #000', padding: '4px 5px', whiteSpace: 'nowrap', fontWeight: 600 }}>{st.name}</td>
                                   <td style={{ border: '1px solid #000', padding: '4px', textAlign: 'center' }}>{st.gender}</td>
-                                  <td style={{ border: '1px solid #000', padding: '4px 5px', whiteSpace: 'nowrap' }}>{st.className}</td>
+                                  <td style={{ border: '1px solid #000', padding: '4px 5px', whiteSpace: 'nowrap' }}>
+                                    {st.className !== cls ? `${cls} (Asal: ${st.className})` : st.className}
+                                  </td>
                                   <td style={{ border: '1px solid #000', padding: '4px', textAlign: 'center' }}>{st.absentNo || '-'}</td>
                                   <td style={{ border: '1px solid #000', padding: '4px 5px' }}>
                                     {st.birthPlace || '-'}, {st.birthDate || '-'}
@@ -5918,10 +7121,10 @@ export function ReportsView({
                       ) : (
                         <div
                           data-chart-grid="true"
-                          data-chart-cols={chartCols}
+                          data-chart-cols={sheetChartCols}
                           style={{
                             display: 'grid',
-                            gridTemplateColumns: `repeat(${chartCols}, minmax(0, 1fr))`,
+                            gridTemplateColumns: `repeat(${sheetChartCols}, minmax(0, 1fr))`,
                             gap: '12px',
                           }}
                         >

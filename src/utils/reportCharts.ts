@@ -10,6 +10,7 @@ import {
 import {
   compareClassNames,
   formatCompactDateId,
+  getStudentsForClass,
   summarizeJournalRow,
 } from './portalHelpers';
 
@@ -199,6 +200,7 @@ export function buildReportCharts(params: {
   academicYear: string;
   semester: string;
   fontFamily: PrintFontFamily;
+  specialClassMemberships?: Record<string, string[]>;
 }): GeneratedReportChartCard[] {
   const {
     selectedChartTypes,
@@ -211,6 +213,7 @@ export function buildReportCharts(params: {
     academicYear,
     semester,
     fontFamily,
+    specialClassMemberships,
   } = params;
 
   if (selectedChartTypes.length === 0) return [];
@@ -610,7 +613,13 @@ export function buildReportCharts(params: {
       });
     } else if (chartId === 'pie_kkm') {
       // Aggregate average score per student across filtered grades
-      const activeStudents = students.filter((s) => clsSet.has(s.className));
+      const activeIdSet = new Set<string>();
+      sortedClasses.forEach((cls) => {
+        getStudentsForClass(students, cls, specialClassMemberships).forEach((s) =>
+          activeIdSet.add(s.id)
+        );
+      });
+      const activeStudents = students.filter((s) => activeIdSet.has(s.id));
       const studentScores = new Map<string, number[]>();
       periodGrades.forEach((g) => {
         if (g.score === null) return;

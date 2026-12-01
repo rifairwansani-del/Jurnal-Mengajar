@@ -702,12 +702,17 @@ export function savePortalSnapshot(
   options: {
     authType: 'google' | 'credentials';
     isAdmin: boolean;
+    role?: AccountRole;
     markFirestoreSynced?: boolean;
   }
 ): SnapshotEnvelope {
   const prev = loadSnapshotEnvelope();
   const metaMap = getCredentialMetaMap();
   const now = Date.now();
+
+  if (!options.isAdmin && options.role === 'Kepala Sekolah' && prev.database) {
+    return getSanitizedPortalSnapshot();
+  }
 
   const sanitizedIncomingAccounts = Array.isArray(incoming.accounts)
     ? incoming.accounts.map((acc) => {
@@ -716,21 +721,45 @@ export function savePortalSnapshot(
       })
     : [];
 
-  // Preserve existing accounts list if non-admin calls PUT /api/portal/state
+  // Preserve existing protected collections if non-admin calls PUT /api/portal/state
+  const prevDb = prev.database;
+  const callerRole = options.isAdmin ? 'Admin' : options.role || 'Guru Mapel';
   const nextAccounts = options.isAdmin
     ? sanitizedIncomingAccounts
-    : prev.database?.accounts && prev.database.accounts.length > 0
-      ? prev.database.accounts
+    : prevDb?.accounts && prevDb.accounts.length > 0
+      ? prevDb.accounts
       : sanitizedIncomingAccounts;
 
+  const canWriteStudents =
+    options.isAdmin || callerRole === 'Wali Kelas' || callerRole === 'Guru BK';
+  const canWriteSchedules = options.isAdmin || callerRole === 'Guru Mapel';
+  const canWriteGrades =
+    options.isAdmin || callerRole === 'Guru Mapel' || callerRole === 'Wali Kelas';
+
   const nextDb: PortalSnapshotData = {
-    students: Array.isArray(incoming.students) ? incoming.students : [],
-    teachers: Array.isArray(incoming.teachers) ? incoming.teachers : [],
-    schedules: Array.isArray(incoming.schedules) ? incoming.schedules : [],
+    students: canWriteStudents
+      ? Array.isArray(incoming.students)
+        ? incoming.students
+        : []
+      : prevDb?.students ?? [],
+    teachers: options.isAdmin
+      ? Array.isArray(incoming.teachers)
+        ? incoming.teachers
+        : []
+      : prevDb?.teachers ?? [],
+    schedules: canWriteSchedules
+      ? Array.isArray(incoming.schedules)
+        ? incoming.schedules
+        : []
+      : prevDb?.schedules ?? [],
     accounts: nextAccounts,
     journals: Array.isArray(incoming.journals) ? incoming.journals : [],
-    grades: Array.isArray(incoming.grades) ? incoming.grades : [],
-    settings: incoming.settings,
+    grades: canWriteGrades
+      ? Array.isArray(incoming.grades)
+        ? incoming.grades
+        : []
+      : prevDb?.grades ?? [],
+    settings: options.isAdmin ? incoming.settings : prevDb?.settings ?? incoming.settings,
   };
 
   // Keep credentials.json metadata aligned when Admin syncs accounts

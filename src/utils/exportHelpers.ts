@@ -94,6 +94,133 @@ export const PAPER_SIZE_CONFIG: Record<
   },
 };
 
+export interface HorizontalLedgerChunk<T> {
+  partIndex: number;
+  totalParts: number;
+  items: T[];
+  startIndex: number;
+  endIndex: number;
+  includeSummary: boolean;
+}
+
+export function splitAttendanceColumnsIntoChunks<T>(params: {
+  students: { nis?: string; nisn?: string; name?: string }[];
+  items: T[];
+  usableWidthMm: number;
+  orientation: PaperOrientation;
+  paperSize: PaperSizeId;
+}): { chunks: HorizontalLedgerChunk<T>[]; nameMaxMm: number } {
+  const { students, items, usableWidthMm, orientation, paperSize } = params;
+  const noMm = 7.5;
+  const nisMaxLen = Math.max(3, ...students.map((s) => (s.nis || '').length));
+  const nisMm = Math.min(22, Math.max(10, nisMaxLen * 1.7 + 3));
+  const nisnMaxLen = Math.max(4, ...students.map((s) => (s.nisn || '-').length));
+  const nisnMm = Math.min(25, Math.max(9.5, nisnMaxLen * 1.7 + 3));
+  const nameCapMm = orientation === 'portrait' ? (paperSize === 'A5' ? 32 : 44) : 54;
+  const nameMaxLen = Math.max(10, ...students.map((s) => (s.name || '').length));
+  const nameMm = Math.min(nameCapMm, Math.max(26, nameMaxLen * 1.6 + 4));
+  const identityMm = noMm + nisMm + nisnMm + nameMm;
+
+  const summaryMm = 43;
+  const dateColMm = 9.8;
+  const safetyBufferMm = 3;
+
+  const maxFull = Math.max(1, Math.floor((usableWidthMm - identityMm - safetyBufferMm) / dateColMm));
+  const maxWithSummary = Math.max(
+    0,
+    Math.floor((usableWidthMm - identityMm - summaryMm - safetyBufferMm) / dateColMm)
+  );
+
+  if (items.length === 0) {
+    return {
+      chunks: [
+        {
+          partIndex: 0,
+          totalParts: 1,
+          items: [],
+          startIndex: 0,
+          endIndex: 0,
+          includeSummary: true,
+        },
+      ],
+      nameMaxMm: nameMm,
+    };
+  }
+
+  if (items.length <= maxWithSummary) {
+    return {
+      chunks: [
+        {
+          partIndex: 0,
+          totalParts: 1,
+          items,
+          startIndex: 0,
+          endIndex: items.length,
+          includeSummary: true,
+        },
+      ],
+      nameMaxMm: nameMm,
+    };
+  }
+
+  const raw: { items: T[]; startIndex: number; endIndex: number; includeSummary: boolean }[] = [];
+  let idx = 0;
+  while (idx < items.length) {
+    const rem = items.length - idx;
+    if (rem <= maxWithSummary) {
+      raw.push({
+        items: items.slice(idx),
+        startIndex: idx,
+        endIndex: items.length,
+        includeSummary: true,
+      });
+      idx = items.length;
+      break;
+    }
+    if (maxWithSummary === 0) {
+      const take = Math.min(rem, maxFull);
+      raw.push({
+        items: items.slice(idx, idx + take),
+        startIndex: idx,
+        endIndex: idx + take,
+        includeSummary: false,
+      });
+      idx += take;
+      if (idx >= items.length) {
+        raw.push({
+          items: [],
+          startIndex: items.length,
+          endIndex: items.length,
+          includeSummary: true,
+        });
+      }
+      continue;
+    }
+    let take = Math.min(rem, maxFull);
+    if (rem - take === 0) {
+      const keepForSummary = Math.min(maxWithSummary, Math.max(2, Math.floor(rem / 2)));
+      take = Math.max(1, rem - keepForSummary);
+    }
+    raw.push({
+      items: items.slice(idx, idx + take),
+      startIndex: idx,
+      endIndex: idx + take,
+      includeSummary: false,
+    });
+    idx += take;
+  }
+
+  const totalParts = raw.length;
+  return {
+    chunks: raw.map((c, pIdx) => ({
+      ...c,
+      partIndex: pIdx,
+      totalParts,
+    })),
+    nameMaxMm: nameMm,
+  };
+}
+
 export interface ActiveSignerInfo {
   name: string;
   nip: string;
@@ -508,7 +635,7 @@ async function buildOfficialPrintHtml(options: {
 
   const kopHtml = showKop
     ? `
-      <div style="border-bottom:4px double #000000; mso-border-bottom-alt:thick-thin-medium-gap windowtext 3pt; padding-bottom:10px; margin-bottom:16px;">
+      <div data-kop-wrapper="true" style="border-bottom:4px double #000000; mso-border-bottom-alt:thick-thin-medium-gap windowtext 3pt; padding-bottom:10px; margin-bottom:16px;">
         <table data-layout-table="true" style="width:100%; border-collapse:collapse;">
           <tr>
             <td style="width:${kopLeftColPx}px; text-align:center; vertical-align:middle; padding:0 6px; border:none;">
@@ -727,31 +854,96 @@ async function buildOfficialPrintHtml(options: {
     }
   }
 
-  const thCells = headers
-    .map(
-      (h) =>
-        `<th style="border:1px solid #000000; background:#f1f5f9; padding:5px 7px; font-size:8.5pt; text-align:left; font-weight:bold;">${escapeHtml(
-          h
-        )}</th>`
-    )
-    .join('');
+  const detectRepeatColCount = (hdrs: string[]) => {
+    if (hdrs.length <= 8) return 0;
+    const h3 = (hdrs[3] || '').toLowerCase();
+    const h2 = (hdrs[2] || '').toLowerCase();
+    const h1 = (hdrs[1] || '').toLowerCase();
+    if (h3.includes('nama')) return 4;
+    if (h2.includes('nama')) return 3;
+    if (h1.includes('nama')) return 2;
+    return Math.min(2, hdrs.length - 1);
+  };
 
-  const bodyRows =
-    rows.length === 0
-      ? `<tr><td colspan="${headers.length}" style="border:1px solid #000000; padding:12px; text-align:center; font-size:8.5pt;">Tidak ada data</td></tr>`
-      : rows
-          .map(
-            (r) =>
-              `<tr>${r
-                .map(
-                  (cell) =>
-                    `<td style="border:1px solid #000000; padding:4px 7px; font-size:8.5pt; vertical-align:top;">${escapeHtml(
-                      cell
-                    )}</td>`
-                )
-                .join('')}</tr>`
-          )
-          .join('');
+  const repeatCols = detectRepeatColCount(headers);
+  const paperCfgForChunk = PAPER_SIZE_CONFIG[paperSize] || PAPER_SIZE_CONFIG.A4;
+  const pageWidthMmForChunk =
+    orientation === 'landscape' ? paperCfgForChunk.heightMm : paperCfgForChunk.widthMm;
+  const maxColsPerWordChunk = Math.max(
+    8,
+    Math.floor((pageWidthMmForChunk - 24 - (repeatCols >= 4 ? 76 : 45)) / 10.5)
+  );
+
+  const buildSingleTableHtml = (colIndices: number[], partLabel?: string) => {
+    const subTh = colIndices
+      .map(
+        (ci) =>
+          `<th style="border:1px solid #000000; background:#f1f5f9; padding:4px 5px; font-size:8pt; text-align:${
+            ci === 0 ? 'center' : ci >= repeatCols ? 'center' : 'left'
+          }; font-weight:bold;">${escapeHtml(headers[ci])}</th>`
+      )
+      .join('');
+    const subBody =
+      rows.length === 0
+        ? `<tr><td colspan="${colIndices.length}" style="border:1px solid #000000; padding:12px; text-align:center; font-size:8.5pt;">Tidak ada data</td></tr>`
+        : rows
+            .map(
+              (r) =>
+                `<tr>${colIndices
+                  .map(
+                    (ci) =>
+                      `<td style="border:1px solid #000000; padding:3px 5px; font-size:8pt; vertical-align:top; text-align:${
+                        ci === 0 || ci >= repeatCols ? 'center' : 'left'
+                      };">${escapeHtml(r[ci] ?? '')}</td>`
+                  )
+                  .join('')}</tr>`
+            )
+            .join('');
+    const labelHtml = partLabel
+      ? `<div style="font-size:9pt; font-weight:bold; margin:8px 0 6px 0; color:#1e293b;">${escapeHtml(
+          partLabel
+        )}</div>`
+      : '';
+    return `${labelHtml}<table class="report-data-table" data-repeat-cols="${repeatCols}" style="width:100%; border-collapse:collapse;"><thead><tr>${subTh}</tr></thead><tbody>${subBody}</tbody></table>`;
+  };
+
+  let tablesHtml = '';
+  const dynamicCols = headers.map((_, idx) => idx).slice(repeatCols);
+  if (forWord && repeatCols > 0 && dynamicCols.length > maxColsPerWordChunk) {
+    const colGroups: number[][] = [];
+    for (let i = 0; i < dynamicCols.length; i += maxColsPerWordChunk) {
+      colGroups.push(dynamicCols.slice(i, i + maxColsPerWordChunk));
+    }
+    tablesHtml = colGroups
+      .map((grp, gIdx) => {
+        const fixedCols = Array.from({ length: repeatCols }, (_, i) => i);
+        const br =
+          gIdx > 0
+            ? '<br clear="all" style="page-break-before:always; break-before:page;" />'
+            : '';
+        return `${br}${buildSingleTableHtml(
+          [...fixedCols, ...grp],
+          `Bagian ${gIdx + 1} dari ${colGroups.length} (Sambungan Kolom)`
+        )}`;
+      })
+      .join('');
+  } else {
+    tablesHtml = buildSingleTableHtml(headers.map((_, idx) => idx));
+  }
+
+  const bodyInnerHtml = `
+    ${kopHtml}
+    <div data-doc-title="true" style="text-align:center; margin-bottom:14px;">
+      <div style="font-size:12pt; font-weight:bold; text-transform:uppercase; text-decoration:underline;">${escapeHtml(
+        title
+      )}</div>
+      ${subtitle ? `<div style="font-size:9pt; color:#334155; margin-top:4px;">${escapeHtml(subtitle)}</div>` : ''}
+    </div>
+    ${tablesHtml}
+    <div data-sig-zone="true" class="print-avoid-break" style="break-inside:avoid; page-break-inside:avoid;">
+      ${sigBlockHtml}
+    </div>
+  `;
 
   return `<!DOCTYPE html>
 <html xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:w="urn:schemas-microsoft-com:office:word" xmlns="http://www.w3.org/TR/REC-html40">
@@ -763,6 +955,7 @@ async function buildOfficialPrintHtml(options: {
   * { box-sizing: border-box; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
   body { font-family: ${bodyFontCss}; color: #000000; margin: 0; padding: 0; background: #ffffff; }
   h1, h2, h3, h4, p { margin: 0; padding: 0; }
+  h2, h3 { break-after: avoid; page-break-after: avoid; }
   table { border-collapse: collapse; }
   table[data-layout-table="true"] td, table[data-layout-table="true"] th { border: none !important; background: transparent !important; }
   table.report-data-table { width: 100%; border-collapse: collapse; }
@@ -773,20 +966,7 @@ async function buildOfficialPrintHtml(options: {
 </style>
 </head>
 <body>
-  ${kopHtml}
-  <div style="text-align:center; margin-bottom:14px;">
-    <div style="font-size:12pt; font-weight:bold; text-transform:uppercase; text-decoration:underline;">${escapeHtml(
-      title
-    )}</div>
-    ${subtitle ? `<div style="font-size:9pt; color:#334155; margin-top:4px;">${escapeHtml(subtitle)}</div>` : ''}
-  </div>
-  <table class="report-data-table" style="width:100%; border-collapse:collapse;">
-    <thead><tr>${thCells}</tr></thead>
-    <tbody>${bodyRows}</tbody>
-  </table>
-  <div style="break-inside:avoid; page-break-inside:avoid;">
-    ${sigBlockHtml}
-  </div>
+  ${forWord ? bodyInnerHtml : `<div data-report-sheet="true">${bodyInnerHtml}</div>`}
 </body>
 </html>`;
 }
@@ -851,15 +1031,735 @@ export async function printHtmlExactViaIframe(htmlContent: string) {
     })
   );
 
+  const cleanup = () => {
+    if (document.body.contains(iframe)) {
+      document.body.removeChild(iframe);
+    }
+  };
+
   setTimeout(() => {
+    win.onafterprint = () => setTimeout(cleanup, 300);
     win.focus();
     win.print();
-    setTimeout(() => {
-      if (document.body.contains(iframe)) {
-        document.body.removeChild(iframe);
-      }
-    }, 1500);
+    setTimeout(cleanup, 60000);
   }, 150);
+}
+
+type SheetFlowBlock =
+  | {
+      kind: 'atomic';
+      el: HTMLElement;
+      sectionLabel: string;
+      isSignature?: boolean;
+    }
+  | {
+      kind: 'pageBreak';
+      sectionLabel: string;
+      reason: string;
+    }
+  | {
+      kind: 'table';
+      headingEls: HTMLElement[];
+      tableEl: HTMLTableElement;
+      sectionLabel: string;
+    };
+
+async function waitForSandboxImages(container: HTMLElement) {
+  const imgs = Array.from(container.querySelectorAll('img'));
+  await Promise.all(
+    imgs.map(async (img) => {
+      if (!img.complete) {
+        await new Promise<void>((res) => {
+          img.onload = () => res();
+          img.onerror = () => res();
+          setTimeout(res, 1500);
+        });
+      }
+      if (typeof img.decode === 'function') {
+        await img.decode().catch(() => undefined);
+      }
+    })
+  );
+}
+
+function detectTableRepeatColCount(table: HTMLTableElement): number {
+  const attr = Number(table.getAttribute('data-repeat-cols') || '0');
+  if (attr > 0) return attr;
+  const ths = Array.from(table.querySelectorAll('thead tr:first-child th')) as HTMLElement[];
+  if (ths.length <= 8) return 0;
+  const h = (idx: number) => (ths[idx]?.textContent || '').trim().toLowerCase();
+  if (h(3).includes('nama')) return 4;
+  if (h(2).includes('nama')) return 3;
+  if (h(1).includes('nama')) return 2;
+  if (h(0) === 'no' || h(0) === 'rank') return Math.min(2, ths.length - 1);
+  return 0;
+}
+
+function splitWideTableForPrint(table: HTMLTableElement, usableWidthPx: number) {
+  const headerRow = table.querySelector('thead tr:first-child') as HTMLTableRowElement | null;
+  if (!headerRow) return;
+  const headerCells = Array.from(headerRow.children) as HTMLElement[];
+  const totalCols = headerCells.length;
+  if (totalCols <= 6) return;
+
+  const repeatCols = detectTableRepeatColCount(table);
+  if (repeatCols <= 0 || repeatCols >= totalCols - 1) {
+    const ratio = Math.max(0.6, (usableWidthPx - 2) / table.scrollWidth);
+    (table.style as CSSStyleDeclaration & { zoom?: string }).zoom = ratio.toFixed(4);
+    return;
+  }
+
+  const colWidths = headerCells.map((th) => Math.max(18, th.getBoundingClientRect().width || th.offsetWidth || 32));
+  const fixedWidth = colWidths.slice(0, repeatCols).reduce((s, w) => s + w, 0);
+  const availDynamicWidth = usableWidthPx - fixedWidth - 8;
+
+  if (availDynamicWidth <= 40) {
+    const ratio = Math.max(0.65, (usableWidthPx - 2) / table.scrollWidth);
+    (table.style as CSSStyleDeclaration & { zoom?: string }).zoom = ratio.toFixed(4);
+    return;
+  }
+
+  const groups: number[][] = [];
+  let curGroup: number[] = [];
+  let curWidth = 0;
+
+  for (let c = repeatCols; c < totalCols; c++) {
+    const cw = colWidths[c];
+    if (curGroup.length > 0 && curWidth + cw > availDynamicWidth) {
+      groups.push(curGroup);
+      curGroup = [c];
+      curWidth = cw;
+    } else {
+      curGroup.push(c);
+      curWidth += cw;
+    }
+  }
+  if (curGroup.length > 0) {
+    groups.push(curGroup);
+  }
+
+  if (groups.length <= 1) {
+    if (table.scrollWidth > usableWidthPx) {
+      const ratio = Math.max(0.72, (usableWidthPx - 2) / table.scrollWidth);
+      (table.style as CSSStyleDeclaration & { zoom?: string }).zoom = ratio.toFixed(4);
+    }
+    return;
+  }
+
+  const fragment = document.createDocumentFragment();
+  const fixedIndices = Array.from({ length: repeatCols }, (_, i) => i);
+  const origTheadRows = Array.from(table.querySelectorAll('thead > tr')) as HTMLTableRowElement[];
+  const origTbodyRows = Array.from(table.querySelectorAll('tbody > tr')) as HTMLTableRowElement[];
+
+  groups.forEach((grp, gIdx) => {
+    const keepCols = [...fixedIndices, ...grp];
+    if (gIdx > 0) {
+      const brMarker = document.createElement('div');
+      brMarker.setAttribute('data-force-page-break', 'true');
+      brMarker.setAttribute(
+        'data-break-reason',
+        `Sambungan kolom tabel masih berlanjut ke halaman selanjutnya (Bagian ${gIdx + 1} dari ${groups.length})`
+      );
+      fragment.appendChild(brMarker);
+    }
+
+    const partBadge = document.createElement('div');
+    partBadge.setAttribute('data-split-part-label', 'true');
+    partBadge.style.cssText =
+      'font-size:8.5pt; font-weight:700; color:#1e293b; margin:2px 0 5px 0;';
+    partBadge.textContent = `Bagian ${gIdx + 1} dari ${groups.length} (Sambungan Kolom Mendatar)`;
+    fragment.appendChild(partBadge);
+
+    const subTable = table.cloneNode(false) as HTMLTableElement;
+    subTable.style.width = '100%';
+    subTable.style.maxWidth = 'none';
+
+    const subThead = document.createElement('thead');
+    origTheadRows.forEach((tr) => {
+      const newTr = tr.cloneNode(false) as HTMLTableRowElement;
+      const cells = Array.from(tr.children) as HTMLElement[];
+      if (cells.length === totalCols) {
+        keepCols.forEach((ci) => newTr.appendChild(cells[ci].cloneNode(true)));
+      } else {
+        cells.forEach((cell) => {
+          const cloneCell = cell.cloneNode(true) as HTMLElement;
+          if (cloneCell.hasAttribute('colspan')) {
+            cloneCell.setAttribute('colspan', String(keepCols.length));
+          }
+          newTr.appendChild(cloneCell);
+        });
+      }
+      subThead.appendChild(newTr);
+    });
+    subTable.appendChild(subThead);
+
+    const subTbody = document.createElement('tbody');
+    origTbodyRows.forEach((tr) => {
+      const newTr = tr.cloneNode(false) as HTMLTableRowElement;
+      const cells = Array.from(tr.children) as HTMLElement[];
+      if (cells.length === totalCols) {
+        keepCols.forEach((ci) => newTr.appendChild(cells[ci].cloneNode(true)));
+      } else {
+        cells.forEach((cell) => {
+          const cloneCell = cell.cloneNode(true) as HTMLElement;
+          if (cloneCell.hasAttribute('colspan')) {
+            cloneCell.setAttribute('colspan', String(keepCols.length));
+          }
+          newTr.appendChild(cloneCell);
+        });
+      }
+      subTbody.appendChild(newTr);
+    });
+    subTable.appendChild(subTbody);
+    fragment.appendChild(subTable);
+  });
+
+  table.replaceWith(fragment);
+}
+
+function fitTableHorizontallyForPrint(table: HTMLTableElement, usableWidthPx: number) {
+  table.style.width = '100%';
+  table.style.maxWidth = 'none';
+  if (table.scrollWidth <= usableWidthPx) return;
+
+  // Pass 1: relax nowrap on descriptive / wider cells so text wraps cleanly instead of clipping horizontally
+  const cells = Array.from(table.querySelectorAll('th, td')) as HTMLElement[];
+  cells.forEach((cell) => {
+    const txt = (cell.textContent || '').trim();
+    if (cell.style.whiteSpace === 'nowrap' && (/\s/.test(txt) || txt.length > 12)) {
+      cell.style.whiteSpace = 'normal';
+      cell.style.overflowWrap = 'break-word';
+    }
+  });
+
+  if (table.scrollWidth <= usableWidthPx) return;
+
+  // Pass 2: small horizontal excess (<=12%) fits crisply on 1 page; larger overflow splits cleanly across pages
+  if (table.scrollWidth <= usableWidthPx * 1.12) {
+    const ratio = Math.max(0.88, (usableWidthPx - 2) / table.scrollWidth);
+    (table.style as CSSStyleDeclaration & { zoom?: string }).zoom = ratio.toFixed(4);
+    return;
+  }
+
+  splitWideTableForPrint(table, usableWidthPx);
+}
+
+function convertChartGridsForPrint(sheetEl: HTMLElement) {
+  const grids = Array.from(sheetEl.querySelectorAll('[data-chart-grid="true"]')) as HTMLElement[];
+  grids.forEach((grid) => {
+    const cols = Math.max(1, Number(grid.getAttribute('data-chart-cols') || '2'));
+    const cards = Array.from(grid.querySelectorAll('[data-chart-card="true"]')) as HTMLElement[];
+    const rowsWrapper = document.createElement('div');
+
+    for (let i = 0; i < cards.length; i += cols) {
+      const rowTable = document.createElement('table');
+      rowTable.setAttribute('data-layout-table', 'true');
+      rowTable.setAttribute('data-chart-row', 'true');
+      rowTable.style.width = '100%';
+      rowTable.style.borderCollapse = 'separate';
+      rowTable.style.borderSpacing = '8px';
+      rowTable.style.marginBottom = '6px';
+      rowTable.style.tableLayout = 'fixed';
+
+      const tbody = document.createElement('tbody');
+      const tr = document.createElement('tr');
+      for (let c = 0; c < cols; c++) {
+        const td = document.createElement('td');
+        td.style.width = `${Math.floor(100 / cols)}%`;
+        td.style.verticalAlign = 'top';
+        td.style.border = 'none';
+        td.style.padding = '0';
+        const card = cards[i + c];
+        if (card) {
+          card.style.height = '100%';
+          td.appendChild(card);
+        }
+        tr.appendChild(td);
+      }
+      tbody.appendChild(tr);
+      rowTable.appendChild(tbody);
+      rowsWrapper.appendChild(rowTable);
+    }
+
+    grid.replaceWith(rowsWrapper);
+  });
+}
+
+function extractSheetFlowBlocks(sheetEl: HTMLElement): {
+  sheetTitle: string;
+  blocks: SheetFlowBlock[];
+} {
+  const h2El = sheetEl.querySelector('h2') || sheetEl.querySelector('[data-doc-title="true"] > div');
+  const sheetTitle = (h2El?.textContent || 'Laporan Resmi').trim();
+
+  const blocks: SheetFlowBlock[] = [];
+  let pendingHeadings: HTMLElement[] = [];
+  let currentSectionLabel = '';
+
+  const flushPendingHeadings = () => {
+    pendingHeadings.forEach((h) => {
+      blocks.push({ kind: 'atomic', el: h, sectionLabel: currentSectionLabel });
+    });
+    pendingHeadings = [];
+  };
+
+  const walk = (parent: HTMLElement) => {
+    const children = Array.from(parent.children) as HTMLElement[];
+    for (const child of children) {
+      if (child.getAttribute('data-export-ignore') === 'true') continue;
+
+      if (child.getAttribute('data-kop-wrapper') === 'true') {
+        flushPendingHeadings();
+        blocks.push({ kind: 'atomic', el: child, sectionLabel: '' });
+        continue;
+      }
+
+      if (child.getAttribute('data-doc-title') === 'true') {
+        flushPendingHeadings();
+        blocks.push({ kind: 'atomic', el: child, sectionLabel: '' });
+        continue;
+      }
+
+      if (
+        child.getAttribute('data-sig-zone') === 'true' ||
+        child.classList.contains('print-avoid-break') ||
+        Boolean(child.querySelector('[data-sig-canvas="true"]'))
+      ) {
+        flushPendingHeadings();
+        blocks.push({
+          kind: 'atomic',
+          el: child,
+          sectionLabel: 'Pengesahan',
+          isSignature: true,
+        });
+        continue;
+      }
+
+      if (child.getAttribute('data-chart-row') === 'true') {
+        flushPendingHeadings();
+        blocks.push({
+          kind: 'atomic',
+          el: child,
+          sectionLabel: currentSectionLabel || 'Grafik & Diagram',
+        });
+        continue;
+      }
+
+      if (child.getAttribute('data-force-page-break') === 'true') {
+        flushPendingHeadings();
+        blocks.push({
+          kind: 'pageBreak',
+          sectionLabel: currentSectionLabel,
+          reason:
+            child.getAttribute('data-break-reason') ||
+            'Data laporan masih menyambung ke halaman berikutnya...',
+        });
+        continue;
+      }
+
+      if (child.getAttribute('data-split-part-label') === 'true') {
+        pendingHeadings.push(child);
+        continue;
+      }
+
+      if (child.tagName === 'H3') {
+        currentSectionLabel = (child.textContent || '').trim();
+        pendingHeadings.push(child);
+        continue;
+      }
+
+      if (child.tagName === 'TABLE') {
+        const tbl = child as HTMLTableElement;
+        if (tbl.classList.contains('report-data-table')) {
+          const headings = pendingHeadings;
+          pendingHeadings = [];
+          const hText = headings
+            .map((h) => (h.textContent || '').trim())
+            .filter(Boolean)
+            .join(' · ');
+          const secLabel = hText || currentSectionLabel;
+          blocks.push({
+            kind: 'table',
+            headingEls: headings,
+            tableEl: tbl,
+            sectionLabel: secLabel,
+          });
+        } else if (tbl.getAttribute('data-layout-table') === 'true') {
+          const h3Inside = tbl.querySelector('h3');
+          if (h3Inside) {
+            currentSectionLabel = (h3Inside.textContent || '').trim();
+            pendingHeadings.push(tbl);
+          } else {
+            flushPendingHeadings();
+            blocks.push({ kind: 'atomic', el: tbl, sectionLabel: currentSectionLabel });
+          }
+        } else {
+          flushPendingHeadings();
+          blocks.push({ kind: 'atomic', el: tbl, sectionLabel: currentSectionLabel });
+        }
+        continue;
+      }
+
+      const hasNestedSplittables = Boolean(
+        child.querySelector(
+          'table.report-data-table, [data-chart-row="true"], [data-sig-zone="true"], [data-force-page-break="true"], .print-avoid-break'
+        )
+      );
+      if (hasNestedSplittables) {
+        walk(child);
+      } else {
+        flushPendingHeadings();
+        blocks.push({ kind: 'atomic', el: child, sectionLabel: currentSectionLabel });
+      }
+    }
+  };
+
+  walk(sheetEl);
+  flushPendingHeadings();
+
+  return { sheetTitle, blocks };
+}
+
+function buildContinuationHeaderEl(sheetTitle: string, sectionLabel: string): HTMLElement {
+  const header = document.createElement('div');
+  header.setAttribute('data-contd-header', 'true');
+  header.style.cssText =
+    'border-bottom:1.5px solid #334155; padding-bottom:5px; margin-bottom:10px; display:flex; justify-content:space-between; align-items:baseline; gap:12px;';
+  const cleanSection = sectionLabel && sectionLabel !== sheetTitle ? ` · ${sectionLabel}` : '';
+  header.innerHTML = `
+    <div>
+      <div style="font-size:9pt; font-weight:700; text-transform:uppercase; color:#0f172a;">
+        LANJUTAN — ${escapeHtml(sheetTitle)}${escapeHtml(cleanSection)}
+      </div>
+      <div style="font-size:7.5pt; font-style:italic; color:#475569; margin-top:1px;">
+        Sambungan data dari halaman sebelumnya (masih menyambung)
+      </div>
+    </div>
+    <div data-page-counter="true" style="font-size:8pt; font-weight:600; color:#334155; white-space:nowrap;"></div>
+  `;
+  return header;
+}
+
+function buildContinuationFooterEl(reason: string): HTMLElement {
+  const footer = document.createElement('div');
+  footer.setAttribute('data-contd-footer', 'true');
+  footer.style.cssText =
+    'margin-top:8px; padding-top:5px; border-top:1px dashed #64748b; display:flex; justify-content:space-between; align-items:center; gap:12px; font-size:7.5pt; font-style:italic; color:#334155;';
+  footer.innerHTML = `
+    <span>Catatan: ${escapeHtml(reason)}</span>
+    <span data-page-counter="true" style="font-weight:600; font-style:normal; white-space:nowrap;"></span>
+  `;
+  return footer;
+}
+
+async function paginateSheetsIntoPrintHtml(options: {
+  sourceRoot: HTMLElement;
+  title: string;
+  orientation: PaperOrientation;
+  paperSize: PaperSizeId;
+  cssPageSize: string;
+  fontFamily: PrintFontFamily;
+}): Promise<string> {
+  const paperCfg = PAPER_SIZE_CONFIG[options.paperSize] || PAPER_SIZE_CONFIG.A4;
+  const MM_TO_PX = 96 / 25.4;
+  const FOOTER_RESERVE_PX = 30;
+  const bodyFontCss = getPrintFontCss(options.fontFamily);
+
+  const getDimsForOrientation = (orient: PaperOrientation) => {
+    const pageWmm = orient === 'landscape' ? paperCfg.heightMm : paperCfg.widthMm;
+    const pageHmm = orient === 'landscape' ? paperCfg.widthMm : paperCfg.heightMm;
+    const usableWpx = Math.floor((pageWmm - 24) * MM_TO_PX);
+    const usableHpx = Math.floor((pageHmm - 24) * MM_TO_PX);
+    const safeHpx = Math.floor(usableHpx * 0.94);
+    return { usableWidthPx: usableWpx, safePageHeightPx: safeHpx };
+  };
+
+  const defaultDims = getDimsForOrientation(options.orientation);
+
+  const sharedPrintCss = `
+    @page { size: ${options.cssPageSize} ${options.orientation}; margin: 12mm; }
+    @page page_portrait { size: ${options.cssPageSize} portrait; margin: 12mm; }
+    @page page_landscape { size: ${options.cssPageSize} landscape; margin: 12mm; }
+    * { box-sizing: border-box; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+    html, body { margin: 0; padding: 0; background: #ffffff; color: #000000; font-family: ${bodyFontCss}; }
+    h1, h2, h3, h4, p { margin: 0; padding: 0; }
+    h2, h3 { break-after: avoid; page-break-after: avoid; }
+    table { border-collapse: collapse; }
+    table[data-layout-table="true"] td, table[data-layout-table="true"] th { border: none !important; background: transparent !important; }
+    table.report-data-table { width: 100%; border-collapse: collapse; }
+    table.report-data-table thead { display: table-header-group; }
+    table.report-data-table tr { break-inside: avoid; page-break-inside: avoid; }
+    table.report-data-table th, table.report-data-table td { border: 1px solid #000000; }
+    table.report-data-table th { background-color: #f1f5f9; font-weight: bold; }
+    [data-print-page="true"] { width: 100%; background: #ffffff; color: #000000; }
+    [data-print-page="true"][data-orientation="portrait"] { page: page_portrait; }
+    [data-print-page="true"][data-orientation="landscape"] { page: page_landscape; }
+    [data-print-page-break="true"] { break-before: page; page-break-before: always; }
+  `;
+
+  // Offscreen sandbox at exact printable width for 1:1 DOM height measurement
+  const sandbox = document.createElement('div');
+  sandbox.style.position = 'fixed';
+  sandbox.style.left = '-99999px';
+  sandbox.style.top = '0';
+  sandbox.style.width = `${defaultDims.usableWidthPx}px`;
+  sandbox.style.visibility = 'hidden';
+  sandbox.style.pointerEvents = 'none';
+  sandbox.style.background = '#ffffff';
+  sandbox.style.color = '#000000';
+  sandbox.style.fontFamily = bodyFontCss;
+
+  const sandboxStyle = document.createElement('style');
+  sandboxStyle.textContent = sharedPrintCss;
+  sandbox.appendChild(sandboxStyle);
+
+  const sourceClone = options.sourceRoot.cloneNode(true) as HTMLElement;
+  sourceClone.querySelectorAll('[data-export-ignore="true"]').forEach((el) => el.remove());
+
+  const measureStage = document.createElement('div');
+  measureStage.style.width = `${defaultDims.usableWidthPx}px`;
+  measureStage.appendChild(sourceClone);
+  sandbox.appendChild(measureStage);
+
+  const outputStage = document.createElement('div');
+  outputStage.style.width = `${defaultDims.usableWidthPx}px`;
+  sandbox.appendChild(outputStage);
+
+  document.body.appendChild(sandbox);
+
+  try {
+    await waitForSandboxImages(measureStage);
+
+    const rawSheets = Array.from(
+      sourceClone.querySelectorAll('[data-report-sheet="true"]')
+    ) as HTMLElement[];
+    const sheetElements = rawSheets.length > 0 ? rawSheets : [sourceClone];
+
+    const allPageHtmls: string[] = [];
+
+    for (const sheetEl of sheetElements) {
+      const sheetOrientAttr = sheetEl.getAttribute('data-orientation');
+      const sheetOrientation: PaperOrientation =
+        sheetOrientAttr === 'portrait' || sheetOrientAttr === 'landscape'
+          ? sheetOrientAttr
+          : options.orientation;
+      const { usableWidthPx, safePageHeightPx } = getDimsForOrientation(sheetOrientation);
+
+      sandbox.style.width = `${usableWidthPx}px`;
+      measureStage.style.width = `${usableWidthPx}px`;
+      outputStage.style.width = `${usableWidthPx}px`;
+
+      sheetEl.style.width = `${usableWidthPx}px`;
+      sheetEl.style.minWidth = '0';
+      sheetEl.style.maxWidth = 'none';
+      sheetEl.style.padding = '0';
+      sheetEl.style.margin = '0';
+      sheetEl.style.border = 'none';
+      sheetEl.style.boxShadow = 'none';
+
+      convertChartGridsForPrint(sheetEl);
+      Array.from(sheetEl.querySelectorAll('table.report-data-table')).forEach((tbl) => {
+        fitTableHorizontallyForPrint(tbl as HTMLTableElement, usableWidthPx);
+      });
+
+      const { sheetTitle, blocks } = extractSheetFlowBlocks(sheetEl);
+      const sheetPages: { pageEl: HTMLElement; bodyEl: HTMLElement }[] = [];
+
+      const createPage = (isContinuation: boolean, sectionLabel: string) => {
+        const pageEl = document.createElement('div');
+        pageEl.setAttribute('data-print-page', 'true');
+        pageEl.setAttribute('data-orientation', sheetOrientation);
+        pageEl.style.width = `${usableWidthPx}px`;
+        pageEl.style.display = 'flow-root';
+        pageEl.style.background = '#ffffff';
+        pageEl.style.color = '#000000';
+        pageEl.style.fontFamily = bodyFontCss;
+
+        if (isContinuation) {
+          pageEl.appendChild(buildContinuationHeaderEl(sheetTitle, sectionLabel));
+        }
+
+        const bodyEl = document.createElement('div');
+        bodyEl.style.display = 'flow-root';
+        pageEl.appendChild(bodyEl);
+        outputStage.appendChild(pageEl);
+
+        const entry = { pageEl, bodyEl };
+        sheetPages.push(entry);
+        return entry;
+      };
+
+      const finalizePageWithContinuation = (
+        pageEntry: { pageEl: HTMLElement; bodyEl: HTMLElement },
+        reason: string
+      ) => {
+        pageEntry.pageEl.appendChild(buildContinuationFooterEl(reason));
+      };
+
+      let currentPage = createPage(false, '');
+
+      for (let bIdx = 0; bIdx < blocks.length; bIdx++) {
+        const block = blocks[bIdx];
+        const isLastBlock = bIdx === blocks.length - 1;
+
+        if (block.kind === 'pageBreak') {
+          if (currentPage.bodyEl.children.length > 0) {
+            finalizePageWithContinuation(currentPage, block.reason);
+            currentPage = createPage(true, block.sectionLabel);
+          }
+          continue;
+        }
+
+        if (block.kind === 'atomic') {
+          const cloneNode = block.el.cloneNode(true) as HTMLElement;
+          currentPage.bodyEl.appendChild(cloneNode);
+          const heightPx = currentPage.pageEl.getBoundingClientRect().height;
+          const limitPx = isLastBlock ? safePageHeightPx : safePageHeightPx - FOOTER_RESERVE_PX;
+
+          if (heightPx > limitPx && currentPage.bodyEl.children.length > 1) {
+            currentPage.bodyEl.removeChild(cloneNode);
+            finalizePageWithContinuation(
+              currentPage,
+              block.isSignature
+                ? 'Pengesahan / tanda tangan menyambung ke halaman berikutnya...'
+                : 'Data laporan masih menyambung ke halaman berikutnya...'
+            );
+            currentPage = createPage(true, block.sectionLabel);
+            currentPage.bodyEl.appendChild(cloneNode);
+          }
+          continue;
+        }
+
+        // Table block (splittable across pages with repeated <thead> + continuation note)
+        const tableTestWrap = document.createElement('div');
+        block.headingEls.forEach((h) => tableTestWrap.appendChild(h.cloneNode(true)));
+        tableTestWrap.appendChild(block.tableEl.cloneNode(true));
+        currentPage.bodyEl.appendChild(tableTestWrap);
+
+        const wholeHeight = currentPage.pageEl.getBoundingClientRect().height;
+        const wholeLimit = isLastBlock ? safePageHeightPx : safePageHeightPx - FOOTER_RESERVE_PX;
+        if (wholeHeight <= wholeLimit) {
+          continue;
+        }
+        currentPage.bodyEl.removeChild(tableTestWrap);
+
+        const createTableShell = () => {
+          const tblShell = block.tableEl.cloneNode(false) as HTMLTableElement;
+          const origThead = block.tableEl.querySelector('thead');
+          if (origThead) {
+            tblShell.appendChild(origThead.cloneNode(true));
+          }
+          const tbody = document.createElement('tbody');
+          tblShell.appendChild(tbody);
+          return { tblShell, tbody };
+        };
+
+        const allRows = Array.from(block.tableEl.querySelectorAll('tbody > tr')) as HTMLTableRowElement[];
+        if (allRows.length === 0) {
+          currentPage.bodyEl.appendChild(tableTestWrap);
+          continue;
+        }
+
+        // Check whether at least heading + thead + first row fit on currentPage
+        let headingAttachedOnFirstChunk = false;
+        const firstProbeWrap = document.createElement('div');
+        block.headingEls.forEach((h) => firstProbeWrap.appendChild(h.cloneNode(true)));
+        const firstProbeShell = createTableShell();
+        firstProbeShell.tbody.appendChild(allRows[0].cloneNode(true));
+        firstProbeWrap.appendChild(firstProbeShell.tblShell);
+        currentPage.bodyEl.appendChild(firstProbeWrap);
+        const probeHeight = currentPage.pageEl.getBoundingClientRect().height;
+        currentPage.bodyEl.removeChild(firstProbeWrap);
+
+        if (probeHeight > safePageHeightPx - FOOTER_RESERVE_PX && currentPage.bodyEl.children.length > 0) {
+          finalizePageWithContinuation(
+            currentPage,
+            'Data tabel masih menyambung ke halaman berikutnya...'
+          );
+          currentPage = createPage(true, block.sectionLabel);
+        }
+
+        let activeSectionWrap = document.createElement('div');
+        if (!headingAttachedOnFirstChunk) {
+          block.headingEls.forEach((h) => activeSectionWrap.appendChild(h.cloneNode(true)));
+          headingAttachedOnFirstChunk = true;
+        }
+        let activeShell = createTableShell();
+        activeSectionWrap.appendChild(activeShell.tblShell);
+        currentPage.bodyEl.appendChild(activeSectionWrap);
+
+        for (let rIdx = 0; rIdx < allRows.length; rIdx++) {
+          const clonedRow = allRows[rIdx].cloneNode(true) as HTMLTableRowElement;
+          activeShell.tbody.appendChild(clonedRow);
+          const hasMoreRows = rIdx < allRows.length - 1;
+          const limitPx =
+            !hasMoreRows && isLastBlock ? safePageHeightPx : safePageHeightPx - FOOTER_RESERVE_PX;
+          const hAfterRow = currentPage.pageEl.getBoundingClientRect().height;
+
+          if (hAfterRow > limitPx && activeShell.tbody.children.length > 1) {
+            activeShell.tbody.removeChild(clonedRow);
+            finalizePageWithContinuation(
+              currentPage,
+              'Data tabel masih menyambung ke halaman berikutnya...'
+            );
+            currentPage = createPage(true, block.sectionLabel);
+            activeSectionWrap = document.createElement('div');
+            activeShell = createTableShell();
+            activeSectionWrap.appendChild(activeShell.tblShell);
+            currentPage.bodyEl.appendChild(activeSectionWrap);
+            activeShell.tbody.appendChild(clonedRow);
+          }
+        }
+      }
+
+      const totalPagesForSheet = sheetPages.length;
+      sheetPages.forEach((p, idx) => {
+        if (totalPagesForSheet > 1) {
+          const counterText = `Halaman ${idx + 1} dari ${totalPagesForSheet}`;
+          p.pageEl.querySelectorAll('[data-page-counter="true"]').forEach((el) => {
+            el.textContent = counterText;
+          });
+        }
+        if (allPageHtmls.length > 0) {
+          p.pageEl.setAttribute('data-print-page-break', 'true');
+        }
+        allPageHtmls.push(p.pageEl.outerHTML);
+      });
+    }
+
+    return `<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8" />
+<title>${escapeHtml(options.title)}</title>
+<style>${sharedPrintCss}</style>
+</head>
+<body>${allPageHtmls.join('')}</body>
+</html>`;
+  } finally {
+    if (document.body.contains(sandbox)) {
+      document.body.removeChild(sandbox);
+    }
+  }
+}
+
+export async function printPreviewDomExact(options: {
+  previewElement: HTMLElement;
+  title: string;
+  orientation: PaperOrientation;
+  paperSize: PaperSizeId;
+  cssPageSize: string;
+  fontFamily: PrintFontFamily;
+}) {
+  const html = await paginateSheetsIntoPrintHtml({
+    sourceRoot: options.previewElement,
+    title: options.title,
+    orientation: options.orientation,
+    paperSize: options.paperSize,
+    cssPageSize: options.cssPageSize,
+    fontFamily: options.fontFamily,
+  });
+  await printHtmlExactViaIframe(html);
 }
 
 export async function printDatasetExact(options: {
@@ -873,13 +1773,31 @@ export async function printDatasetExact(options: {
   cssPageSize?: string;
   fontFamily?: PrintFontFamily;
 }) {
-  const html = await buildOfficialPrintHtml({
+  const orientation = options.orientation || 'landscape';
+  const paperSize = options.paperSize || 'A4';
+  const paperCfg = PAPER_SIZE_CONFIG[paperSize] || PAPER_SIZE_CONFIG.A4;
+  const cssPageSize = options.cssPageSize || paperCfg.cssPageSize;
+  const fontFamily = options.fontFamily || 'Times New Roman';
+
+  const rawHtml = await buildOfficialPrintHtml({
     ...options,
-    orientation: options.orientation || 'landscape',
-    paperSize: options.paperSize || 'A4',
+    orientation,
+    paperSize,
+    cssPageSize,
+    fontFamily,
     forWord: false,
   });
-  await printHtmlExactViaIframe(html);
+
+  const parsed = new DOMParser().parseFromString(rawHtml, 'text/html');
+  const paginatedHtml = await paginateSheetsIntoPrintHtml({
+    sourceRoot: parsed.body,
+    title: options.title,
+    orientation,
+    paperSize,
+    cssPageSize,
+    fontFamily,
+  });
+  await printHtmlExactViaIframe(paginatedHtml);
 }
 
 export async function exportDatasetToPdf(options: {
@@ -969,12 +1887,25 @@ export async function exportDatasetToPdf(options: {
     cursorY += 6;
   }
 
+  const detectPdfRepeatCols = () => {
+    if (headers.length <= 8) return undefined;
+    const h3 = (headers[3] || '').toLowerCase();
+    const h2 = (headers[2] || '').toLowerCase();
+    const h1 = (headers[1] || '').toLowerCase();
+    if (h3.includes('nama')) return [0, 1, 2, 3];
+    if (h2.includes('nama')) return [0, 1, 2];
+    if (h1.includes('nama')) return [0, 1];
+    return [0, 1];
+  };
+
   autoTable(doc, {
     startY: cursorY,
-    margin: { left: marginX, right: marginX },
+    margin: { left: marginX, right: marginX, top: 14, bottom: 14 },
+    horizontalPageBreak: headers.length > 8,
+    horizontalPageBreakRepeat: detectPdfRepeatCols(),
     styles: {
       font: pdfFont,
-      fontSize: 8,
+      fontSize: headers.length > 10 ? 7 : 8,
       textColor: 0,
       cellPadding: 1.5,
       lineColor: [0, 0, 0],
@@ -1126,6 +2057,32 @@ export async function exportDatasetToPdf(options: {
     guruSigOffsetY
   );
 
+  const totalPdfPages = doc.getNumberOfPages();
+  if (totalPdfPages > 1) {
+    for (let p = 1; p <= totalPdfPages; p++) {
+      doc.setPage(p);
+      doc.setFont(pdfFont, 'italic');
+      doc.setFontSize(7.5);
+      doc.setTextColor(71, 85, 105);
+      if (p > 1) {
+        doc.text(
+          `LANJUTAN — ${upperTitle} (Hal. ${p} dari ${totalPdfPages})`,
+          marginX,
+          9
+        );
+      }
+      if (p < totalPdfPages) {
+        doc.text(
+          `Catatan: Data laporan masih menyambung ke halaman berikutnya (Hal. ${p} dari ${totalPdfPages})`,
+          pageWidth - marginX,
+          pageHeight - 6,
+          { align: 'right' }
+        );
+      }
+      doc.setTextColor(0, 0, 0);
+    }
+  }
+
   doc.save(filename.endsWith('.pdf') ? filename : `${filename}.pdf`);
 }
 
@@ -1264,11 +2221,19 @@ export async function exportPreviewDomToWordDoc(options: {
         img.style.height = `${h}px`;
       } else {
         // Chart or full-width image inside Word cell
+        const parentSheet = img.closest('[data-report-sheet="true"]') as HTMLElement | null;
+        const sheetOrientAttr = parentSheet?.getAttribute('data-orientation');
+        const imgOrient: PaperOrientation =
+          sheetOrientAttr === 'portrait' || sheetOrientAttr === 'landscape'
+            ? sheetOrientAttr
+            : options.orientation;
         const paperCfg = options.paperSize ? PAPER_SIZE_CONFIG[options.paperSize] : PAPER_SIZE_CONFIG.A4;
-        const usableMm = (options.orientation === 'landscape' ? paperCfg.heightMm : paperCfg.widthMm) - 24;
+        const usableMm = (imgOrient === 'landscape' ? paperCfg.heightMm : paperCfg.widthMm) - 24;
         const usablePx = Math.round(usableMm * 3.7795);
         const isInChartCard = Boolean(img.closest('[data-chart-card="true"], td'));
-        const targetW = isInChartCard ? Math.round((usablePx - 44) / (options.paperSize === 'A5' && options.orientation === 'portrait' ? 1 : 2)) : Math.min(info.width, usablePx);
+        const targetW = isInChartCard
+          ? Math.round((usablePx - 44) / (options.paperSize === 'A5' && imgOrient === 'portrait' ? 1 : 2))
+          : Math.min(info.width, usablePx);
         const fitted = fitContainDimensions(info.width, info.height, targetW, targetW * 2);
         const w = Math.round(fitted.width);
         const h = Math.round(fitted.height);
@@ -1280,9 +2245,9 @@ export async function exportPreviewDomToWordDoc(options: {
     })
   );
 
-  // Strip card frame styles on outer container and each report sheet, and insert Word page breaks between sheets
-  clone.querySelectorAll('[data-report-sheet="true"]').forEach((el) => {
-    const sheetEl = el as HTMLElement;
+  // Strip card frame styles on outer container and each report sheet
+  const sheetEls = Array.from(clone.querySelectorAll('[data-report-sheet="true"]')) as HTMLElement[];
+  sheetEls.forEach((sheetEl) => {
     sheetEl.style.border = 'none';
     sheetEl.style.boxShadow = 'none';
     sheetEl.style.padding = '0';
@@ -1291,25 +2256,82 @@ export async function exportPreviewDomToWordDoc(options: {
     sheetEl.style.maxWidth = 'none';
     sheetEl.style.minWidth = '0';
   });
-  clone.querySelectorAll('[data-page-break="true"]').forEach((el) => {
-    const br = document.createElement('br');
-    br.setAttribute('clear', 'all');
-    br.style.setProperty('page-break-before', 'always');
-    br.style.setProperty('break-before', 'page');
-    el.parentNode?.insertBefore(br, el);
-  });
 
-  clone.style.border = 'none';
-  clone.style.boxShadow = 'none';
-  clone.style.padding = '0';
-  clone.style.margin = '0';
-  clone.style.width = '100%';
-  clone.style.maxWidth = 'none';
-  clone.style.minWidth = '0';
+  const getSheetOrient = (sheetEl: HTMLElement): PaperOrientation => {
+    const attr = sheetEl.getAttribute('data-orientation');
+    return attr === 'portrait' || attr === 'landscape' ? attr : options.orientation;
+  };
+  const uniqueOrients = new Set(sheetEls.map(getSheetOrient));
+  const hasMixedOrientations = uniqueOrients.size > 1;
 
-  const wordPageSize = options.paperSize
-    ? getWordPageSizeCss(options.paperSize, options.orientation, options.cssPageSize)
-    : `${options.cssPageSize} ${options.orientation}`;
+  let bodyInnerHtml = '';
+  let sectionCss = '';
+
+  if (hasMixedOrientations && sheetEls.length > 0) {
+    // Group contiguous sheets of the same orientation into separate Word sections
+    const groups: { orientation: PaperOrientation; sheets: HTMLElement[] }[] = [];
+    sheetEls.forEach((sheetEl) => {
+      const orient = getSheetOrient(sheetEl);
+      const last = groups[groups.length - 1];
+      if (last && last.orientation === orient) {
+        last.sheets.push(sheetEl);
+      } else {
+        groups.push({ orientation: orient, sheets: [sheetEl] });
+      }
+    });
+
+    const sectionRules: string[] = [];
+    const groupHtmls: string[] = [];
+
+    groups.forEach((grp, gIdx) => {
+      const secName = `WordSection${gIdx + 1}`;
+      const secSize = options.paperSize
+        ? getWordPageSizeCss(options.paperSize, grp.orientation, options.cssPageSize)
+        : `${options.cssPageSize} ${grp.orientation}`;
+      sectionRules.push(
+        `@page ${secName} { size: ${secSize}; mso-page-orientation: ${grp.orientation}; margin: 12mm; }`,
+        `div.${secName} { page: ${secName}; }`
+      );
+      const sheetsHtml = grp.sheets
+        .map((s, sIdx) => {
+          const br =
+            sIdx > 0
+              ? '<br clear="all" style="page-break-before:always; break-before:page;" />'
+              : '';
+          return `${br}${s.outerHTML}`;
+        })
+        .join('');
+      groupHtmls.push(`<div class="${secName}">${sheetsHtml}</div>`);
+    });
+
+    sectionCss = sectionRules.join('\n  ');
+    bodyInnerHtml = groupHtmls.join('\n');
+  } else {
+    const singleOrient: PaperOrientation =
+      sheetEls.length > 0 ? getSheetOrient(sheetEls[0]) : options.orientation;
+    clone.querySelectorAll('[data-page-break="true"]').forEach((el) => {
+      const br = document.createElement('br');
+      br.setAttribute('clear', 'all');
+      br.style.setProperty('page-break-before', 'always');
+      br.style.setProperty('break-before', 'page');
+      el.parentNode?.insertBefore(br, el);
+    });
+
+    clone.style.border = 'none';
+    clone.style.boxShadow = 'none';
+    clone.style.padding = '0';
+    clone.style.margin = '0';
+    clone.style.width = '100%';
+    clone.style.maxWidth = 'none';
+    clone.style.minWidth = '0';
+
+    const wordPageSize = options.paperSize
+      ? getWordPageSizeCss(options.paperSize, singleOrient, options.cssPageSize)
+      : `${options.cssPageSize} ${singleOrient}`;
+    sectionCss = `@page { size: ${wordPageSize}; mso-page-orientation: ${singleOrient}; margin: 12mm; }`;
+    bodyInnerHtml = clone.outerHTML;
+  }
+
   const bodyFontCss = getPrintFontCss(options.fontFamily);
 
   const html = `<!DOCTYPE html>
@@ -1318,9 +2340,10 @@ export async function exportPreviewDomToWordDoc(options: {
 <meta charset="utf-8" />
 <title>${escapeHtml(options.title)}</title>
 <style>
-  @page { size: ${wordPageSize}; mso-page-orientation: ${options.orientation}; margin: 12mm; }
+  ${sectionCss}
   body { font-family: ${bodyFontCss}; color: #000000; margin: 0; padding: 0; background: #ffffff; }
   h1, h2, h3, h4, p { margin: 0; padding: 0; }
+  h2, h3 { break-after: avoid; page-break-after: avoid; }
   table { border-collapse: collapse; }
   table[data-layout-table="true"] td, table[data-layout-table="true"] th { border: none !important; background: transparent !important; }
   table.report-data-table { width: 100%; border-collapse: collapse; }
@@ -1330,7 +2353,7 @@ export async function exportPreviewDomToWordDoc(options: {
   table.report-data-table th { background-color: #f1f5f9; font-weight: bold; }
 </style>
 </head>
-<body>${clone.outerHTML}</body>
+<body>${bodyInnerHtml}</body>
 </html>`;
 
   const blob = new Blob(['\ufeff', html], { type: 'application/msword' });

@@ -49,12 +49,37 @@ async function startServer() {
       res.json({ ok: true, hasSavedSettings: false });
       return;
     }
+    const yearSet = new Set<string>(
+      Array.isArray(s.masterAcademicYears) ? s.masterAcademicYears : []
+    );
+    if (s.academicYear) yearSet.add(s.academicYear);
+    if (s.baselineAcademicYear) yearSet.add(s.baselineAcademicYear);
+    if (s.periodConfigs && typeof s.periodConfigs === 'object') {
+      Object.values(s.periodConfigs).forEach((cfg) => {
+        if (cfg?.academicYear) yearSet.add(cfg.academicYear);
+      });
+    }
+    (snap.database?.students || []).forEach((st) => {
+      if (st.academicYear) yearSet.add(st.academicYear);
+    });
+    (snap.database?.teachers || []).forEach((t) => {
+      if (t.academicYear) yearSet.add(t.academicYear);
+    });
+    (snap.database?.journals || []).forEach((j) => {
+      if (j.academicYear) yearSet.add(j.academicYear);
+    });
+    (snap.database?.schedules || []).forEach((sc) => {
+      if (sc.academicYear) yearSet.add(sc.academicYear);
+    });
+    (snap.database?.grades || []).forEach((g) => {
+      if (g.academicYear) yearSet.add(g.academicYear);
+    });
     res.json({
       ok: true,
       hasSavedSettings: true,
       academicYear: s.academicYear || '',
       semester: s.semester === 'Genap' ? 'Genap' : 'Ganjil',
-      masterAcademicYears: Array.isArray(s.masterAcademicYears) ? s.masterAcademicYears : [],
+      masterAcademicYears: Array.from(yearSet).filter(Boolean).sort(),
       themeId: s.themeId || 'slate-indigo',
       identity: s.identity || null,
     });
@@ -175,26 +200,38 @@ async function startServer() {
     }
 
     if (!caller.isAdmin && isSelf) {
-      const password = typeof body.password === 'string' ? body.password : '';
-      if (!password) {
-        res.status(200).json({
-          ok: true,
-          meta: getCredentialMetaMap()[accountId] || { username: caller.username || '', hasPassword: false },
-        });
-        return;
-      }
-      // Non-admin self password update preserves existing role/status/username
       const snap = getSanitizedPortalSnapshot().database;
       const existingAcc = snap?.accounts.find((a) => normalizeAccountId(a.id) === accountId);
+      const nextName =
+        typeof body.name === 'string' && body.name.trim()
+          ? body.name.trim().slice(0, 160)
+          : existingAcc?.name || caller.name;
+      const nextNip =
+        typeof body.nip === 'string'
+          ? body.nip.trim().slice(0, 64)
+          : existingAcc?.nip || '';
+      const nextSignature =
+        typeof body.signatureImage === 'string'
+          ? body.signatureImage.slice(0, 350000)
+          : existingAcc?.signatureImage || '';
+      const nextStamp =
+        caller.role === 'Kepala Sekolah' && typeof body.schoolStampImage === 'string'
+          ? body.schoolStampImage.slice(0, 350000)
+          : caller.role === 'Kepala Sekolah'
+            ? existingAcc?.schoolStampImage || ''
+            : '';
+
       const result = upsertAccountCredential({
         accountId,
         username: caller.username || existingAcc?.username || '',
-        password,
+        password: typeof body.password === 'string' ? body.password : '',
         email: caller.email,
-        name: existingAcc?.name || caller.name,
+        name: nextName,
         role: caller.role,
-        nip: existingAcc?.nip || '',
+        nip: nextNip,
         status: 'Aktif',
+        signatureImage: nextSignature,
+        schoolStampImage: nextStamp,
       });
       if (!result.ok) {
         res.status(result.statusCode).json({ ok: false, error: result.error });
@@ -276,6 +313,13 @@ async function startServer() {
       res.status(403).json({ ok: false, error: 'Akun Anda belum aktif di sistem.' });
       return;
     }
+    if (!caller.isAdmin && caller.role === 'Kepala Sekolah') {
+      res.status(403).json({
+        ok: false,
+        error: 'Peran Kepala Sekolah hanya memiliki akses baca-saja.',
+      });
+      return;
+    }
     const body = req.body as { database?: PortalSnapshotData; markFirestoreSynced?: boolean } | undefined;
     if (!body?.database || typeof body.database !== 'object' || !body.database.settings) {
       res.status(400).json({ ok: false, error: 'Data portal tidak valid.' });
@@ -284,6 +328,7 @@ async function startServer() {
     const saved = savePortalSnapshot(body.database, {
       authType: caller.authType,
       isAdmin: caller.isAdmin,
+      role: caller.role,
       markFirestoreSynced: Boolean(body.markFirestoreSynced),
     });
     res.json({ ok: true, ...saved });

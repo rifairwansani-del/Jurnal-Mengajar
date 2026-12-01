@@ -89,6 +89,7 @@ export interface ReportPrintPreferences {
   showTtdGuru: boolean;
   showSignatureImage: boolean;
   orientation: PaperOrientation;
+  sheetOrientations?: Record<string, PaperOrientation>;
   paperSize: PaperSizeId;
   fontFamily: PrintFontFamily;
 }
@@ -150,6 +151,8 @@ export interface Student {
   homeroomTeacher: string;
   counselorTeacher: string;
   entryYear: string;
+  academicYear?: string;
+  semester?: SemesterType;
 }
 
 export interface Teacher {
@@ -167,6 +170,8 @@ export interface Teacher {
   status: 'Aktif' | 'Cuti' | 'Nonaktif';
   address: string;
   photo: string;
+  academicYear?: string;
+  semester?: SemesterType;
 }
 
 export interface TeachingSchedule {
@@ -258,9 +263,50 @@ export interface KopSuratSettings {
   lineStyles?: Partial<Record<KopLineKey, KopLineStyle>>;
 }
 
+export interface PeriodMasterConfig {
+  academicYear: string;
+  semester: SemesterType;
+  masterClasses: string[];
+  masterSubjects: string[];
+  masterExamTypes: string[];
+  specialClassMemberships?: Record<string, string[]>;
+}
+
+export interface PeriodPullOptions {
+  sourceAcademicYear: string;
+  sourceSemester: SemesterType;
+  targetAcademicYear: string;
+  targetSemester: SemesterType;
+  pullMasterData: boolean;
+  pullStudents: boolean;
+  studentMode: 'keep' | 'promote';
+  excludeGraduatedOrInactive: boolean;
+  pullTeachers: boolean;
+  pullSchedules: boolean;
+  conflictStrategy: 'merge' | 'replace';
+  activateTargetPeriod?: boolean;
+}
+
+export interface PeriodPullResult {
+  masterClassesCopied: number;
+  masterSubjectsCopied: number;
+  masterExamTypesCopied: number;
+  specialClassesCopied: number;
+  studentsCopied: number;
+  studentsPromoted: number;
+  studentsGraduated: number;
+  studentsSkipped: number;
+  teachersCopied: number;
+  teachersSkipped: number;
+  schedulesCopied: number;
+  schedulesSkipped: number;
+}
+
 export interface SystemSettings {
   academicYear: string;
   semester: SemesterType;
+  baselineAcademicYear?: string;
+  baselineSemester?: SemesterType;
   signatureLocation: string;
   principalTitle: string;
   principalName: string;
@@ -280,6 +326,8 @@ export interface SystemSettings {
   masterSubjects: string[];
   masterExamTypes: string[];
   masterAcademicYears: string[];
+  specialClassMemberships?: Record<string, string[]>;
+  periodConfigs?: Record<string, PeriodMasterConfig>;
 }
 
 export interface SessionState {

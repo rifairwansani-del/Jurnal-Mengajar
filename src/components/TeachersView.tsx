@@ -1,10 +1,10 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import * as XLSX from 'xlsx';
 import {
   BookOpen,
   Check,
-  ChevronDown,
   Copy,
+  GripVertical,
   ImagePlus,
   Pencil,
   Plus,
@@ -15,7 +15,7 @@ import {
   Upload,
   UserCheck,
 } from 'lucide-react';
-import { PortalDatabase, Teacher, TeacherEmploymentStatus } from '../types';
+import { PortalDatabase, SystemSettings, Teacher, TeacherEmploymentStatus } from '../types';
 import {
   exportDatasetToPdf,
   exportDatasetToWordDoc,
@@ -33,6 +33,7 @@ import {
   getTeacherSubjects,
   getTodayISO,
   isNonTeachingSubjectLabel,
+  isSpecialClass,
   normalizePhotoInputUrl,
   normalizeTeacherSubjectClasses,
 } from '../utils/portalHelpers';
@@ -40,6 +41,7 @@ import { ConfirmDialogState } from './FeedbackUI';
 import { FormModal } from './FormModal';
 import { PersonAvatar } from './PersonAvatar';
 import { TableExportToolbar } from './TableExportToolbar';
+import { resolveUserRoleScope } from '../utils/rolePermissions';
 
 interface TeachersViewProps {
   db: PortalDatabase;
@@ -47,7 +49,8 @@ interface TeachersViewProps {
   onImportTeachersBatch: (incoming: Omit<Teacher, 'id'>[]) => { added: number; updated: number };
   onDeleteTeacher: (id: string) => void;
   onDeleteTeachersBatch: (ids: string[]) => void;
-  onSyncFromAccounts?: () => { added: number; updated?: number };
+  onSyncFromAccounts?: () => { added: number; updated?: number; scheduleLinks?: number };
+  onUpdateSettings?: (updater: (prev: SystemSettings) => SystemSettings) => void;
   onOpenPrintForTeacher?: (teacher: Teacher) => void;
   onToast: (type: 'success' | 'error' | 'info', message: string) => void;
   onConfirm: (cfg: Omit<ConfirmDialogState, 'open'>) => void;
@@ -130,26 +133,33 @@ export function TeachersView({
   onDeleteTeacher,
   onDeleteTeachersBatch,
   onSyncFromAccounts,
+  onUpdateSettings,
   onOpenPrintForTeacher,
   onToast,
   onConfirm,
 }: TeachersViewProps) {
   const { teachers, students, accounts, settings } = db;
+  const roleScope = useMemo(() => resolveUserRoleScope(db), [db]);
+  const { caps } = roleScope;
 
   const handleSyncFromAccounts = () => {
+    if (!caps.canManageTeachers) {
+      onToast('error', 'Hanya Admin yang dapat menyinkronkan data guru.');
+      return;
+    }
     if (!onSyncFromAccounts) return;
-    const { added, updated = 0 } = onSyncFromAccounts();
-    if (added > 0 && updated > 0) {
-      onToast(
-        'success',
-        `Sinkronisasi selesai: ${added} guru ditambahkan dan ${updated} data guru diperbarui dari Manajemen Akun.`
-      );
-    } else if (added > 0) {
-      onToast('success', `${added} data guru berhasil disinkronkan dari Manajemen Akun.`);
-    } else if (updated > 0) {
-      onToast('success', `${updated} data guru & mata pelajaran berhasil disinkronkan.`);
+    const { added, updated = 0, scheduleLinks = 0 } = onSyncFromAccounts();
+    const parts: string[] = [];
+    if (added > 0) parts.push(`${added} guru ditambahkan`);
+    if (updated > 0) parts.push(`${updated} data guru diperbarui`);
+    if (scheduleLinks > 0) parts.push(`${scheduleLinks} tautan mapel/kelas dari jadwal disinkronkan`);
+    if (parts.length > 0) {
+      onToast('success', `Sinkronisasi Data Guru selesai: ${parts.join(', ')}.`);
     } else {
-      onToast('info', 'Semua akun, jabatan, dan mata pelajaran sudah tersinkronisasi.');
+      onToast(
+        'info',
+        'Semua akun, jadwal mengajar, mata pelajaran, dan kelas di Data Guru sudah tersinkronisasi.'
+      );
     }
   };
 
@@ -186,16 +196,17 @@ export function TeachersView({
       list.push(trimmed);
     };
     settings.masterSubjects.forEach(pushUnique);
-    teachers.forEach((t) => {
-      getTeacherSubjects(t).forEach(pushUnique);
-      if (t.subject === 'Umum / Non-Mapel') pushUnique(t.subject);
-    });
-    STANDARD_SUBJECT_OPTIONS.forEach(pushUnique);
+    if (settings.masterSubjects.length === 0) {
+      STANDARD_SUBJECT_OPTIONS.forEach(pushUnique);
+    }
     return list;
-  }, [settings.masterSubjects, teachers]);
+  }, [settings.masterSubjects]);
 
   const classOptions = useMemo(() => {
     const set = new Set<string>(settings.masterClasses);
+    Object.keys(settings.specialClassMemberships || {}).forEach((cls) => {
+      if (cls) set.add(cls);
+    });
     students.forEach((s) => {
       if (s.className) set.add(s.className);
     });
@@ -203,7 +214,7 @@ export function TeachersView({
       getAllTeacherClasses(t).forEach((c) => set.add(c));
     });
     return Array.from(set).filter(Boolean).sort(compareClassNames);
-  }, [settings.masterClasses, students, teachers]);
+  }, [settings.masterClasses, settings.specialClassMemberships, students, teachers]);
 
   const [editingId, setEditingId] = useState<string | null>(null);
   const [nip, setNip] = useState('');
@@ -212,10 +223,12 @@ export function TeachersView({
   const [customPositionMode, setCustomPositionMode] = useState(false);
   const [selectedSubjects, setSelectedSubjects] = useState<string[]>([]);
   const [subjectClassesMap, setSubjectClassesMap] = useState<Record<string, string[]>>({});
-  const [subjectDropdownOpen, setSubjectDropdownOpen] = useState(false);
   const [customSubjectInput, setCustomSubjectInput] = useState('');
   const [customClassInputs, setCustomClassInputs] = useState<Record<string, string>>({});
-  const subjectDropdownRef = useRef<HTMLDivElement | null>(null);
+  const [draggedMasterSubjIdx, setDraggedMasterSubjIdx] = useState<number | null>(null);
+  const [dragOverMasterSubjIdx, setDragOverMasterSubjIdx] = useState<number | null>(null);
+  const [draggedAssignedSubj, setDraggedAssignedSubj] = useState<string | null>(null);
+  const [dragOverAssignedSubj, setDragOverAssignedSubj] = useState<string | null>(null);
   const [email, setEmail] = useState('');
   const [phone, setPhone] = useState('');
   const [gender, setGender] = useState<'L' | 'P' | ''>('');
@@ -235,25 +248,28 @@ export function TeachersView({
   const [formModalOpen, setFormModalOpen] = useState(false);
   const [importModalOpen, setImportModalOpen] = useState(false);
 
-  useEffect(() => {
-    if (!subjectDropdownOpen) return;
-    const handleOutside = (e: MouseEvent) => {
-      if (
-        subjectDropdownRef.current &&
-        !subjectDropdownRef.current.contains(e.target as Node)
-      ) {
-        setSubjectDropdownOpen(false);
-      }
-    };
-    document.addEventListener('mousedown', handleOutside);
-    return () => document.removeEventListener('mousedown', handleOutside);
-  }, [subjectDropdownOpen]);
-
   const formSubjectOptions = useMemo(() => {
     const seen = new Set(subjectOptions.map((s) => s.toLowerCase()));
-    const extras = selectedSubjects.filter((s) => !seen.has(s.toLowerCase()));
+    const extras: string[] = [];
+    const pushExtra = (val: string) => {
+      const trimmed = val.trim();
+      const lower = trimmed.toLowerCase();
+      if (
+        !trimmed ||
+        trimmed === '-' ||
+        trimmed === 'Semua Mata Pelajaran' ||
+        seen.has(lower)
+      ) {
+        return;
+      }
+      seen.add(lower);
+      extras.push(trimmed);
+    };
+    selectedSubjects.forEach(pushExtra);
+    if (position.trim() === 'Guru BK') pushExtra('Bimbingan Konseling');
+    if (NON_TEACHING_POSITIONS.has(position.trim())) pushExtra('Umum / Non-Mapel');
     return [...subjectOptions, ...extras];
-  }, [subjectOptions, selectedSubjects]);
+  }, [subjectOptions, selectedSubjects, position]);
 
   const formClassOptions = useMemo(() => {
     const set = new Set<string>(classOptions);
@@ -268,6 +284,7 @@ export function TeachersView({
   const classLevelGroups = useMemo(() => {
     const groups = new Map<string, string[]>();
     formClassOptions.forEach((cls) => {
+      if (isSpecialClass(cls, settings.specialClassMemberships)) return;
       const prefix = cls.split(/[-\s]/)[0]?.trim();
       if (!prefix) return;
       const arr = groups.get(prefix) || [];
@@ -275,7 +292,15 @@ export function TeachersView({
       groups.set(prefix, arr);
     });
     return Array.from(groups.entries()).filter(([, list]) => list.length >= 2);
-  }, [formClassOptions]);
+  }, [formClassOptions, settings.specialClassMemberships]);
+
+  const specialFormClasses = useMemo(
+    () =>
+      formClassOptions.filter((cls) =>
+        isSpecialClass(cls, settings.specialClassMemberships)
+      ),
+    [formClassOptions, settings.specialClassMemberships]
+  );
 
   const resetForm = () => {
     setEditingId(null);
@@ -285,9 +310,12 @@ export function TeachersView({
     setCustomPositionMode(false);
     setSelectedSubjects([]);
     setSubjectClassesMap({});
-    setSubjectDropdownOpen(false);
     setCustomSubjectInput('');
     setCustomClassInputs({});
+    setDraggedMasterSubjIdx(null);
+    setDragOverMasterSubjIdx(null);
+    setDraggedAssignedSubj(null);
+    setDragOverAssignedSubj(null);
     setEmail('');
     setPhone('');
     setGender('');
@@ -344,18 +372,107 @@ export function TeachersView({
       .map((s) => s.trim())
       .filter(Boolean);
     if (rawItems.length === 0) return;
+
+    const validNewItems = rawItems.filter((item) => !isNonTeachingSubjectLabel(item));
     setSelectedSubjects((prev) => {
       const next = prev.filter((s) => s !== 'Umum / Non-Mapel');
       const seen = new Set(next.map((s) => s.toLowerCase()));
-      rawItems.forEach((item) => {
-        if (!isNonTeachingSubjectLabel(item) && !seen.has(item.toLowerCase())) {
+      validNewItems.forEach((item) => {
+        if (!seen.has(item.toLowerCase())) {
           seen.add(item.toLowerCase());
           next.push(item);
         }
       });
       return next;
     });
+
+    if (onUpdateSettings && validNewItems.length > 0) {
+      onUpdateSettings((prev) => {
+        const existingLower = new Set(prev.masterSubjects.map((s) => s.trim().toLowerCase()));
+        const additions = validNewItems.filter((item) => !existingLower.has(item.toLowerCase()));
+        if (additions.length === 0) return prev;
+        return {
+          ...prev,
+          masterSubjects: [...prev.masterSubjects, ...additions],
+        };
+      });
+    }
+
     setCustomSubjectInput('');
+  };
+
+  const handleReorderMasterSubjectOption = (fromIdx: number, toIdx: number) => {
+    if (
+      fromIdx === toIdx ||
+      fromIdx < 0 ||
+      toIdx < 0 ||
+      fromIdx >= formSubjectOptions.length ||
+      toIdx >= formSubjectOptions.length
+    ) {
+      setDraggedMasterSubjIdx(null);
+      setDragOverMasterSubjIdx(null);
+      return;
+    }
+
+    const nextOptions = [...formSubjectOptions];
+    const [moved] = nextOptions.splice(fromIdx, 1);
+    if (moved !== undefined) {
+      nextOptions.splice(toIdx, 0, moved);
+    }
+
+    const orderMap = new Map(nextOptions.map((s, idx) => [s.toLowerCase(), idx]));
+
+    setSelectedSubjects((prev) => {
+      if (prev.length <= 1) return prev;
+      return [...prev].sort((a, b) => {
+        const ia = orderMap.get(a.toLowerCase()) ?? Number.MAX_SAFE_INTEGER;
+        const ib = orderMap.get(b.toLowerCase()) ?? Number.MAX_SAFE_INTEGER;
+        return ia - ib;
+      });
+    });
+
+    if (onUpdateSettings) {
+      onUpdateSettings((prev) => {
+        const masterLower = new Set(prev.masterSubjects.map((s) => s.trim().toLowerCase()));
+        const reorderedMaster = nextOptions.filter(
+          (item) =>
+            masterLower.has(item.toLowerCase()) ||
+            (prev.masterSubjects.length === 0 && !isNonTeachingSubjectLabel(item))
+        );
+        const reorderedLower = new Set(reorderedMaster.map((s) => s.toLowerCase()));
+        prev.masterSubjects.forEach((orig) => {
+          if (!reorderedLower.has(orig.trim().toLowerCase())) {
+            reorderedMaster.push(orig);
+          }
+        });
+        return {
+          ...prev,
+          masterSubjects: reorderedMaster,
+        };
+      });
+    }
+
+    setDraggedMasterSubjIdx(null);
+    setDragOverMasterSubjIdx(null);
+  };
+
+  const handleReorderAssignedSubject = (fromSubj: string, toSubj: string) => {
+    if (!fromSubj || !toSubj || fromSubj === toSubj) {
+      setDraggedAssignedSubj(null);
+      setDragOverAssignedSubj(null);
+      return;
+    }
+    setSelectedSubjects((prev) => {
+      const fromIdx = prev.indexOf(fromSubj);
+      const toIdx = prev.indexOf(toSubj);
+      if (fromIdx < 0 || toIdx < 0 || fromIdx === toIdx) return prev;
+      const next = [...prev];
+      const [moved] = next.splice(fromIdx, 1);
+      next.splice(toIdx, 0, moved);
+      return next;
+    });
+    setDraggedAssignedSubj(null);
+    setDragOverAssignedSubj(null);
   };
 
   const toggleClassForSubject = (subj: string, cls: string) => {
@@ -502,6 +619,10 @@ export function TeachersView({
   };
 
   const handleEdit = (t: Teacher) => {
+    if (!caps.canManageTeachers) {
+      onToast('error', 'Hanya Admin yang dapat mengedit data guru.');
+      return;
+    }
     setEditingId(t.id);
     setNip(t.nip);
     setName(t.name);
@@ -518,9 +639,12 @@ export function TeachersView({
       setSelectedSubjects([]);
       setSubjectClassesMap({});
     }
-    setSubjectDropdownOpen(false);
     setCustomSubjectInput('');
     setCustomClassInputs({});
+    setDraggedMasterSubjIdx(null);
+    setDragOverMasterSubjIdx(null);
+    setDraggedAssignedSubj(null);
+    setDragOverAssignedSubj(null);
     setEmail(t.email);
     setPhone(t.phone);
     setGender(t.gender);
@@ -532,6 +656,10 @@ export function TeachersView({
   };
 
   const handleDelete = (t: Teacher) => {
+    if (!caps.canManageTeachers) {
+      onToast('error', 'Hanya Admin yang dapat menghapus data guru.');
+      return;
+    }
     onConfirm({
       title: 'Hapus Data Guru',
       description: `Anda yakin ingin menghapus data guru "${t.name}"?`,
@@ -813,6 +941,12 @@ export function TeachersView({
 
   return (
     <div className="space-y-6">
+      {!caps.canManageTeachers && (
+        <div className="px-4 py-3 rounded-xl border bg-slate-50 border-slate-200 text-slate-700 text-xs sm:text-sm">
+          <strong>Mode Supervisi Kepala Sekolah (Baca-Saja):</strong> Anda dapat melihat, mengekspor, serta membuka laporan siap cetak per guru. Penambahan, pengeditan, dan penghapusan direktori guru dikelola Admin.
+        </div>
+      )}
+
       {/* Compact Header Action Bar */}
       <section className="bg-white border border-slate-200 rounded-xl px-5 py-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
         <div className="flex items-center gap-2.5">
@@ -826,38 +960,41 @@ export function TeachersView({
             </p>
           </div>
         </div>
-        <div className="flex flex-wrap items-center gap-2">
-          {onSyncFromAccounts && accounts.length > 0 && (
+        {caps.canManageTeachers && (
+          <div className="flex flex-wrap items-center gap-2">
+            {onSyncFromAccounts &&
+              (accounts.length > 0 || db.schedules.length > 0 || teachers.length > 0) && (
+                <button
+                  type="button"
+                  onClick={handleSyncFromAccounts}
+                  className="px-3.5 py-2 rounded-lg border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 text-xs sm:text-sm font-semibold transition-colors inline-flex items-center gap-1.5 whitespace-nowrap"
+                  title="Sinkronkan Data Guru dengan Manajemen Akun, Jadwal Mengajar, Master Mapel, dan Master Kelas"
+                >
+                  <RefreshCw className="w-4 h-4" />
+                  <span>Sinkronkan Data Guru</span>
+                </button>
+              )}
             <button
               type="button"
-              onClick={handleSyncFromAccounts}
-              className="px-3.5 py-2 rounded-lg border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 text-xs sm:text-sm font-semibold transition-colors inline-flex items-center gap-1.5 whitespace-nowrap"
-              title="Sinkronkan data akun, jabatan, dan mata pelajaran antara Manajemen Akun, Data Guru, dan Master Mapel"
+              onClick={() => setImportModalOpen(true)}
+              className="px-3.5 py-2 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs sm:text-sm font-semibold transition-colors inline-flex items-center gap-1.5 whitespace-nowrap"
             >
-              <RefreshCw className="w-4 h-4" />
-              <span>Sinkron dari Akun</span>
+              <Upload className="w-4 h-4 text-indigo-600" />
+              <span>Impor Massal Data Guru</span>
             </button>
-          )}
-          <button
-            type="button"
-            onClick={() => setImportModalOpen(true)}
-            className="px-3.5 py-2 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs sm:text-sm font-semibold transition-colors inline-flex items-center gap-1.5 whitespace-nowrap"
-          >
-            <Upload className="w-4 h-4 text-indigo-600" />
-            <span>Impor Massal Data Guru</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              resetForm();
-              setFormModalOpen(true);
-            }}
-            className="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs sm:text-sm font-semibold transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shadow-xs"
-          >
-            <Plus className="w-4 h-4" />
-            <span>Tambah Data Guru</span>
-          </button>
-        </div>
+            <button
+              type="button"
+              onClick={() => {
+                resetForm();
+                setFormModalOpen(true);
+              }}
+              className="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs sm:text-sm font-semibold transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shadow-xs"
+            >
+              <Plus className="w-4 h-4" />
+              <span>Tambah Data Guru</span>
+            </button>
+          </div>
+        )}
       </section>
 
       {/* Tabel Data Guru */}
@@ -920,8 +1057,8 @@ export function TeachersView({
             </span>
             <TableExportToolbar
               selectedCount={selectedIds.size}
-              onDeleteSelected={handleBulkDelete}
-              onDownloadTemplate={handleDownloadTemplate}
+              onDeleteSelected={caps.canManageTeachers ? handleBulkDelete : undefined}
+              onDownloadTemplate={caps.canManageTeachers ? handleDownloadTemplate : undefined}
               onExportXlsx={() => {
                 const { headers, rows } = buildTeacherMatrix();
                 exportRowsToXlsx('Data Guru', headers, rows, `Data_Guru_E-Guru_${getTodayISO()}.xlsx`);
@@ -1011,16 +1148,19 @@ export function TeachersView({
                 <tr>
                   <td colSpan={12} className="px-4 py-10 text-center text-sm text-slate-500">
                     <p>Belum ada data guru yang sesuai filter.</p>
-                    {teachers.length === 0 && onSyncFromAccounts && accounts.length > 0 && (
-                      <button
-                        type="button"
-                        onClick={handleSyncFromAccounts}
-                        className="mt-3 px-3.5 py-2 rounded-lg border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 text-xs font-semibold inline-flex items-center gap-1.5"
-                      >
-                        <RefreshCw className="w-3.5 h-3.5" />
-                        <span>Sinkronkan {accounts.length} Akun dari Manajemen Akun</span>
-                      </button>
-                    )}
+                    {caps.canManageTeachers &&
+                      teachers.length === 0 &&
+                      onSyncFromAccounts &&
+                      (accounts.length > 0 || db.schedules.length > 0) && (
+                        <button
+                          type="button"
+                          onClick={handleSyncFromAccounts}
+                          className="mt-3 px-3.5 py-2 rounded-lg border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 text-xs font-semibold inline-flex items-center gap-1.5"
+                        >
+                          <RefreshCw className="w-3.5 h-3.5" />
+                          <span>Sinkronkan Data Guru ({accounts.length} Akun)</span>
+                        </button>
+                      )}
                   </td>
                 </tr>
               ) : (
@@ -1074,7 +1214,13 @@ export function TeachersView({
                                     <span className="font-semibold text-slate-800">{subj}</span>
                                     {clsList.length > 0 && (
                                       <span className="text-[11px] text-indigo-700 bg-indigo-50 border border-indigo-200 rounded px-1.5 py-0.5">
-                                        {clsList.join(', ')}
+                                        {clsList
+                                          .map((cls) =>
+                                            isSpecialClass(cls, settings.specialClassMemberships)
+                                              ? `${cls} (Khusus)`
+                                              : cls
+                                          )
+                                          .join(', ')}
                                       </span>
                                     )}
                                   </div>
@@ -1115,22 +1261,26 @@ export function TeachersView({
                               Siap Cetak
                             </button>
                           )}
-                          <button
-                            type="button"
-                            onClick={() => handleEdit(t)}
-                            className="px-2.5 py-1.5 rounded-md border border-slate-200 text-xs font-medium text-slate-700 hover:bg-slate-100 inline-flex items-center gap-1"
-                          >
-                            <Pencil className="w-3.5 h-3.5" />
-                            Edit
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => handleDelete(t)}
-                            className="px-2.5 py-1.5 rounded-md border border-rose-200 text-xs font-medium text-rose-700 bg-rose-50/60 hover:bg-rose-100 inline-flex items-center gap-1"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                            Hapus
-                          </button>
+                          {caps.canManageTeachers && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => handleEdit(t)}
+                                className="px-2.5 py-1.5 rounded-md border border-slate-200 text-xs font-medium text-slate-700 hover:bg-slate-100 inline-flex items-center gap-1"
+                              >
+                                <Pencil className="w-3.5 h-3.5" />
+                                Edit
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleDelete(t)}
+                                className="px-2.5 py-1.5 rounded-md border border-rose-200 text-xs font-medium text-rose-700 bg-rose-50/60 hover:bg-rose-100 inline-flex items-center gap-1"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                                Hapus
+                              </button>
+                            </>
+                          )}
                         </div>
                       </td>
                     </tr>
@@ -1199,7 +1349,7 @@ export function TeachersView({
             </div>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
             <div>
               <label htmlFor="tch-pos" className="block text-xs font-semibold text-slate-700 mb-1.5">
                 Jabatan / Tugas Tambahan <span className="text-rose-600">*</span>
@@ -1247,109 +1397,6 @@ export function TeachersView({
               )}
             </div>
 
-            <div className="relative" ref={subjectDropdownRef}>
-              <span className="block text-xs font-semibold text-slate-700 mb-1.5">
-                Mata Pelajaran Diampu (Multi-Select)
-              </span>
-              <button
-                id="tch-subj"
-                type="button"
-                onClick={() => setSubjectDropdownOpen((o) => !o)}
-                className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg bg-white text-left flex items-center justify-between gap-2 focus:outline-none focus:border-indigo-600"
-              >
-                <span className="truncate text-slate-800">
-                  {selectedSubjects.length === 0
-                    ? '--Pilih Mapel--'
-                    : selectedSubjects.join(', ')}
-                </span>
-                <ChevronDown className="w-4 h-4 text-slate-400 shrink-0" />
-              </button>
-
-              {subjectDropdownOpen && (
-                <div className="absolute left-0 mt-1.5 z-30 w-full min-w-[270px] bg-white border border-slate-200 rounded-xl shadow-xl p-2 space-y-1.5">
-                  <div className="flex items-center justify-between px-2 py-1 border-b border-slate-100 text-xs">
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setSelectedSubjects(
-                          formSubjectOptions.filter((s) => !isNonTeachingSubjectLabel(s))
-                        )
-                      }
-                      className="font-semibold text-indigo-600 hover:underline"
-                    >
-                      Pilih Semua
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setSelectedSubjects([])}
-                      className="text-slate-500 hover:text-slate-700"
-                    >
-                      Kosongkan
-                    </button>
-                  </div>
-
-                  <div className="max-h-52 overflow-y-auto space-y-0.5 pr-0.5">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setSelectedSubjects([]);
-                        setSubjectDropdownOpen(false);
-                      }}
-                      className={`w-full text-left px-2.5 py-1.5 rounded-lg text-xs font-medium transition-colors ${
-                        selectedSubjects.length === 0
-                          ? 'bg-indigo-50 text-indigo-700 font-semibold'
-                          : 'text-slate-600 hover:bg-slate-50'
-                      }`}
-                    >
-                      --Pilih Mapel--
-                    </button>
-                    {formSubjectOptions.map((subj) => {
-                      const isChecked = selectedSubjects.some(
-                        (s) => s.toLowerCase() === subj.toLowerCase()
-                      );
-                      return (
-                        <label
-                          key={subj}
-                          className="flex items-center gap-2.5 px-2.5 py-1.5 rounded-lg hover:bg-slate-50 cursor-pointer text-xs sm:text-sm text-slate-800"
-                        >
-                          <input
-                            type="checkbox"
-                            checked={isChecked}
-                            onChange={() => toggleSubjectSelection(subj)}
-                            className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-600"
-                          />
-                          <span className="truncate">{subj}</span>
-                        </label>
-                      );
-                    })}
-                  </div>
-
-                  <div className="pt-1.5 border-t border-slate-100 flex items-center gap-1.5">
-                    <input
-                      type="text"
-                      value={customSubjectInput}
-                      onChange={(e) => setCustomSubjectInput(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter') {
-                          e.preventDefault();
-                          handleAddCustomSubject();
-                        }
-                      }}
-                      placeholder="+ Ketik mapel baru..."
-                      className="flex-1 min-w-0 px-2.5 py-1.5 text-xs border border-slate-200 rounded-lg focus:outline-none focus:border-indigo-600"
-                    />
-                    <button
-                      type="button"
-                      onClick={handleAddCustomSubject}
-                      className="px-2.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold shrink-0"
-                    >
-                      Tambah
-                    </button>
-                  </div>
-                </div>
-              )}
-            </div>
-
             <div>
               <label htmlFor="tch-emp" className="block text-xs font-semibold text-slate-700 mb-1.5">
                 Status Kepegawaian
@@ -1387,6 +1434,154 @@ export function TeachersView({
             </div>
           </div>
 
+          {/* Mata Pelajaran Diampu (Multi-Select — Semua Mapel Tampil & Sinkron Master + Drag-Drop Posisi) */}
+          <div className="rounded-xl border border-slate-200 bg-slate-50/60 p-3.5 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-xs font-bold text-slate-900">
+                    Mata Pelajaran Diampu (Multi-Select)
+                  </span>
+                  <span className="text-[11px] font-semibold px-2 py-0.5 rounded border border-indigo-200 bg-indigo-50 text-indigo-700">
+                    {selectedSubjects.length > 0
+                      ? `${selectedSubjects.length} dipilih`
+                      : 'Belum dipilih'}
+                  </span>
+                  <span className="text-[11px] text-slate-500">
+                    · {formSubjectOptions.length} mapel sinkron Master
+                  </span>
+                </div>
+                <p className="text-[11px] text-slate-500 mt-0.5">
+                  Semua mata pelajaran dari Master Mata Pelajaran ditampilkan. Centang untuk memilih, atau seret (drag &amp; drop) kartu untuk mengatur posisi urutannya.
+                </p>
+              </div>
+              <div className="flex items-center gap-3 text-xs shrink-0">
+                <button
+                  type="button"
+                  onClick={() =>
+                    setSelectedSubjects(
+                      formSubjectOptions.filter((s) => !isNonTeachingSubjectLabel(s))
+                    )
+                  }
+                  className="font-semibold text-indigo-600 hover:underline"
+                >
+                  Pilih Semua
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSelectedSubjects([])}
+                  className="font-medium text-slate-500 hover:text-slate-800"
+                >
+                  Kosongkan
+                </button>
+              </div>
+            </div>
+
+            {formSubjectOptions.length === 0 ? (
+              <p className="text-xs text-slate-500 py-2">
+                Belum ada mata pelajaran pada Master Mata Pelajaran. Tambahkan mapel baru di bawah ini.
+              </p>
+            ) : (
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-2">
+                {formSubjectOptions.map((subj, idx) => {
+                  const isChecked = selectedSubjects.some(
+                    (s) => s.toLowerCase() === subj.toLowerCase()
+                  );
+                  const isDragging = draggedMasterSubjIdx === idx;
+                  const isDragTarget =
+                    dragOverMasterSubjIdx === idx &&
+                    draggedMasterSubjIdx !== null &&
+                    draggedMasterSubjIdx !== idx;
+                  return (
+                    <div
+                      key={subj}
+                      draggable={formSubjectOptions.length > 1}
+                      onDragStart={(e) => {
+                        setDraggedMasterSubjIdx(idx);
+                        setDragOverMasterSubjIdx(idx);
+                        e.dataTransfer.effectAllowed = 'move';
+                        e.dataTransfer.setData('text/plain', subj);
+                      }}
+                      onDragOver={(e) => {
+                        if (draggedMasterSubjIdx === null) return;
+                        e.preventDefault();
+                        e.dataTransfer.dropEffect = 'move';
+                        if (dragOverMasterSubjIdx !== idx) {
+                          setDragOverMasterSubjIdx(idx);
+                        }
+                      }}
+                      onDrop={(e) => {
+                        e.preventDefault();
+                        if (draggedMasterSubjIdx !== null) {
+                          handleReorderMasterSubjectOption(draggedMasterSubjIdx, idx);
+                        }
+                      }}
+                      onDragEnd={() => {
+                        setDraggedMasterSubjIdx(null);
+                        setDragOverMasterSubjIdx(null);
+                      }}
+                      className={`flex items-center gap-1.5 px-2.5 py-2 rounded-lg border text-xs transition-all select-none ${
+                        isDragging
+                          ? 'opacity-45 border-indigo-400 bg-indigo-50/70'
+                          : isDragTarget
+                          ? 'ring-2 ring-indigo-500 border-indigo-400 bg-indigo-50'
+                          : isChecked
+                          ? 'bg-indigo-50 border-indigo-400 text-indigo-950 font-semibold shadow-2xs'
+                          : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                      }`}
+                    >
+                      {formSubjectOptions.length > 1 && (
+                        <span
+                          className="text-slate-400 hover:text-indigo-600 cursor-grab active:cursor-grabbing shrink-0"
+                          title="Seret untuk mengatur posisi urutan mapel"
+                        >
+                          <GripVertical className="w-3.5 h-3.5" />
+                        </span>
+                      )}
+                      <span className="text-[10px] font-mono-tabular text-slate-400 shrink-0 w-4">
+                        {idx + 1}.
+                      </span>
+                      <label className="flex items-center gap-2 flex-1 min-w-0 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={isChecked}
+                          onChange={() => toggleSubjectSelection(subj)}
+                          className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-600 shrink-0"
+                        />
+                        <span className="truncate">{subj}</span>
+                      </label>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+            <div className="pt-2 border-t border-slate-200/80 flex items-center gap-2">
+              <input
+                id="tch-subj"
+                type="text"
+                value={customSubjectInput}
+                onChange={(e) => setCustomSubjectInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    handleAddCustomSubject();
+                  }
+                }}
+                placeholder="+ Ketik nama mata pelajaran baru (otomatis tersimpan ke Master Mapel)..."
+                className="flex-1 min-w-0 px-3 py-1.5 text-xs border border-slate-200 bg-white rounded-lg focus:outline-none focus:border-indigo-600"
+              />
+              <button
+                type="button"
+                onClick={handleAddCustomSubject}
+                className="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold shrink-0 inline-flex items-center gap-1"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                Tambah Mapel
+              </button>
+            </div>
+          </div>
+
           {teachingSelectedSubjects.length > 0 && (
             <div className="rounded-xl border border-indigo-200 bg-indigo-50/40 p-3.5 space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1397,22 +1592,69 @@ export function TeachersView({
                       Kelas yang Diajar per Mata Pelajaran ({teachingSelectedSubjects.length} Mapel)
                     </p>
                     <p className="text-[11px] text-slate-500">
-                      Pilih kelas untuk setiap mata pelajaran yang diampu agar laporan langsung siap cetak
+                      Pilih kelas untuk setiap mata pelajaran yang diampu agar laporan langsung siap cetak · Seret kartu mapel untuk atur prioritas urutan guru
                     </p>
                   </div>
                 </div>
               </div>
 
               <div className="space-y-2.5">
-                {teachingSelectedSubjects.map((subj) => {
+                {teachingSelectedSubjects.map((subj, sIdx) => {
                   const selectedCls = subjectClassesMap[subj] || [];
+                  const isCardDragging = draggedAssignedSubj === subj;
+                  const isCardDragTarget =
+                    dragOverAssignedSubj === subj &&
+                    draggedAssignedSubj !== null &&
+                    draggedAssignedSubj !== subj;
                   return (
                     <div
                       key={subj}
-                      className="rounded-lg border border-slate-200 bg-white p-3 space-y-2.5"
+                      draggable={teachingSelectedSubjects.length > 1}
+                      onDragStart={(e) => {
+                        setDraggedAssignedSubj(subj);
+                        setDragOverAssignedSubj(subj);
+                        e.dataTransfer.effectAllowed = 'move';
+                        e.dataTransfer.setData('text/plain', subj);
+                      }}
+                      onDragOver={(e) => {
+                        if (!draggedAssignedSubj) return;
+                        e.preventDefault();
+                        e.dataTransfer.dropEffect = 'move';
+                        if (dragOverAssignedSubj !== subj) {
+                          setDragOverAssignedSubj(subj);
+                        }
+                      }}
+                      onDrop={(e) => {
+                        e.preventDefault();
+                        if (draggedAssignedSubj) {
+                          handleReorderAssignedSubject(draggedAssignedSubj, subj);
+                        }
+                      }}
+                      onDragEnd={() => {
+                        setDraggedAssignedSubj(null);
+                        setDragOverAssignedSubj(null);
+                      }}
+                      className={`rounded-lg border bg-white p-3 space-y-2.5 transition-all ${
+                        isCardDragging
+                          ? 'opacity-50 border-indigo-400'
+                          : isCardDragTarget
+                          ? 'ring-2 ring-indigo-500 border-indigo-400 bg-indigo-50/40'
+                          : 'border-slate-200'
+                      }`}
                     >
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <div className="flex flex-wrap items-center gap-2">
+                          {teachingSelectedSubjects.length > 1 && (
+                            <span
+                              className="text-slate-400 hover:text-indigo-600 cursor-grab active:cursor-grabbing shrink-0"
+                              title="Seret untuk mengubah urutan mapel guru ini"
+                            >
+                              <GripVertical className="w-4 h-4" />
+                            </span>
+                          )}
+                          <span className="text-[10px] font-mono-tabular font-bold px-1.5 py-0.5 rounded bg-slate-100 text-slate-600">
+                            #{sIdx + 1}
+                          </span>
                           <span className="text-xs font-bold text-slate-900">{subj}</span>
                           <span className="text-[11px] font-semibold px-2 py-0.5 rounded border border-indigo-200 bg-indigo-50 text-indigo-700">
                             {selectedCls.length > 0
@@ -1439,6 +1681,24 @@ export function TeachersView({
                               </button>
                             );
                           })}
+                          {specialFormClasses.length > 0 && (() => {
+                            const allSpecialSelected = specialFormClasses.every((c) =>
+                              selectedCls.includes(c)
+                            );
+                            return (
+                              <button
+                                type="button"
+                                onClick={() => toggleClassGroupForSubject(subj, specialFormClasses)}
+                                className={`px-2 py-0.5 rounded border font-semibold transition-colors ${
+                                  allSpecialSelected
+                                    ? 'bg-amber-600 text-white border-amber-600'
+                                    : 'bg-amber-50 text-amber-800 border-amber-200 hover:bg-amber-100'
+                                }`}
+                              >
+                                Kelas Khusus
+                              </button>
+                            );
+                          })()}
                           <button
                             type="button"
                             onClick={() => setClassesForSubject(subj, formClassOptions)}
@@ -1471,6 +1731,7 @@ export function TeachersView({
                         <div className="grid grid-cols-3 sm:grid-cols-6 lg:grid-cols-8 gap-1.5 max-h-36 overflow-y-auto pr-0.5">
                           {formClassOptions.map((cls) => {
                             const checked = selectedCls.includes(cls);
+                            const special = isSpecialClass(cls, settings.specialClassMemberships);
                             return (
                               <label
                                 key={`${subj}-${cls}`}
@@ -1487,6 +1748,11 @@ export function TeachersView({
                                   className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-600"
                                 />
                                 <span className="truncate">{cls}</span>
+                                {special && (
+                                  <span className="ml-auto text-[9px] px-1 rounded bg-amber-100 text-amber-800 font-semibold shrink-0">
+                                    Khusus
+                                  </span>
+                                )}
                               </label>
                             );
                           })}

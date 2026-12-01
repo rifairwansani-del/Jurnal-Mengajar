@@ -44,9 +44,14 @@
   }
 
   html,
-  body {
+  body,
+  #root {
     margin: 0 !important;
     padding: 0 !important;
+    height: auto !important;
+    min-height: 0 !important;
+    overflow: visible !important;
+    display: block !important;
     background: #ffffff !important;
     color: #000000 !important;
   }
@@ -55,7 +60,9 @@
     display: none !important;
   }
 
-  .print-area {
+  .print-area,
+  .print-area > div,
+  [data-report-sheet="true"] {
     box-shadow: none !important;
     border: none !important;
     margin: 0 !important;
@@ -63,15 +70,51 @@
     width: 100% !important;
     min-width: 0 !important;
     max-width: none !important;
+    overflow: visible !important;
+    break-inside: auto !important;
+    page-break-inside: auto !important;
     background: #ffffff !important;
     color: #000000 !important;
+  }
+
+  .print-area h2,
+  .print-area h3 {
+    break-after: avoid !important;
+    page-break-after: avoid !important;
+  }
+
+  .print-area table.report-data-table {
+    width: 100% !important;
+    break-inside: auto !important;
+    page-break-inside: auto !important;
   }
 
   .print-area table.report-data-table thead {
     display: table-header-group;
   }
 
+  .print-area table.report-data-table tbody {
+    break-inside: auto !important;
+    page-break-inside: auto !important;
+  }
+
   .print-area table.report-data-table tr {
+    break-inside: avoid !important;
+    page-break-inside: avoid !important;
+  }
+
+  .print-area table.report-data-table th,
+  .print-area table.report-data-table td {
+    white-space: normal !important;
+    overflow-wrap: anywhere;
+  }
+
+  .print-area [data-chart-grid="true"] {
+    display: block !important;
+  }
+
+  .print-area [data-chart-card="true"] {
+    margin-bottom: 12px !important;
     break-inside: avoid !important;
     page-break-inside: avoid !important;
   }

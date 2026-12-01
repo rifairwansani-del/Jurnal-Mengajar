@@ -1,15 +1,16 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import * as XLSX from 'xlsx';
 import {
   CalendarClock,
   ClipboardPlus,
+  Copy,
   Pencil,
   Plus,
   Search,
   Trash2,
   Upload,
 } from 'lucide-react';
-import { DayOfWeek, PortalDatabase, TeachingSchedule } from '../types';
+import { DayOfWeek, PortalDatabase, SemesterType, TeachingSchedule } from '../types';
 import {
   exportDatasetToPdf,
   exportDatasetToWordDoc,
@@ -17,7 +18,16 @@ import {
   exportRowsToXlsx,
   printDatasetExact,
 } from '../utils/exportHelpers';
-import { compareClassNames, getTeacherSubjects, getTodayISO } from '../utils/portalHelpers';
+import {
+  compareClassNames,
+  formatTeacherAssignmentsSummary,
+  getSpecialClassMemberIds,
+  getTeacherSubjects,
+  getTodayISO,
+  isNonTeachingSubjectLabel,
+  isSpecialClass,
+} from '../utils/portalHelpers';
+import { resolveUserRoleScope } from '../utils/rolePermissions';
 import { ConfirmDialogState } from './FeedbackUI';
 import { FormModal } from './FormModal';
 import { TableExportToolbar } from './TableExportToolbar';
@@ -47,42 +57,72 @@ export function ScheduleView({
   onConfirm,
 }: ScheduleViewProps) {
   const { schedules, teachers, students, settings, session } = db;
+  const roleScope = useMemo(() => resolveUserRoleScope(db), [db]);
+  const { caps } = roleScope;
 
   const classOptions = useMemo(() => {
+    if (roleScope.allowedClasses !== null) {
+      return roleScope.allowedClasses;
+    }
     const set = new Set(settings.masterClasses);
+    Object.keys(settings.specialClassMemberships || {}).forEach((cls) => {
+      if (cls) set.add(cls);
+    });
     students.forEach((s) => {
       if (s.className) set.add(s.className);
     });
     return Array.from(set).sort(compareClassNames);
-  }, [settings.masterClasses, students]);
+  }, [roleScope.allowedClasses, settings.masterClasses, settings.specialClassMemberships, students]);
 
   const subjectOptions = useMemo(() => {
+    if (caps.isGuruMapel && roleScope.allowedSubjects !== null) {
+      return roleScope.allowedSubjects;
+    }
     const set = new Set(settings.masterSubjects);
     teachers.forEach((t) => {
       getTeacherSubjects(t).forEach((subj) => set.add(subj));
     });
     return Array.from(set);
-  }, [settings.masterSubjects, teachers]);
+  }, [caps.isGuruMapel, roleScope.allowedSubjects, settings.masterSubjects, teachers]);
 
   const teacherOptions = useMemo(() => {
+    if (!caps.isAdmin && !caps.isPrincipal && roleScope.matchedTeacher) {
+      return [roleScope.matchedTeacher.name];
+    }
     const set = new Set<string>();
     if (settings.teacherName) set.add(settings.teacherName);
     teachers.forEach((t) => {
       if (t.name) set.add(t.name);
     });
     return Array.from(set);
-  }, [teachers, settings.teacherName]);
+  }, [caps.isAdmin, caps.isPrincipal, roleScope.matchedTeacher, teachers, settings.teacherName]);
 
   // Form state
   const [editingId, setEditingId] = useState<string | null>(null);
+  const [editingPeriod, setEditingPeriod] = useState<{
+    academicYear: string;
+    semester: SemesterType;
+  } | null>(null);
   const [day, setDay] = useState<DayOfWeek | ''>('');
   const [jamKe, setJamKe] = useState('1-2');
   const [timeRange, setTimeRange] = useState('07:00 - 08:30');
   const [className, setClassName] = useState('');
   const [subject, setSubject] = useState('');
-  const [teacherName, setTeacherName] = useState(teacherOptions[0] || '');
+  const [teacherName, setTeacherName] = useState(
+    caps.isGuruMapel
+      ? roleScope.matchedTeacher?.name || session.userName || ''
+      : teacherOptions[0] || ''
+  );
   const [room, setRoom] = useState('');
   const [notes, setNotes] = useState('');
+
+  const matchedFormTeacher = useMemo(
+    () =>
+      teachers.find(
+        (t) => t.name.trim().toLowerCase() === teacherName.trim().toLowerCase()
+      ) ?? null,
+    [teachers, teacherName]
+  );
 
   // Import state
   const [pasteText, setPasteText] = useState('');
@@ -96,24 +136,38 @@ export function ScheduleView({
   const [formModalOpen, setFormModalOpen] = useState(false);
   const [importModalOpen, setImportModalOpen] = useState(false);
 
+  useEffect(() => {
+    setSelectedIds(new Set());
+  }, [session.academicYear, session.semester]);
+
   const resetForm = () => {
     setEditingId(null);
+    setEditingPeriod(null);
     setDay('');
     setJamKe('1-2');
     setTimeRange('07:00 - 08:30');
-    setClassName('');
-    setSubject('');
-    setTeacherName(teacherOptions[0] || '');
+    setClassName(classOptions.length === 1 ? classOptions[0] : '');
+    setSubject(subjectOptions.length === 1 ? subjectOptions[0] : '');
+    setTeacherName(
+      caps.isGuruMapel
+        ? roleScope.matchedTeacher?.name || session.userName || teacherOptions[0] || ''
+        : teacherOptions[0] || ''
+    );
     setRoom('');
     setNotes('');
   };
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    if (!caps.canManageSchedules) {
+      onToast('error', 'Peran Anda tidak memiliki izin mengelola jadwal.');
+      return;
+    }
     if (!day || !className || !subject || !teacherName.trim() || !jamKe.trim()) {
       onToast('error', 'Hari, Jam Ke, Kelas, Mata Pelajaran, dan Guru Pengampu wajib diisi.');
       return;
     }
+    const existingItem = editingId ? schedules.find((s) => s.id === editingId) : undefined;
     onUpsertSchedule({
       id: editingId ?? `sch-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       day,
@@ -123,8 +177,12 @@ export function ScheduleView({
       subject,
       teacherName: teacherName.trim(),
       room: room.trim() || `Ruang ${className}`,
-      academicYear: session.academicYear,
-      semester: session.semester,
+      academicYear:
+        (editingId && (editingPeriod?.academicYear || existingItem?.academicYear)) ||
+        session.academicYear,
+      semester:
+        (editingId && (editingPeriod?.semester || existingItem?.semester)) ||
+        session.semester,
       notes: notes.trim(),
     });
     onToast(
@@ -137,6 +195,7 @@ export function ScheduleView({
 
   const handleEdit = (item: TeachingSchedule) => {
     setEditingId(item.id);
+    setEditingPeriod({ academicYear: item.academicYear, semester: item.semester });
     setDay(item.day);
     setJamKe(item.jamKe);
     setTimeRange(item.timeRange);
@@ -166,6 +225,59 @@ export function ScheduleView({
     });
   };
 
+  const periodScheduleCount = useMemo(
+    () =>
+      schedules.filter(
+        (s) => s.academicYear === session.academicYear && s.semester === session.semester
+      ).length,
+    [schedules, session.academicYear, session.semester]
+  );
+
+  const latestOtherPeriodSchedules = useMemo(() => {
+    if (periodScheduleCount > 0) return null;
+    const grouped = new Map<string, { academicYear: string; semester: SemesterType; items: TeachingSchedule[] }>();
+    schedules.forEach((s) => {
+      if (s.academicYear === session.academicYear && s.semester === session.semester) return;
+      const key = `${s.academicYear}__${s.semester}`;
+      const cur = grouped.get(key) || {
+        academicYear: s.academicYear,
+        semester: s.semester,
+        items: [],
+      };
+      cur.items.push(s);
+      grouped.set(key, cur);
+    });
+    const candidates = Array.from(grouped.values()).sort((a, b) => {
+      const yCmp = b.academicYear.localeCompare(a.academicYear);
+      if (yCmp !== 0) return yCmp;
+      if (a.semester === b.semester) return 0;
+      return a.semester === 'Genap' ? -1 : 1;
+    });
+    return candidates[0] || null;
+  }, [schedules, periodScheduleCount, session.academicYear, session.semester]);
+
+  const handleCopyFromPreviousPeriod = () => {
+    if (!latestOtherPeriodSchedules) return;
+    const { academicYear: srcYear, semester: srcSem, items } = latestOtherPeriodSchedules;
+    onConfirm({
+      title: 'Salin Jadwal dari Periode Sebelumnya?',
+      description: `Salin ${items.length} jadwal mengajar dari TA ${srcYear} (${srcSem}) ke TA ${session.academicYear} (${session.semester})? Jadwal di periode lama tetap tersimpan aman.`,
+      confirmLabel: `Salin ${items.length} Jadwal`,
+      onConfirm: () => {
+        const payload: Omit<TeachingSchedule, 'id'>[] = items.map(({ id: _id, ...rest }) => ({
+          ...rest,
+          academicYear: session.academicYear,
+          semester: session.semester,
+        }));
+        const count = onImportSchedulesBatch(payload);
+        onToast(
+          'success',
+          `${count} jadwal berhasil disalin ke TA ${session.academicYear} (${session.semester}).`
+        );
+      },
+    });
+  };
+
   const activeSchedules = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return schedules
@@ -173,6 +285,7 @@ export function ScheduleView({
         if (s.academicYear !== session.academicYear || s.semester !== session.semester) {
           return false;
         }
+        if (!roleScope.isOwnSchedule(s)) return false;
         if (filterDay && filterDay !== 'ALL' && s.day !== filterDay) return false;
         if (filterClass && filterClass !== 'ALL' && s.className !== filterClass) return false;
         if (q) {
@@ -190,7 +303,7 @@ export function ScheduleView({
         if (dDiff !== 0) return dDiff;
         return a.jamKe.localeCompare(b.jamKe);
       });
-  }, [schedules, session.academicYear, session.semester, filterDay, filterClass, searchQuery]);
+  }, [schedules, session.academicYear, session.semester, roleScope, filterDay, filterClass, searchQuery]);
 
   const toggleSelectRow = (id: string) => {
     setSelectedIds((prev) => {
@@ -365,40 +478,70 @@ export function ScheduleView({
 
   return (
     <div className="space-y-6">
+      {roleScope.emptyScopeNotice && (
+        <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs sm:text-sm text-amber-900">
+          <strong>Informasi Lingkup ({caps.role}):</strong> {roleScope.emptyScopeNotice}
+        </div>
+      )}
+
       {/* Compact Top Action Bar */}
       <section className="bg-white border border-slate-200 rounded-xl px-5 py-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
         <div className="flex items-center gap-2.5">
           <CalendarClock className="w-5 h-5 text-indigo-600 shrink-0" />
           <div>
             <h2 className="text-base font-bold text-slate-900">
-              Jadwal Guru Mengajar ({activeSchedules.length})
+              {caps.isGuruMapel
+                ? `Jadwal Mengajar Saya (${activeSchedules.length})`
+                : caps.isWaliKelas
+                ? `Jadwal Kelas Perwalian (${activeSchedules.length})`
+                : caps.isGuruBk
+                ? `Jadwal Kelas Binaan (${activeSchedules.length})`
+                : `Jadwal Guru Mengajar (${activeSchedules.length})`}
             </h2>
             <p className="text-xs text-slate-500 mt-0.5">
-              TA {session.academicYear} · Semester {session.semester}
+              TA {session.academicYear} · Semester {session.semester} · {roleScope.scopeSummary}
             </p>
           </div>
         </div>
-        <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            onClick={() => setImportModalOpen(true)}
-            className="px-3.5 py-2 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs sm:text-sm font-semibold transition-colors inline-flex items-center gap-1.5 whitespace-nowrap"
-          >
-            <Upload className="w-4 h-4 text-indigo-600" />
-            <span>Impor Jadwal</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              resetForm();
-              setFormModalOpen(true);
-            }}
-            className="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs sm:text-sm font-semibold transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shadow-xs"
-          >
-            <Plus className="w-4 h-4" />
-            <span>Tambah Jadwal Guru Mengajar</span>
-          </button>
-        </div>
+        {caps.canManageSchedules ? (
+          <div className="flex flex-wrap items-center gap-2">
+            {latestOtherPeriodSchedules && (
+              <button
+                type="button"
+                onClick={handleCopyFromPreviousPeriod}
+                className="px-3.5 py-2 rounded-lg border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-xs sm:text-sm font-semibold transition-colors inline-flex items-center gap-1.5 whitespace-nowrap"
+              >
+                <Copy className="w-4 h-4" />
+                <span>
+                  Salin dari TA {latestOtherPeriodSchedules.academicYear} ({latestOtherPeriodSchedules.semester})
+                </span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setImportModalOpen(true)}
+              className="px-3.5 py-2 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs sm:text-sm font-semibold transition-colors inline-flex items-center gap-1.5 whitespace-nowrap"
+            >
+              <Upload className="w-4 h-4 text-indigo-600" />
+              <span>Impor Jadwal</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                resetForm();
+                setFormModalOpen(true);
+              }}
+              className="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs sm:text-sm font-semibold transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shadow-xs"
+            >
+              <Plus className="w-4 h-4" />
+              <span>Tambah Jadwal Guru Mengajar</span>
+            </button>
+          </div>
+        ) : (
+          <span className="px-3 py-1.5 rounded-lg bg-amber-50 border border-amber-200 text-amber-800 text-xs font-semibold whitespace-nowrap">
+            Tampilan Baca-Saja ({caps.role})
+          </span>
+        )}
       </section>
 
       {/* Tabel Daftar Jadwal Mengajar */}
@@ -449,11 +592,17 @@ export function ScheduleView({
                 >
                   <option value="">--Pilih Kelas--</option>
                   <option value="ALL">Semua Kelas</option>
-                  {classOptions.map((c) => (
-                    <option key={c} value={c}>
-                      Kelas {c}
-                    </option>
-                  ))}
+                  {classOptions.map((c) => {
+                    const special = isSpecialClass(c, settings.specialClassMemberships);
+                    const memberCount = special
+                      ? getSpecialClassMemberIds(c, settings.specialClassMemberships).length
+                      : 0;
+                    return (
+                      <option key={c} value={c}>
+                        {special ? `Kelas ${c} (Khusus · ${memberCount})` : `Kelas ${c}`}
+                      </option>
+                    );
+                  })}
                 </select>
               </div>
 
@@ -483,9 +632,9 @@ export function ScheduleView({
                 : 'Centang baris untuk ekspor selektif / hapus massal'}
             </span>
             <TableExportToolbar
-              selectedCount={selectedIds.size}
-              onDeleteSelected={handleBulkDelete}
-              onDownloadTemplate={handleDownloadTemplate}
+              selectedCount={caps.canManageSchedules ? selectedIds.size : 0}
+              onDeleteSelected={caps.canManageSchedules ? handleBulkDelete : undefined}
+              onDownloadTemplate={caps.canManageSchedules ? handleDownloadTemplate : undefined}
               onExportXlsx={() => {
                 const { headers, rows } = buildScheduleMatrix();
                 exportRowsToXlsx('Jadwal Mengajar', headers, rows, `Jadwal_Mengajar_${getTodayISO()}.xlsx`);
@@ -564,19 +713,22 @@ export function ScheduleView({
                 <th className="px-4 py-3 whitespace-nowrap">Mata Pelajaran</th>
                 <th className="px-4 py-3 min-w-[180px]">Guru Pengampu</th>
                 <th className="px-4 py-3 whitespace-nowrap">Ruang</th>
-                <th className="px-4 py-3 whitespace-nowrap text-right">Aksi</th>
+                {(caps.canManageSchedules || caps.canWriteJournals) && (
+                  <th className="px-4 py-3 whitespace-nowrap text-right">Aksi</th>
+                )}
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100 text-slate-700">
               {activeSchedules.length === 0 ? (
                 <tr>
-                  <td colSpan={9} className="px-4 py-10 text-center text-sm text-slate-500">
-                    Belum ada jadwal mengajar yang sesuai filter.
+                  <td colSpan={caps.canManageSchedules || caps.canWriteJournals ? 9 : 8} className="px-4 py-10 text-center text-sm text-slate-500">
+                    Belum ada jadwal mengajar yang sesuai filter dan lingkup peran Anda.
                   </td>
                 </tr>
               ) : (
                 activeSchedules.map((item, idx) => {
                   const checked = selectedIds.has(item.id);
+                  const canJournalItem = caps.canWriteJournals && roleScope.canWriteJournalFor(item.className, item.subject);
                   return (
                     <tr
                       key={item.id}
@@ -604,42 +756,55 @@ export function ScheduleView({
                         <p className="text-xs text-slate-500 font-mono-tabular">{item.timeRange}</p>
                       </td>
                       <td className="px-4 py-3 font-semibold text-indigo-700 whitespace-nowrap">
-                        {item.className}
+                        <span>{item.className}</span>
+                        {isSpecialClass(item.className, settings.specialClassMemberships) && (
+                          <span className="ml-1.5 inline-block px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-800 text-[10px] font-semibold">
+                            Khusus
+                          </span>
+                        )}
                       </td>
                       <td className="px-4 py-3 whitespace-nowrap text-slate-800">{item.subject}</td>
                       <td className="px-4 py-3 whitespace-nowrap">{item.teacherName}</td>
                       <td className="px-4 py-3 whitespace-nowrap text-xs text-slate-600">
                         {item.room}
                       </td>
-                      <td className="px-4 py-3 whitespace-nowrap text-right">
-                        <div className="inline-flex items-center gap-1.5">
-                          <button
-                            type="button"
-                            onClick={() => onCreateJournalFromSchedule(item)}
-                            className="px-2.5 py-1.5 rounded-md bg-indigo-50 border border-indigo-200 text-xs font-semibold text-indigo-700 hover:bg-indigo-100 inline-flex items-center gap-1"
-                            title="Isi Jurnal & Presensi dari jadwal ini"
-                          >
-                            <ClipboardPlus className="w-3.5 h-3.5" />
-                            Isi Jurnal
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => handleEdit(item)}
-                            className="px-2.5 py-1.5 rounded-md border border-slate-200 text-xs font-medium text-slate-700 hover:bg-slate-100 inline-flex items-center gap-1"
-                          >
-                            <Pencil className="w-3.5 h-3.5" />
-                            Edit
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => handleDelete(item)}
-                            className="px-2.5 py-1.5 rounded-md border border-rose-200 text-xs font-medium text-rose-700 bg-rose-50/60 hover:bg-rose-100 inline-flex items-center gap-1"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                            Hapus
-                          </button>
-                        </div>
-                      </td>
+                      {(caps.canManageSchedules || caps.canWriteJournals) && (
+                        <td className="px-4 py-3 whitespace-nowrap text-right">
+                          <div className="inline-flex items-center gap-1.5">
+                            {canJournalItem && (
+                              <button
+                                type="button"
+                                onClick={() => onCreateJournalFromSchedule(item)}
+                                className="px-2.5 py-1.5 rounded-md bg-indigo-50 border border-indigo-200 text-xs font-semibold text-indigo-700 hover:bg-indigo-100 inline-flex items-center gap-1"
+                                title="Isi Jurnal & Presensi dari jadwal ini"
+                              >
+                                <ClipboardPlus className="w-3.5 h-3.5" />
+                                Isi Jurnal
+                              </button>
+                            )}
+                            {caps.canManageSchedules && (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() => handleEdit(item)}
+                                  className="px-2.5 py-1.5 rounded-md border border-slate-200 text-xs font-medium text-slate-700 hover:bg-slate-100 inline-flex items-center gap-1"
+                                >
+                                  <Pencil className="w-3.5 h-3.5" />
+                                  Edit
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleDelete(item)}
+                                  className="px-2.5 py-1.5 rounded-md border border-rose-200 text-xs font-medium text-rose-700 bg-rose-50/60 hover:bg-rose-100 inline-flex items-center gap-1"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                  Hapus
+                                </button>
+                              </>
+                            )}
+                          </div>
+                        </td>
+                      )}
                     </tr>
                   );
                 })
@@ -719,11 +884,17 @@ export function ScheduleView({
                 className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg bg-white focus:outline-none focus:border-indigo-600"
               >
                 <option value="">--Pilih Kelas--</option>
-                {classOptions.map((c) => (
-                  <option key={c} value={c}>
-                    {c}
-                  </option>
-                ))}
+                {classOptions.map((c) => {
+                  const special = isSpecialClass(c, settings.specialClassMemberships);
+                  const memberCount = special
+                    ? getSpecialClassMemberIds(c, settings.specialClassMemberships).length
+                    : 0;
+                  return (
+                    <option key={c} value={c}>
+                      {special ? `${c} (Khusus · ${memberCount})` : c}
+                    </option>
+                  );
+                })}
               </select>
             </div>
           </div>
@@ -756,6 +927,7 @@ export function ScheduleView({
                 id="sch-teacher"
                 list="schedule-teacher-list"
                 value={teacherName}
+                disabled={caps.isGuruMapel}
                 onChange={(e) => {
                   const val = e.target.value;
                   setTeacherName(val);
@@ -763,24 +935,35 @@ export function ScheduleView({
                     const matched = teachers.find(
                       (t) => t.name.trim().toLowerCase() === val.trim().toLowerCase()
                     );
-                    if (
-                      matched?.subject &&
-                      matched.subject !== '-' &&
-                      matched.subject !== 'Umum / Non-Mapel' &&
-                      matched.subject !== 'Semua Mata Pelajaran'
-                    ) {
-                      setSubject(matched.subject);
+                    if (matched) {
+                      const firstTeachSubj = getTeacherSubjects(matched).find(
+                        (s) => !isNonTeachingSubjectLabel(s)
+                      );
+                      if (firstTeachSubj) {
+                        setSubject(firstTeachSubj);
+                      }
                     }
                   }
                 }}
                 placeholder="Nama guru pengampu"
-                className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg focus:outline-none focus:border-indigo-600"
+                className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg focus:outline-none focus:border-indigo-600 disabled:bg-slate-50 disabled:text-slate-600"
               />
               <datalist id="schedule-teacher-list">
                 {teacherOptions.map((t) => (
                   <option key={t} value={t} />
                 ))}
               </datalist>
+              {matchedFormTeacher && (
+                <p className="mt-1 text-[11px] text-indigo-700 leading-snug">
+                  Data Guru:{' '}
+                  <span className="font-medium">
+                    {formatTeacherAssignmentsSummary(
+                      matchedFormTeacher,
+                      settings.specialClassMemberships
+                    )}
+                  </span>
+                </p>
+              )}
             </div>
 
             <div>

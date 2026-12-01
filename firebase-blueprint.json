@@ -72,7 +72,9 @@
         "status": { "type": "string", "enum": ["Aktif", "Pindah", "Lulus", "Nonaktif"] },
         "homeroomTeacher": { "type": "string" },
         "counselorTeacher": { "type": "string" },
-        "entryYear": { "type": "string" }
+        "entryYear": { "type": "string" },
+        "academicYear": { "type": "string", "maxLength": 32 },
+        "semester": { "type": "string", "enum": ["Ganjil", "Genap"] }
       },
       "required": ["id", "nis", "nisn", "name", "className", "absentNo", "birthPlace", "birthDate", "email", "photo", "address", "phone", "gender", "status", "homeroomTeacher", "counselorTeacher", "entryYear"]
     },
@@ -94,7 +96,9 @@
         "employmentStatus": { "type": "string", "enum": ["PNS", "PPPK", "Tetap Yayasan", "Honorer"] },
         "status": { "type": "string", "enum": ["Aktif", "Cuti", "Nonaktif"] },
         "address": { "type": "string" },
-        "photo": { "type": "string" }
+        "photo": { "type": "string" },
+        "academicYear": { "type": "string", "maxLength": 32 },
+        "semester": { "type": "string", "enum": ["Ganjil", "Genap"] }
       },
       "required": ["id", "nip", "name", "position", "subject", "email", "phone", "gender", "employmentStatus", "status", "address", "photo"]
     },
@@ -180,7 +184,11 @@
         "masterClasses": { "type": "array", "items": { "type": "string" } },
         "masterSubjects": { "type": "array", "items": { "type": "string" } },
         "masterExamTypes": { "type": "array", "items": { "type": "string" } },
-        "masterAcademicYears": { "type": "array", "items": { "type": "string" } }
+        "masterAcademicYears": { "type": "array", "items": { "type": "string" } },
+        "specialClassMemberships": { "type": "object", "description": "Mapping of special class names (e.g. TKA) to enrolled student IDs across regular classes." },
+        "baselineAcademicYear": { "type": "string", "maxLength": 32 },
+        "baselineSemester": { "type": "string", "enum": ["Ganjil", "Genap"] },
+        "periodConfigs": { "type": "object", "description": "Per-period master classes, subjects, exam types, and special class memberships keyed by AcademicYear__Semester." }
       },
       "required": [
         "academicYear",

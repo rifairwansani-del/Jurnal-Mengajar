@@ -2,6 +2,7 @@ import React, { useMemo, useRef, useState } from 'react';
 import * as XLSX from 'xlsx';
 import {
   ImagePlus,
+  Layers,
   Pencil,
   Plus,
   Search,
@@ -10,7 +11,7 @@ import {
   UserPlus,
   Users,
 } from 'lucide-react';
-import { PortalDatabase, Student, StudentStatus } from '../types';
+import { PortalDatabase, Student, StudentStatus, SystemSettings, Teacher } from '../types';
 import {
   exportDatasetToPdf,
   exportDatasetToWordDoc,
@@ -23,15 +24,22 @@ import {
   compareStudentsByClassAndAbsent,
   compressImageFileToDataUrl,
   formatShortDateId,
+  getClassesForStudent,
+  getSpecialClassMemberIds,
   getStudentDummyPhoto,
+  getStudentsForClass,
   getTodayISO,
+  isSpecialClass,
+  normalizeDateToISO,
   normalizePhotoInputUrl,
 } from '../utils/portalHelpers';
 import { ConfirmDialogState } from './FeedbackUI';
 import { FormModal } from './FormModal';
 import { PersonAvatar } from './PersonAvatar';
+import { SpecialClassModal } from './SpecialClassModal';
 import { StudentDetailModal } from './StudentDetailModal';
 import { TableExportToolbar } from './TableExportToolbar';
+import { resolveUserRoleScope } from '../utils/rolePermissions';
 
 interface StudentsViewProps {
   db: PortalDatabase;
@@ -39,6 +47,8 @@ interface StudentsViewProps {
   onImportStudentsBatch: (incoming: Omit<Student, 'id'>[]) => { added: number; updated: number };
   onDeleteStudent: (id: string) => void;
   onDeleteStudentsBatch: (ids: string[]) => void;
+  onUpdateSettings?: (updater: (prev: SystemSettings) => SystemSettings) => void;
+  onBatchUpdateTeachers?: (teachers: Teacher[]) => void;
   onToast: (type: 'success' | 'error' | 'info', message: string) => void;
   onConfirm: (cfg: Omit<ConfirmDialogState, 'open'>) => void;
 }
@@ -70,18 +80,33 @@ export function StudentsView({
   onImportStudentsBatch,
   onDeleteStudent,
   onDeleteStudentsBatch,
+  onUpdateSettings,
+  onBatchUpdateTeachers,
   onToast,
   onConfirm,
 }: StudentsViewProps) {
   const { students, teachers, settings } = db;
+  const roleScope = useMemo(() => resolveUserRoleScope(db), [db]);
+  const { caps } = roleScope;
+
+  const scopedStudents = useMemo(() => {
+    if (caps.isAdmin || caps.isPrincipal) return students;
+    return students.filter((st) => roleScope.canEditStudentRecord(st));
+  }, [students, caps.isAdmin, caps.isPrincipal, roleScope]);
 
   const classOptions = useMemo(() => {
     const set = new Set(settings.masterClasses);
+    Object.keys(settings.specialClassMemberships || {}).forEach((cls) => {
+      if (cls) set.add(cls);
+    });
     students.forEach((s) => {
       if (s.className) set.add(s.className);
     });
-    return Array.from(set).sort(compareClassNames);
-  }, [settings.masterClasses, students]);
+    const base = Array.from(set).sort(compareClassNames);
+    if (roleScope.allowedClasses === null) return base;
+    const allowedSet = new Set(roleScope.allowedClasses);
+    return base.filter((c) => allowedSet.has(c));
+  }, [settings.masterClasses, settings.specialClassMemberships, students, roleScope.allowedClasses]);
 
   const waliOptions = useMemo(() => {
     const set = new Set<string>();
@@ -145,6 +170,7 @@ export function StudentsView({
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [formModalOpen, setFormModalOpen] = useState(false);
   const [importModalOpen, setImportModalOpen] = useState(false);
+  const [specialModalOpen, setSpecialModalOpen] = useState(false);
   const [detailStudent, setDetailStudent] = useState<Student | null>(null);
 
   const resetForm = () => {
@@ -194,7 +220,7 @@ export function StudentsView({
       className: className.trim(),
       absentNo: absentNo.trim(),
       birthPlace: birthPlace.trim(),
-      birthDate: birthDate.trim(),
+      birthDate: birthDate.trim() ? normalizeDateToISO(birthDate.trim(), birthDate.trim()) : '',
       email: email.trim(),
       photo: normalizePhotoInputUrl(photo),
       address: address.trim(),
@@ -211,6 +237,10 @@ export function StudentsView({
   };
 
   const handleEditClick = (st: Student) => {
+    if (!caps.canEditStudents || !roleScope.canEditStudentRecord(st)) {
+      onToast('error', 'Anda tidak memiliki izin untuk mengedit data siswa ini.');
+      return;
+    }
     setEditingId(st.id);
     setNis(st.nis);
     setNisn(st.nisn || '');
@@ -232,6 +262,10 @@ export function StudentsView({
   };
 
   const handleDeleteClick = (st: Student) => {
+    if (!caps.canDeleteStudents) {
+      onToast('error', 'Hanya Admin yang dapat menghapus data siswa.');
+      return;
+    }
     onConfirm({
       title: 'Hapus Data Siswa',
       description: `Hapus siswa "${st.name}" (NIS ${st.nis}) dari kelas ${st.className}? Nilai terkait siswa ini juga akan dihapus.`,
@@ -312,16 +346,30 @@ export function StudentsView({
 
   const filteredStudents = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    return students
+    const classStudentIds =
+      classFilter && classFilter !== 'ALL'
+        ? new Set(
+            getStudentsForClass(
+              scopedStudents,
+              classFilter,
+              settings.specialClassMemberships
+            ).map((s) => s.id)
+          )
+        : null;
+    return scopedStudents
       .filter((s) => {
-        if (classFilter && classFilter !== 'ALL' && s.className !== classFilter) return false;
+        if (classStudentIds && !classStudentIds.has(s.id)) return false;
         if (statusFilter && statusFilter !== 'ALL' && (s.status || 'Aktif') !== statusFilter) return false;
         if (q) {
+          const specialLabels = getClassesForStudent(s, settings.specialClassMemberships)
+            .join(' ')
+            .toLowerCase();
           return (
             s.name.toLowerCase().includes(q) ||
             s.nis.toLowerCase().includes(q) ||
             (s.nisn || '').toLowerCase().includes(q) ||
             s.className.toLowerCase().includes(q) ||
+            specialLabels.includes(q) ||
             (s.email || '').toLowerCase().includes(q) ||
             (s.homeroomTeacher || '').toLowerCase().includes(q)
           );
@@ -329,7 +377,7 @@ export function StudentsView({
         return true;
       })
       .sort(compareStudentsByClassAndAbsent);
-  }, [students, classFilter, statusFilter, searchQuery]);
+  }, [scopedStudents, classFilter, statusFilter, searchQuery, settings.specialClassMemberships]);
 
   const toggleSelectRow = (id: string) => {
     setSelectedIds((prev) => {
@@ -507,7 +555,7 @@ export function StudentsView({
         className: sClass,
         absentNo: clean(4),
         birthPlace: clean(5),
-        birthDate: clean(6),
+        birthDate: clean(6) ? normalizeDateToISO(clean(6), clean(6)) : '',
         email: clean(7),
         photo: normalizePhotoInputUrl(clean(8)),
         address: clean(9),
@@ -617,40 +665,79 @@ export function StudentsView({
 
   return (
     <div className="space-y-6">
+      {(roleScope.emptyScopeNotice || !caps.isAdmin) && (
+        <div
+          className={`px-4 py-3 rounded-xl border text-xs sm:text-sm ${
+            roleScope.emptyScopeNotice
+              ? 'bg-amber-50 border-amber-200 text-amber-800'
+              : 'bg-slate-50 border-slate-200 text-slate-700'
+          }`}
+        >
+          {roleScope.emptyScopeNotice ? (
+            <p className="font-medium">{roleScope.emptyScopeNotice}</p>
+          ) : caps.isPrincipal ? (
+            <p>
+              <strong>Mode Supervisi Kepala Sekolah (Baca-Saja):</strong> Anda dapat melihat, memfilter, dan mencetak seluruh data induk siswa. Penambahan/penghapusan siswa hanya dapat dilakukan oleh Admin.
+            </p>
+          ) : (
+            <p>
+              <strong>Lingkup Binaan ({caps.role}):</strong> Menampilkan siswa pada cakupan Anda ({roleScope.scopeSummary}). Anda dapat memperbarui biodata siswa binaan, namun perubahan kelas/wali/penghapusan dikelola Admin.
+            </p>
+          )}
+        </div>
+      )}
+
       {/* Compact Header Action Bar */}
       <section className="bg-white border border-slate-200 rounded-xl px-5 py-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
         <div className="flex items-center gap-2.5">
           <Users className="w-5 h-5 text-indigo-600 shrink-0" />
           <div>
             <h2 className="text-base font-bold text-slate-900">
-              Manajemen Data Siswa ({students.length})
+              Manajemen Data Siswa ({scopedStudents.length})
             </h2>
             <p className="text-xs text-slate-500 mt-0.5">
               Klik nama siswa pada tabel untuk membuka detail informasi lengkap & riwayat belajar
             </p>
           </div>
         </div>
-        <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            onClick={() => setImportModalOpen(true)}
-            className="px-3.5 py-2 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs sm:text-sm font-semibold transition-colors inline-flex items-center gap-1.5 whitespace-nowrap"
-          >
-            <Upload className="w-4 h-4 text-indigo-600" />
-            <span>Impor Massal & Template</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              resetForm();
-              setFormModalOpen(true);
-            }}
-            className="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs sm:text-sm font-semibold transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shadow-xs"
-          >
-            <UserPlus className="w-4 h-4" />
-            <span>Tambah Siswa Baru</span>
-          </button>
-        </div>
+        {caps.isAdmin && (
+          <div className="flex flex-wrap items-center gap-2">
+            {caps.canManageSpecialClasses && onUpdateSettings && (
+              <button
+                type="button"
+                onClick={() => setSpecialModalOpen(true)}
+                className="px-3.5 py-2 rounded-lg border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-xs sm:text-sm font-semibold transition-colors inline-flex items-center gap-1.5 whitespace-nowrap"
+              >
+                <Layers className="w-4 h-4" />
+                <span>
+                  Kelas Khusus (TKA)
+                  {Object.keys(settings.specialClassMemberships || {}).length > 0
+                    ? ` (${Object.keys(settings.specialClassMemberships || {}).length})`
+                    : ''}
+                </span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setImportModalOpen(true)}
+              className="px-3.5 py-2 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs sm:text-sm font-semibold transition-colors inline-flex items-center gap-1.5 whitespace-nowrap"
+            >
+              <Upload className="w-4 h-4 text-indigo-600" />
+              <span>Impor Massal & Template</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                resetForm();
+                setFormModalOpen(true);
+              }}
+              className="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs sm:text-sm font-semibold transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shadow-xs"
+            >
+              <UserPlus className="w-4 h-4" />
+              <span>Tambah Siswa Baru</span>
+            </button>
+          </div>
+        )}
       </section>
 
       {/* Tabel Data Siswa Lengkap (max-h-[420px], sticky header) */}
@@ -680,11 +767,17 @@ export function StudentsView({
                 >
                   <option value="">--Pilih Kelas--</option>
                   <option value="ALL">Semua Kelas</option>
-                  {classOptions.map((c) => (
-                    <option key={c} value={c}>
-                      Kelas {c}
-                    </option>
-                  ))}
+                  {classOptions.map((c) => {
+                    const special = isSpecialClass(c, settings.specialClassMemberships);
+                    const memberCount = special
+                      ? getSpecialClassMemberIds(c, settings.specialClassMemberships).length
+                      : 0;
+                    return (
+                      <option key={c} value={c}>
+                        {special ? `Kelas ${c} (Khusus · ${memberCount})` : `Kelas ${c}`}
+                      </option>
+                    );
+                  })}
                 </select>
               </div>
 
@@ -736,8 +829,8 @@ export function StudentsView({
             </span>
             <TableExportToolbar
               selectedCount={selectedIds.size}
-              onDeleteSelected={handleBulkDelete}
-              onDownloadTemplate={handleDownloadTemplate}
+              onDeleteSelected={caps.canDeleteStudents ? handleBulkDelete : undefined}
+              onDownloadTemplate={caps.isAdmin ? handleDownloadTemplate : undefined}
               onExportXlsx={handleExportXlsx}
               onExportXls={handleExportXls}
               onExportWord={(cfg) => {
@@ -872,7 +965,20 @@ export function StudentsView({
                       </button>
                     </td>
                     <td className="px-3 py-2.5 font-semibold text-indigo-700 whitespace-nowrap">
-                      {st.className}
+                      <div className="flex flex-wrap items-center gap-1">
+                        <span>{st.className}</span>
+                        {getClassesForStudent(st, settings.specialClassMemberships)
+                          .filter((c) => c !== st.className)
+                          .map((sp) => (
+                            <span
+                              key={sp}
+                              className="px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-800 text-[10px] font-semibold"
+                              title={`Terdaftar di kelas khusus ${sp}`}
+                            >
+                              + {sp}
+                            </span>
+                          ))}
+                      </div>
                     </td>
                     <td className="px-3 py-2.5 text-center font-mono-tabular text-xs">
                       {st.absentNo || '-'}
@@ -913,22 +1019,28 @@ export function StudentsView({
                     </td>
                     <td className="px-3 py-2.5 whitespace-nowrap text-right">
                       <div className="inline-flex items-center gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() => handleEditClick(st)}
-                          className="px-2.5 py-1.5 rounded-md border border-slate-200 text-xs font-medium text-slate-700 hover:bg-slate-100 inline-flex items-center gap-1"
-                        >
-                          <Pencil className="w-3.5 h-3.5" />
-                          Edit
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => handleDeleteClick(st)}
-                          className="px-2.5 py-1.5 rounded-md border border-rose-200 text-xs font-medium text-rose-700 bg-rose-50/60 hover:bg-rose-100 inline-flex items-center gap-1"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                          Hapus
-                        </button>
+                        {caps.canEditStudents && roleScope.canEditStudentRecord(st) ? (
+                          <button
+                            type="button"
+                            onClick={() => handleEditClick(st)}
+                            className="px-2.5 py-1.5 rounded-md border border-slate-200 text-xs font-medium text-slate-700 hover:bg-slate-100 inline-flex items-center gap-1"
+                          >
+                            <Pencil className="w-3.5 h-3.5" />
+                            Edit
+                          </button>
+                        ) : (
+                          <span className="text-[11px] text-slate-400">Baca-saja</span>
+                        )}
+                        {caps.canDeleteStudents && (
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteClick(st)}
+                            className="px-2.5 py-1.5 rounded-md border border-rose-200 text-xs font-medium text-rose-700 bg-rose-50/60 hover:bg-rose-100 inline-flex items-center gap-1"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                            Hapus
+                          </button>
+                        )}
                       </div>
                     </td>
                   </tr>
@@ -960,10 +1072,11 @@ export function StudentsView({
               <input
                 id="st-nis"
                 type="text"
+                disabled={!caps.isAdmin}
                 value={nis}
                 onChange={(e) => setNis(e.target.value)}
                 placeholder="25001"
-                className="w-full px-3 py-2 text-sm font-mono-tabular border border-slate-200 rounded-lg focus:outline-none focus:border-indigo-600"
+                className="w-full px-3 py-2 text-sm font-mono-tabular border border-slate-200 rounded-lg focus:outline-none focus:border-indigo-600 disabled:bg-slate-100 disabled:text-slate-500"
               />
             </div>
 
@@ -1001,9 +1114,10 @@ export function StudentsView({
               </label>
               <select
                 id="st-class"
+                disabled={!caps.isAdmin}
                 value={className}
                 onChange={(e) => setClassName(e.target.value)}
-                className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg bg-white focus:outline-none focus:border-indigo-600"
+                className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg bg-white focus:outline-none focus:border-indigo-600 disabled:bg-slate-100 disabled:text-slate-500"
               >
                 <option value="">--Pilih Kelas--</option>
                 {classOptions.map((c) => (
@@ -1162,10 +1276,11 @@ export function StudentsView({
               <input
                 id="st-wali"
                 list="student-wali-options"
+                disabled={!caps.isAdmin}
                 value={homeroomTeacher}
                 onChange={(e) => setHomeroomTeacher(e.target.value)}
                 placeholder="Pilih atau ketik nama Wali Kelas"
-                className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg focus:outline-none focus:border-indigo-600"
+                className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg focus:outline-none focus:border-indigo-600 disabled:bg-slate-100 disabled:text-slate-500"
               />
             </div>
 
@@ -1176,10 +1291,11 @@ export function StudentsView({
               <input
                 id="st-bk"
                 list="student-bk-options"
+                disabled={!caps.isAdmin}
                 value={counselorTeacher}
                 onChange={(e) => setCounselorTeacher(e.target.value)}
                 placeholder="Pilih atau ketik nama Guru BK"
-                className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg focus:outline-none focus:border-indigo-600"
+                className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg focus:outline-none focus:border-indigo-600 disabled:bg-slate-100 disabled:text-slate-500"
               />
             </div>
 
@@ -1257,13 +1373,15 @@ export function StudentsView({
             >
               Batal
             </button>
-            <button
-              type="button"
-              onClick={resetForm}
-              className="px-4 py-2 rounded-lg border border-slate-200 text-sm font-medium text-slate-700 hover:bg-slate-50"
-            >
-              Reset Form
-            </button>
+            {caps.isAdmin && (
+              <button
+                type="button"
+                onClick={resetForm}
+                className="px-4 py-2 rounded-lg border border-slate-200 text-sm font-medium text-slate-700 hover:bg-slate-50"
+              >
+                Reset Form
+              </button>
+            )}
             <button
               type="submit"
               className="px-5 py-2.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-semibold transition-colors inline-flex items-center gap-2"
@@ -1339,11 +1457,29 @@ export function StudentsView({
         </div>
       </FormModal>
 
+      {onUpdateSettings && (
+        <SpecialClassModal
+          open={specialModalOpen}
+          onClose={() => setSpecialModalOpen(false)}
+          students={students}
+          teachers={teachers}
+          settings={settings}
+          onUpdateSettings={onUpdateSettings}
+          onBatchUpdateTeachers={onBatchUpdateTeachers}
+          onToast={onToast}
+          initialClassName={
+            classFilter && isSpecialClass(classFilter, settings.specialClassMemberships)
+              ? classFilter
+              : undefined
+          }
+        />
+      )}
+
       <StudentDetailModal
         student={detailStudent}
         db={db}
         onClose={() => setDetailStudent(null)}
-        onEdit={handleEditClick}
+        onEdit={caps.canEditStudents ? handleEditClick : undefined}
       />
     </div>
   );

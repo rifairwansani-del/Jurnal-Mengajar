@@ -11,8 +11,11 @@ import {
   Download,
   FileSpreadsheet,
   Globe,
+  GripVertical,
   ImagePlus,
   Italic,
+  Layers,
+  Lock,
   Palette,
   Pencil,
   PenLine,
@@ -30,35 +33,59 @@ import {
   KopLineKey,
   KopLineStyle,
   KopTextAlign,
+  PeriodPullOptions,
+  PeriodPullResult,
   PortalDatabase,
   PrintFontFamily,
   SemesterType,
   Student,
   SystemSettings,
+  Teacher,
   ThemeId,
 } from '../types';
 import { exportRowsToXlsx } from '../utils/exportHelpers';
 import {
+  collectAllAcademicYears,
   compareStudentsByClassAndAbsent,
   compressImageFileToDataUrl,
   DEFAULT_KOP_LINE_SPACING,
   DEFAULT_KOP_LINE_STYLES,
   formatShortDateId,
+  getNextAcademicYearSuggestion,
+  getPeriodScopedDatabase,
   getPrintFontCss,
+  getStudentsForClass,
+  getTeachersAssignedToClass,
+  getTeachersAssignedToSubject,
   getTodayISO,
+  isSpecialClass,
   KOP_LINE_KEYS,
   normalizeKopLineSpacing,
   normalizeKopSurat,
+  removeClassFromTeacher,
+  renameClassInTeacher,
+  renameSubjectInTeacher,
   resolveKopLineStyle,
+  summarizeDataByPeriod,
 } from '../utils/portalHelpers';
 import { PORTAL_THEMES } from '../utils/themeConfig';
 import { ConfirmDialogState } from './FeedbackUI';
+import { PeriodTransferModal } from './PeriodTransferModal';
 import { SignaturePadModal } from './SignaturePadModal';
+import { SpecialClassModal } from './SpecialClassModal';
 import { StudentDetailModal } from './StudentDetailModal';
+import { isSessionAdmin } from '../utils/rolePermissions';
 
 interface SettingsViewProps {
   db: PortalDatabase;
   onUpdateSettings: (updater: (prev: SystemSettings) => SystemSettings) => void;
+  onBatchUpdateTeachers?: (teachers: Teacher[]) => void;
+  onChangePeriod?: (academicYear: string, semester: SemesterType) => void;
+  onPullDataBetweenPeriods?: (options: PeriodPullOptions) => Promise<PeriodPullResult>;
+  onClearPeriodData?: (
+    academicYear: string,
+    semester: SemesterType
+  ) => Promise<{ deletedCount: number }>;
   onRestoreDatabase: (incoming: PortalDatabase) => void;
   onResetAllData: () => void;
   onToast: (type: 'success' | 'error' | 'info', message: string) => void;
@@ -102,7 +129,9 @@ function MasterListCard({
   onRename,
   onDelete,
   onBatchDelete,
+  onReorder,
   onInspectItem,
+  showAllByDefault = false,
   onToast,
   onConfirm,
 }: {
@@ -119,7 +148,9 @@ function MasterListCard({
   onRename: (index: number, nextValue: string) => void;
   onDelete: (index: number) => void;
   onBatchDelete: (indices: number[]) => void;
+  onReorder?: (nextItems: string[]) => void;
   onInspectItem?: (item: string) => void;
+  showAllByDefault?: boolean;
   onToast: (type: 'success' | 'error' | 'info', message: string) => void;
   onConfirm: (cfg: Omit<ConfirmDialogState, 'open'>) => void;
 }) {
@@ -130,7 +161,28 @@ function MasterListCard({
   const [importText, setImportText] = useState('');
   const [selectMode, setSelectMode] = useState(false);
   const [selectedIndices, setSelectedIndices] = useState<Set<number>>(new Set());
+  const [showAllItems, setShowAllItems] = useState(showAllByDefault);
+  const [draggedIdx, setDraggedIdx] = useState<number | null>(null);
+  const [dragOverIdx, setDragOverIdx] = useState<number | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const canDragReorder = Boolean(onReorder) && !selectMode && editIdx === null && items.length > 1;
+
+  const handleDropReorder = (targetIdx: number) => {
+    if (!onReorder || draggedIdx === null || draggedIdx === targetIdx) {
+      setDraggedIdx(null);
+      setDragOverIdx(null);
+      return;
+    }
+    const nextItems = [...items];
+    const [moved] = nextItems.splice(draggedIdx, 1);
+    if (moved !== undefined) {
+      nextItems.splice(targetIdx, 0, moved);
+      onReorder(nextItems);
+    }
+    setDraggedIdx(null);
+    setDragOverIdx(null);
+  };
 
   const handleAdd = (e: React.FormEvent) => {
     e.preventDefault();
@@ -441,107 +493,167 @@ function MasterListCard({
         </div>
       )}
 
-      {/* Scrollable Items List */}
-      <div className="divide-y divide-slate-100 max-h-56 overflow-y-auto table-scroll border-t border-slate-100">
+      {/* Items List (Supports Show-All & Drag-Drop Position Reordering) */}
+      {items.length > 6 && (
+        <div className="flex items-center justify-between text-[11px] text-slate-500 px-1">
+          <span>
+            {items.length} item{canDragReorder ? ' · seret untuk atur posisi' : ''}
+          </span>
+          <button
+            type="button"
+            onClick={() => setShowAllItems((v) => !v)}
+            className="font-semibold text-indigo-600 hover:underline"
+          >
+            {showAllItems ? 'Batasi Tinggi' : `Tampilkan Semua (${items.length})`}
+          </button>
+        </div>
+      )}
+
+      <div
+        className={`divide-y divide-slate-100 border-t border-slate-100 ${
+          showAllItems ? '' : 'max-h-56 overflow-y-auto table-scroll'
+        }`}
+      >
         {items.length === 0 ? (
           <p className="px-3 py-5 text-xs text-slate-400 text-center">Belum ada item.</p>
         ) : (
-          items.map((item, idx) => (
-            <div
-              key={`${item}-${idx}`}
-              className="px-2 py-2 flex items-center justify-between gap-2 hover:bg-slate-50 rounded-lg transition-colors"
-            >
-              {editIdx === idx ? (
-                <div className="flex-1 flex items-center gap-1.5">
-                  <input
-                    type="text"
-                    value={editVal}
-                    onChange={(e) => setEditVal(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter') {
-                        e.preventDefault();
-                        commitEdit(idx);
-                      } else if (e.key === 'Escape') {
-                        setEditIdx(null);
-                      }
-                    }}
-                    autoFocus
-                    className="flex-1 min-w-0 px-2.5 py-1 text-xs border border-indigo-400 rounded-lg focus:outline-none"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => commitEdit(idx)}
-                    className="p-1 rounded text-emerald-700 hover:bg-emerald-50"
-                    aria-label="Simpan"
-                  >
-                    <Check className="w-3.5 h-3.5" />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setEditIdx(null)}
-                    className="p-1 rounded text-slate-500 hover:bg-slate-100"
-                    aria-label="Batal"
-                  >
-                    <X className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-              ) : (
-                <>
-                  <div className="flex items-center gap-2 min-w-0 flex-1">
-                    {selectMode && (
-                      <input
-                        type="checkbox"
-                        checked={selectedIndices.has(idx)}
-                        onChange={() => toggleItemIndex(idx)}
-                        className="w-3.5 h-3.5 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 shrink-0"
-                        aria-label={`Pilih ${item}`}
-                      />
-                    )}
-                    {onInspectItem ? (
+          items.map((item, idx) => {
+            const isDragging = draggedIdx === idx;
+            const isDragTarget = dragOverIdx === idx && draggedIdx !== null && draggedIdx !== idx;
+            return (
+              <div
+                key={`${item}-${idx}`}
+                draggable={canDragReorder}
+                onDragStart={(e) => {
+                  if (!canDragReorder) return;
+                  setDraggedIdx(idx);
+                  setDragOverIdx(idx);
+                  e.dataTransfer.effectAllowed = 'move';
+                  e.dataTransfer.setData('text/plain', String(idx));
+                }}
+                onDragOver={(e) => {
+                  if (!canDragReorder || draggedIdx === null) return;
+                  e.preventDefault();
+                  e.dataTransfer.dropEffect = 'move';
+                  if (dragOverIdx !== idx) setDragOverIdx(idx);
+                }}
+                onDrop={(e) => {
+                  if (!canDragReorder) return;
+                  e.preventDefault();
+                  handleDropReorder(idx);
+                }}
+                onDragEnd={() => {
+                  setDraggedIdx(null);
+                  setDragOverIdx(null);
+                }}
+                className={`px-2 py-2 flex items-center justify-between gap-2 rounded-lg transition-colors ${
+                  isDragging
+                    ? 'opacity-50 bg-indigo-50/70'
+                    : isDragTarget
+                    ? 'bg-indigo-50/80 ring-2 ring-indigo-400'
+                    : 'hover:bg-slate-50'
+                }`}
+              >
+                {editIdx === idx ? (
+                  <div className="flex-1 flex items-center gap-1.5">
+                    <input
+                      type="text"
+                      value={editVal}
+                      onChange={(e) => setEditVal(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          commitEdit(idx);
+                        } else if (e.key === 'Escape') {
+                          setEditIdx(null);
+                        }
+                      }}
+                      autoFocus
+                      className="flex-1 min-w-0 px-2.5 py-1 text-xs border border-indigo-400 rounded-lg focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => commitEdit(idx)}
+                      className="p-1 rounded text-emerald-700 hover:bg-emerald-50"
+                      aria-label="Simpan"
+                    >
+                      <Check className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setEditIdx(null)}
+                      className="p-1 rounded text-slate-500 hover:bg-slate-100"
+                      aria-label="Batal"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                ) : (
+                  <>
+                    <div className="flex items-center gap-1.5 min-w-0 flex-1">
+                      {canDragReorder && (
+                        <span
+                          className="text-slate-400 hover:text-indigo-600 cursor-grab active:cursor-grabbing shrink-0"
+                          title="Seret untuk mengubah urutan posisi"
+                        >
+                          <GripVertical className="w-3.5 h-3.5" />
+                        </span>
+                      )}
+                      {selectMode && (
+                        <input
+                          type="checkbox"
+                          checked={selectedIndices.has(idx)}
+                          onChange={() => toggleItemIndex(idx)}
+                          className="w-3.5 h-3.5 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 shrink-0"
+                          aria-label={`Pilih ${item}`}
+                        />
+                      )}
+                      {onInspectItem ? (
+                        <button
+                          type="button"
+                          onClick={() => onInspectItem(item)}
+                          title={`Klik untuk membuka detail ${item}`}
+                          className="text-left text-xs sm:text-sm font-medium text-slate-800 hover:text-indigo-600 hover:underline truncate"
+                        >
+                          {item}
+                        </button>
+                      ) : (
+                        <span className="text-xs sm:text-sm text-slate-800 truncate">
+                          {item}
+                          {activeHighlightItem === item && (
+                            <span className="text-[11px] font-semibold text-indigo-600 ml-1.5">
+                              · Aktif
+                            </span>
+                          )}
+                        </span>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-0.5 shrink-0">
                       <button
                         type="button"
-                        onClick={() => onInspectItem(item)}
-                        title={`Klik untuk membuka detail ${item}`}
-                        className="text-left text-xs sm:text-sm font-medium text-slate-800 hover:text-indigo-600 hover:underline truncate"
+                        onClick={() => {
+                          setEditIdx(idx);
+                          setEditVal(item);
+                        }}
+                        className="p-1.5 rounded text-slate-500 hover:text-slate-800 hover:bg-slate-100"
+                        aria-label={`Edit ${item}`}
                       >
-                        {item}
+                        <Pencil className="w-3.5 h-3.5" />
                       </button>
-                    ) : (
-                      <span className="text-xs sm:text-sm text-slate-800 truncate">
-                        {item}
-                        {activeHighlightItem === item && (
-                          <span className="text-[11px] font-semibold text-indigo-600 ml-1.5">
-                            · Aktif
-                          </span>
-                        )}
-                      </span>
-                    )}
-                  </div>
-                  <div className="flex items-center gap-0.5 shrink-0">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setEditIdx(idx);
-                        setEditVal(item);
-                      }}
-                      className="p-1.5 rounded text-slate-500 hover:text-slate-800 hover:bg-slate-100"
-                      aria-label={`Edit ${item}`}
-                    >
-                      <Pencil className="w-3.5 h-3.5" />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => onDelete(idx)}
-                      className="p-1.5 rounded text-rose-600 hover:bg-rose-50"
-                      aria-label={`Hapus ${item}`}
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                </>
-              )}
-            </div>
-          ))
+                      <button
+                        type="button"
+                        onClick={() => onDelete(idx)}
+                        className="p-1.5 rounded text-rose-600 hover:bg-rose-50"
+                        aria-label={`Hapus ${item}`}
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </>
+                )}
+              </div>
+            );
+          })
         )}
       </div>
     </div>
@@ -551,17 +663,28 @@ function MasterListCard({
 export function SettingsView({
   db,
   onUpdateSettings,
+  onBatchUpdateTeachers,
+  onChangePeriod,
+  onPullDataBetweenPeriods,
+  onClearPeriodData,
   onRestoreDatabase,
   onResetAllData,
   onToast,
   onConfirm,
 }: SettingsViewProps) {
-  const { settings } = db;
+  const scopedDb = useMemo(() => getPeriodScopedDatabase(db), [db]);
+  const { settings } = scopedDb;
   const restoreInputRef = useRef<HTMLInputElement | null>(null);
 
   // Local editable state for Period & Officials
   const [academicYear, setAcademicYear] = useState(settings.academicYear);
   const [semester, setSemester] = useState<SemesterType | ''>(settings.semester);
+  const [quickNewYear, setQuickNewYear] = useState('');
+  const [quickNewSemester, setQuickNewSemester] = useState<SemesterType>('Ganjil');
+  const [transferModalState, setTransferModalState] = useState<{
+    open: boolean;
+    targetPeriod?: { academicYear: string; semester: SemesterType } | null;
+  }>({ open: false, targetPeriod: null });
   const [signatureLocation, setSignatureLocation] = useState(settings.signatureLocation);
   const [principalTitle, setPrincipalTitle] = useState(settings.principalTitle);
   const [principalName, setPrincipalName] = useState(settings.principalName);
@@ -659,6 +782,10 @@ export function SettingsView({
   const [detailClass, setDetailClass] = useState<string | null>(null);
   const [detailSubject, setDetailSubject] = useState<string | null>(null);
   const [detailStudent, setDetailStudent] = useState<Student | null>(null);
+  const [specialModalOpen, setSpecialModalOpen] = useState(false);
+  const [specialModalInitialClass, setSpecialModalInitialClass] = useState<string | undefined>(
+    undefined
+  );
 
   // Collapsible section states (collapsed by default)
   const [periodExpanded, setPeriodExpanded] = useState(false);
@@ -668,14 +795,16 @@ export function SettingsView({
 
   const rombelStudents = useMemo(() => {
     if (!detailClass) return [];
-    return db.students
-      .filter((s) => s.className === detailClass)
-      .sort(compareStudentsByClassAndAbsent);
-  }, [db.students, detailClass]);
+    return getStudentsForClass(
+      scopedDb.students,
+      detailClass,
+      settings.specialClassMemberships
+    ).sort(compareStudentsByClassAndAbsent);
+  }, [scopedDb.students, settings.specialClassMemberships, detailClass]);
 
   const subjectJournals = useMemo(() => {
     if (!detailSubject) return [];
-    return db.journals
+    return scopedDb.journals
       .filter(
         (j) =>
           j.subject === detailSubject &&
@@ -683,7 +812,98 @@ export function SettingsView({
           j.semester === db.session.semester
       )
       .sort((a, b) => b.date.localeCompare(a.date));
-  }, [db.journals, db.session.academicYear, db.session.semester, detailSubject]);
+  }, [scopedDb.journals, db.session.academicYear, db.session.semester, detailSubject]);
+
+  const periodYearOptions = useMemo(() => {
+    const set = new Set(collectAllAcademicYears(db));
+    if (academicYear) set.add(academicYear);
+    return Array.from(set).filter(Boolean).sort();
+  }, [db, academicYear]);
+
+  const periodArchiveRows = useMemo(() => summarizeDataByPeriod(db), [db]);
+
+  const suggestedNextYear = useMemo(
+    () => getNextAcademicYearSuggestion(periodYearOptions),
+    [periodYearOptions]
+  );
+
+  const handleQuickAddAndActivateYear = () => {
+    const cleanYear = quickNewYear.trim();
+    if (!cleanYear) {
+      onToast('info', 'Masukkan Tahun Ajaran baru terlebih dahulu (contoh: 2026/2027).');
+      return;
+    }
+    const targetSem: SemesterType = quickNewSemester;
+    setAcademicYear(cleanYear);
+    setSemester(targetSem);
+    setQuickNewYear('');
+    if (onChangePeriod) {
+      onChangePeriod(cleanYear, targetSem);
+    } else {
+      onUpdateSettings((prev) => {
+        const years = Array.from(new Set([...prev.masterAcademicYears, cleanYear]))
+          .filter(Boolean)
+          .sort()
+          .slice(-30);
+        return {
+          ...prev,
+          academicYear: cleanYear,
+          semester: targetSem,
+          masterAcademicYears: years,
+        };
+      });
+      onToast('success', `Tahun Ajaran ${cleanYear} (${targetSem}) ditambahkan & diaktifkan.`);
+    }
+  };
+
+  const handleSwitchArchivedPeriod = (yr: string, sem: SemesterType) => {
+    setAcademicYear(yr);
+    setSemester(sem);
+    if (onChangePeriod) {
+      onChangePeriod(yr, sem);
+    } else {
+      onUpdateSettings((prev) => ({
+        ...prev,
+        academicYear: yr,
+        semester: sem,
+        masterAcademicYears: prev.masterAcademicYears.includes(yr)
+          ? prev.masterAcademicYears
+          : [...prev.masterAcademicYears, yr].slice(-30),
+      }));
+      onToast('success', `Periode aktif dibuka: TA ${yr} (${sem}).`);
+    }
+  };
+
+  const handleConfirmClearPeriod = (row: {
+    academicYear: string;
+    semester: SemesterType;
+    studentCount: number;
+    teacherCount: number;
+    scheduleCount: number;
+    journalCount: number;
+    gradeCount: number;
+  }) => {
+    if (!onClearPeriodData) return;
+    onConfirm({
+      title: `Kosongkan Data TA ${row.academicYear} (${row.semester})?`,
+      description: `Tindakan ini hanya menghapus data pada periode TA ${row.academicYear} (${row.semester}) (${row.studentCount} siswa, ${row.teacherCount} guru, ${row.scheduleCount} jadwal, ${row.journalCount} jurnal, ${row.gradeCount} nilai) serta mengosongkan master kelas/mapel periode tersebut. Data pada semester atau tahun ajaran lain tetap aman.`,
+      confirmLabel: 'Ya, Kosongkan Periode Ini',
+      danger: true,
+      onConfirm: () => {
+        void onClearPeriodData(row.academicYear, row.semester)
+          .then((res) => {
+            onToast(
+              'info',
+              `Periode TA ${row.academicYear} (${row.semester}) dikosongkan (${res.deletedCount} catatan dihapus).`
+            );
+          })
+          .catch((err) => {
+            const msg = err instanceof Error ? err.message : 'Gagal mengosongkan data periode.';
+            onToast('error', msg);
+          });
+      },
+    });
+  };
 
   const handleSaveIdentityAndTheme = (e: React.FormEvent) => {
     e.preventDefault();
@@ -740,17 +960,24 @@ export function SettingsView({
       onToast('error', 'Pilih Tahun Ajaran dan Semester Aktif terlebih dahulu.');
       return;
     }
-    onUpdateSettings((prev) => ({
-      ...prev,
-      academicYear,
-      semester,
-      signatureLocation: signatureLocation.trim(),
-      principalTitle: principalTitle.trim(),
-      principalName: principalName.trim(),
-      principalNip: principalNip.trim(),
-      principalSignatureImage,
-      defaultSchoolStampImage,
-    }));
+    onUpdateSettings((prev) => {
+      const mergedYears = Array.from(new Set([...prev.masterAcademicYears, academicYear.trim()]))
+        .filter(Boolean)
+        .sort()
+        .slice(-30);
+      return {
+        ...prev,
+        academicYear,
+        semester,
+        masterAcademicYears: mergedYears,
+        signatureLocation: signatureLocation.trim(),
+        principalTitle: principalTitle.trim(),
+        principalName: principalName.trim(),
+        principalNip: principalNip.trim(),
+        principalSignatureImage,
+        defaultSchoolStampImage,
+      };
+    });
     onToast('success', 'Pengaturan periode aktif, pejabat, TTD Kepsek & stempel berhasil disimpan.');
   };
 
@@ -846,7 +1073,7 @@ export function SettingsView({
     values: string[],
     sourceLabel?: string
   ): number => {
-    const existingLower = new Set(db.settings[key].map((v) => v.toLowerCase()));
+    const existingLower = new Set(settings[key].map((v) => v.toLowerCase()));
     const toAdd: string[] = [];
     const seenLower = new Set<string>();
 
@@ -877,28 +1104,119 @@ export function SettingsView({
   };
 
   const renameMasterItem = (key: MasterKey, index: number, nextValue: string) => {
+    const oldName = settings[key][index];
     onUpdateSettings((prev) => {
+      const prevOld = prev[key][index];
       const nextList = prev[key].map((item, i) => (i === index ? nextValue : item));
+      if (key === 'masterClasses' && prevOld && prev.specialClassMemberships?.[prevOld]) {
+        const nextSpecial = { ...prev.specialClassMemberships };
+        const members = nextSpecial[prevOld];
+        delete nextSpecial[prevOld];
+        if (!nextSpecial[nextValue]) {
+          nextSpecial[nextValue] = members;
+        }
+        return { ...prev, [key]: nextList, specialClassMemberships: nextSpecial };
+      }
       return { ...prev, [key]: nextList };
     });
+
+    if (oldName && oldName !== nextValue && onBatchUpdateTeachers) {
+      const updatedTeachers: Teacher[] = [];
+      if (key === 'masterClasses') {
+        scopedDb.teachers.forEach((t) => {
+          const res = renameClassInTeacher(t, oldName, nextValue);
+          if (res.changed) updatedTeachers.push(res.teacher);
+        });
+      } else if (key === 'masterSubjects') {
+        scopedDb.teachers.forEach((t) => {
+          const res = renameSubjectInTeacher(t, oldName, nextValue);
+          if (res.changed) updatedTeachers.push(res.teacher);
+        });
+      }
+      if (updatedTeachers.length > 0) {
+        onBatchUpdateTeachers(updatedTeachers);
+      }
+    }
+
     onToast('success', 'Item master data diperbarui.');
   };
 
   const deleteMasterItem = (key: MasterKey, index: number) => {
-    onUpdateSettings((prev) => ({
-      ...prev,
-      [key]: prev[key].filter((_, i) => i !== index),
-    }));
+    const removed = settings[key][index];
+    onUpdateSettings((prev) => {
+      const prevRemoved = prev[key][index];
+      const nextList = prev[key].filter((_, i) => i !== index);
+      if (key === 'masterClasses' && prevRemoved && prev.specialClassMemberships?.[prevRemoved]) {
+        const nextSpecial = { ...prev.specialClassMemberships };
+        delete nextSpecial[prevRemoved];
+        return { ...prev, [key]: nextList, specialClassMemberships: nextSpecial };
+      }
+      return { ...prev, [key]: nextList };
+    });
+
+    if (key === 'masterClasses' && removed && onBatchUpdateTeachers) {
+      const updatedTeachers: Teacher[] = [];
+      scopedDb.teachers.forEach((t) => {
+        const res = removeClassFromTeacher(t, removed);
+        if (res.changed) updatedTeachers.push(res.teacher);
+      });
+      if (updatedTeachers.length > 0) {
+        onBatchUpdateTeachers(updatedTeachers);
+      }
+    }
+
     onToast('info', 'Item dihapus dari master data.');
   };
 
   const batchDeleteMasterItems = (key: MasterKey, indices: number[]) => {
     const idxSet = new Set(indices);
+    const removedNames = settings[key].filter((_, i) => idxSet.has(i));
+    onUpdateSettings((prev) => {
+      const prevRemovedNames = prev[key].filter((_, i) => idxSet.has(i));
+      const nextList = prev[key].filter((_, i) => !idxSet.has(i));
+      if (key === 'masterClasses' && prev.specialClassMemberships) {
+        const nextSpecial = { ...prev.specialClassMemberships };
+        let changed = false;
+        prevRemovedNames.forEach((name) => {
+          if (name in nextSpecial) {
+            delete nextSpecial[name];
+            changed = true;
+          }
+        });
+        if (changed) {
+          return { ...prev, [key]: nextList, specialClassMemberships: nextSpecial };
+        }
+      }
+      return { ...prev, [key]: nextList };
+    });
+
+    if (key === 'masterClasses' && removedNames.length > 0 && onBatchUpdateTeachers) {
+      const updatedTeachers: Teacher[] = [];
+      scopedDb.teachers.forEach((t) => {
+        let cur = t;
+        let anyChanged = false;
+        removedNames.forEach((cls) => {
+          const res = removeClassFromTeacher(cur, cls);
+          if (res.changed) {
+            cur = res.teacher;
+            anyChanged = true;
+          }
+        });
+        if (anyChanged) updatedTeachers.push(cur);
+      });
+      if (updatedTeachers.length > 0) {
+        onBatchUpdateTeachers(updatedTeachers);
+      }
+    }
+
+    onToast('info', `${indices.length} item terpilih berhasil dihapus.`);
+  };
+
+  const reorderMasterItem = (key: MasterKey, nextItems: string[]) => {
     onUpdateSettings((prev) => ({
       ...prev,
-      [key]: prev[key].filter((_, i) => !idxSet.has(i)),
+      [key]: nextItems,
     }));
-    onToast('info', `${indices.length} item terpilih berhasil dihapus.`);
   };
 
   // Backup JSON
@@ -971,6 +1289,18 @@ export function SettingsView({
       },
     });
   };
+
+  if (!isSessionAdmin(db.session)) {
+    return (
+      <div className="bg-white border border-slate-200 rounded-2xl p-8 text-center space-y-2">
+        <Lock className="w-8 h-8 text-rose-500 mx-auto" />
+        <h2 className="text-base font-bold text-slate-900">Akses Khusus Administrator</h2>
+        <p className="text-xs sm:text-sm text-slate-600 max-w-lg mx-auto">
+          Menu Pengaturan Sistem, Kop Surat, Master Data, dan Backup hanya dapat dikelola oleh Administrator sekolah.
+        </p>
+      </div>
+    );
+  }
 
   return (
     <div className="space-y-8">
@@ -1239,7 +1569,7 @@ export function SettingsView({
                     className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg bg-white focus:outline-none focus:border-indigo-600"
                   >
                     <option value="">--Pilih Tahun Ajaran--</option>
-                    {settings.masterAcademicYears.map((yr) => (
+                    {periodYearOptions.map((yr) => (
                       <option key={yr} value={yr}>
                         {yr}
                       </option>
@@ -1260,6 +1590,150 @@ export function SettingsView({
                     <option value="Ganjil">Ganjil</option>
                     <option value="Genap">Genap</option>
                   </select>
+                </div>
+              </div>
+
+              <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 space-y-3">
+                <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+                  <div>
+                    <p className="text-xs font-bold text-slate-800">
+                      Manajemen Tahun Ajaran, Semester Baru &amp; Tarik Data
+                    </p>
+                    <p className="text-[11px] text-slate-500">
+                      Setiap semester &amp; tahun ajaran tersimpan terpisah. Periode baru dimulai bersih dan Admin dapat menarik data lama sesuai kebutuhan.
+                    </p>
+                  </div>
+                  {onPullDataBetweenPeriods && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setTransferModalState({
+                          open: true,
+                          targetPeriod: {
+                            academicYear: academicYear || db.session.academicYear,
+                            semester: (semester || db.session.semester) as SemesterType,
+                          },
+                        })
+                      }
+                      className="px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      <span>Tarik Data Periode Lama</span>
+                    </button>
+                  )}
+                </div>
+
+                <div className="flex flex-wrap sm:flex-nowrap items-center gap-2">
+                  <input
+                    type="text"
+                    value={quickNewYear}
+                    onChange={(e) => setQuickNewYear(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        handleQuickAddAndActivateYear();
+                      }
+                    }}
+                    placeholder={`Tahun ajaran baru (contoh: ${suggestedNextYear})`}
+                    aria-label="Tahun ajaran baru"
+                    className="flex-1 min-w-[160px] px-3 py-1.5 text-xs border border-slate-200 rounded-lg bg-white focus:outline-none focus:border-indigo-600"
+                  />
+                  <select
+                    value={quickNewSemester}
+                    onChange={(e) => setQuickNewSemester(e.target.value as SemesterType)}
+                    aria-label="Semester baru"
+                    className="px-2.5 py-1.5 text-xs font-semibold border border-slate-200 rounded-lg bg-white focus:outline-none focus:border-indigo-600"
+                  >
+                    <option value="Ganjil">Ganjil</option>
+                    <option value="Genap">Genap</option>
+                  </select>
+                  <button
+                    type="button"
+                    onClick={handleQuickAddAndActivateYear}
+                    className="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold inline-flex items-center gap-1 whitespace-nowrap shrink-0"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>Mulai Baru</span>
+                  </button>
+                </div>
+
+                <div className="max-h-56 overflow-y-auto table-scroll divide-y divide-slate-200/70 rounded-lg border border-slate-200 bg-white">
+                  {periodArchiveRows.map((row) => {
+                    const isActive =
+                      row.academicYear === db.session.academicYear &&
+                      row.semester === db.session.semester;
+                    const hasAnyData =
+                      row.studentCount > 0 ||
+                      row.teacherCount > 0 ||
+                      row.scheduleCount > 0 ||
+                      row.journalCount > 0 ||
+                      row.gradeCount > 0 ||
+                      row.masterClassCount > 0;
+                    return (
+                      <div
+                        key={`${row.academicYear}-${row.semester}`}
+                        className={`px-3 py-2 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs ${
+                          isActive ? 'bg-indigo-50/60' : 'hover:bg-slate-50'
+                        }`}
+                      >
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-2">
+                            <span className="font-bold text-slate-900">
+                              TA {row.academicYear} · {row.semester}
+                            </span>
+                            {isActive && (
+                              <span className="px-1.5 py-0.5 rounded bg-indigo-600 text-white text-[10px] font-semibold">
+                                Aktif
+                              </span>
+                            )}
+                          </div>
+                          <p className="text-[11px] text-slate-500 font-mono-tabular mt-0.5">
+                            {row.studentCount} Siswa · {row.teacherCount} Guru · {row.scheduleCount} Jadwal ·{' '}
+                            {row.journalCount} Jurnal · {row.gradeCount} Nilai
+                          </p>
+                        </div>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          {!isActive && (
+                            <button
+                              type="button"
+                              onClick={() => handleSwitchArchivedPeriod(row.academicYear, row.semester)}
+                              className="px-2.5 py-1 rounded-md border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-[11px] font-semibold whitespace-nowrap"
+                            >
+                              Buka
+                            </button>
+                          )}
+                          {onPullDataBetweenPeriods && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setTransferModalState({
+                                  open: true,
+                                  targetPeriod: {
+                                    academicYear: row.academicYear,
+                                    semester: row.semester,
+                                  },
+                                })
+                              }
+                              className="px-2.5 py-1 rounded-md border border-slate-200 bg-white hover:bg-slate-100 text-slate-700 text-[11px] font-semibold whitespace-nowrap"
+                              title={`Tarik data dari periode lain ke TA ${row.academicYear} (${row.semester})`}
+                            >
+                              Tarik Data
+                            </button>
+                          )}
+                          {onClearPeriodData && hasAnyData && (
+                            <button
+                              type="button"
+                              onClick={() => handleConfirmClearPeriod(row)}
+                              className="px-2 py-1 rounded-md border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 text-[11px] font-semibold whitespace-nowrap"
+                              title={`Kosongkan data TA ${row.academicYear} (${row.semester})`}
+                            >
+                              Kosongkan
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
                 </div>
               </div>
 
@@ -2165,7 +2639,35 @@ export function SettingsView({
           </button>
         </div>
         {masterDataExpanded && (
-        <div className="p-5 grid grid-cols-1 md:grid-cols-2 2xl:grid-cols-4 gap-5 items-start">
+        <div className="p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-indigo-200/80 bg-indigo-50/40 px-4 py-3">
+            <div className="min-w-0">
+              <p className="text-xs font-bold text-indigo-950">
+                Kelas Khusus / Program Pendampingan (mis. TKA, OSN)
+              </p>
+              <p className="text-[11px] text-indigo-800/80 mt-0.5">
+                Ambil siswa dari berbagai kelas reguler secara bebas tanpa menambah atau mengurangi siswa kelas asalnya.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setSpecialModalInitialClass(undefined);
+                setSpecialModalOpen(true);
+              }}
+              className="px-3.5 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+            >
+              <Layers className="w-3.5 h-3.5" />
+              <span>
+                Kelola Kelas Khusus (TKA)
+                {Object.keys(settings.specialClassMemberships || {}).length > 0
+                  ? ` · ${Object.keys(settings.specialClassMemberships || {}).length}`
+                  : ''}
+              </span>
+            </button>
+          </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 2xl:grid-cols-4 gap-5 items-start">
           <MasterListCard
             title="Master Daftar Kelas"
             subtitle="Klik nama kelas untuk buka detail rombel"
@@ -2179,23 +2681,26 @@ export function SettingsView({
             onRename={(i, v) => renameMasterItem('masterClasses', i, v)}
             onDelete={(i) => deleteMasterItem('masterClasses', i)}
             onBatchDelete={(idxs) => batchDeleteMasterItems('masterClasses', idxs)}
+            onReorder={(next) => reorderMasterItem('masterClasses', next)}
             onInspectItem={(cls) => setDetailClass(cls)}
             onToast={onToast}
             onConfirm={onConfirm}
           />
           <MasterListCard
             title="Master Mata Pelajaran"
-            subtitle="Klik nama mapel untuk buka rekap KBM"
+            subtitle="Klik nama mapel untuk buka rekap KBM · Seret atur posisi"
             columnLabel="Mata Pelajaran"
             samplePlaceholder="Matematika Lanjut"
             sampleRows={['Matematika Wajib', 'Matematika Lanjut', 'Fisika', 'Kimia']}
             exportFilePrefix="Master_Mata_Pelajaran"
             items={settings.masterSubjects}
+            showAllByDefault={true}
             onAdd={(v) => addMasterItem('masterSubjects', v)}
             onBatchAdd={(vals, src) => batchAddMasterItems('masterSubjects', vals, src)}
             onRename={(i, v) => renameMasterItem('masterSubjects', i, v)}
             onDelete={(i) => deleteMasterItem('masterSubjects', i)}
             onBatchDelete={(idxs) => batchDeleteMasterItems('masterSubjects', idxs)}
+            onReorder={(next) => reorderMasterItem('masterSubjects', next)}
             onInspectItem={(subj) => setDetailSubject(subj)}
             onToast={onToast}
             onConfirm={onConfirm}
@@ -2213,6 +2718,7 @@ export function SettingsView({
             onRename={(i, v) => renameMasterItem('masterExamTypes', i, v)}
             onDelete={(i) => deleteMasterItem('masterExamTypes', i)}
             onBatchDelete={(idxs) => batchDeleteMasterItems('masterExamTypes', idxs)}
+            onReorder={(next) => reorderMasterItem('masterExamTypes', next)}
             onToast={onToast}
             onConfirm={onConfirm}
           />
@@ -2230,9 +2736,11 @@ export function SettingsView({
             onRename={(i, v) => renameMasterItem('masterAcademicYears', i, v)}
             onDelete={(i) => deleteMasterItem('masterAcademicYears', i)}
             onBatchDelete={(idxs) => batchDeleteMasterItems('masterAcademicYears', idxs)}
+            onReorder={(next) => reorderMasterItem('masterAcademicYears', next)}
             onToast={onToast}
             onConfirm={onConfirm}
           />
+        </div>
         </div>
         )}
       </section>
@@ -2305,8 +2813,13 @@ export function SettingsView({
           <div className="bg-white border border-slate-200 rounded-2xl max-w-3xl w-full shadow-xl overflow-hidden">
             <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between gap-3">
               <div>
-                <h3 className="text-base font-bold text-slate-900">
-                  Detail Rombel: {detailClass}
+                <h3 className="text-base font-bold text-slate-900 flex items-center gap-2">
+                  <span>Detail Rombel: {detailClass}</span>
+                  {isSpecialClass(detailClass, settings.specialClassMemberships) && (
+                    <span className="px-2 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-800 text-[11px] font-semibold">
+                      Kelas Khusus
+                    </span>
+                  )}
                 </h3>
                 <p className="text-xs text-slate-500 mt-0.5 tabular-nums">
                   {rombelStudents.length} siswa terdaftar · L:{' '}
@@ -2324,6 +2837,27 @@ export function SettingsView({
                 <X className="w-4 h-4" />
               </button>
             </div>
+            {(() => {
+              const assignedClassTeachers = getTeachersAssignedToClass(scopedDb.teachers, detailClass);
+              return (
+                <div className="px-5 py-2.5 bg-slate-50/80 border-b border-slate-200 flex flex-wrap items-center gap-1.5 text-xs">
+                  <span className="font-semibold text-slate-700 mr-1">Guru Pengampu:</span>
+                  {assignedClassTeachers.length === 0 ? (
+                    <span className="text-slate-400">Belum ada guru pengampu terhubung di Data Guru.</span>
+                  ) : (
+                    assignedClassTeachers.map(({ teacher, subjects }) => (
+                      <span
+                        key={teacher.id}
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-indigo-50 border border-indigo-200 text-indigo-800 text-[11px] font-medium"
+                      >
+                        <span className="font-semibold">{teacher.name}</span>
+                        <span className="text-indigo-600">({subjects.join(', ')})</span>
+                      </span>
+                    ))
+                  )}
+                </div>
+              );
+            })()}
             <div className="max-h-[420px] overflow-y-auto table-scroll">
               <table className="w-full text-left border-collapse text-xs sm:text-sm">
                 <thead className="sticky top-0 bg-slate-50 border-b border-slate-200 z-10">
@@ -2340,7 +2874,7 @@ export function SettingsView({
                   {rombelStudents.length === 0 ? (
                     <tr>
                       <td colSpan={6} className="px-4 py-8 text-center text-xs text-slate-400">
-                        Belum ada siswa yang terdaftar pada rombel {detailClass}.
+                        Belum ada siswa yang terdaftar pada rombel {detailClass}. Jika ini kelas khusus (seperti TKA), klik &ldquo;Atur Anggota Kelas Khusus&rdquo; di bawah untuk memilih siswa dari kelas reguler.
                       </td>
                     </tr>
                   ) : (
@@ -2362,6 +2896,11 @@ export function SettingsView({
                           >
                             {st.name}
                           </button>
+                          {st.className !== detailClass && (
+                            <span className="ml-1.5 inline-block px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 text-[10px] font-semibold">
+                              Asal: {st.className}
+                            </span>
+                          )}
                         </td>
                         <td className="px-4 py-2 text-slate-700">{st.gender}</td>
                         <td className="px-4 py-2 text-slate-700">{st.status}</td>
@@ -2372,7 +2911,24 @@ export function SettingsView({
                 </tbody>
               </table>
             </div>
-            <div className="px-5 py-3 border-t border-slate-200 flex justify-end">
+            <div className="px-5 py-3 border-t border-slate-200 flex items-center justify-between gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  const target = detailClass;
+                  setDetailClass(null);
+                  setSpecialModalInitialClass(target || undefined);
+                  setSpecialModalOpen(true);
+                }}
+                className="px-3.5 py-1.5 rounded-lg border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-xs font-semibold inline-flex items-center gap-1.5"
+              >
+                <Layers className="w-3.5 h-3.5" />
+                <span>
+                  {isSpecialClass(detailClass, settings.specialClassMemberships)
+                    ? 'Atur Anggota Kelas Khusus'
+                    : 'Jadikan / Kelola Kelas Khusus'}
+                </span>
+              </button>
               <button
                 type="button"
                 onClick={() => setDetailClass(null)}
@@ -2407,6 +2963,32 @@ export function SettingsView({
                 <X className="w-4 h-4" />
               </button>
             </div>
+            {(() => {
+              const assignedSubjectTeachers = getTeachersAssignedToSubject(
+                scopedDb.teachers,
+                detailSubject
+              );
+              return (
+                <div className="px-5 py-2.5 bg-slate-50/80 border-b border-slate-200 flex flex-wrap items-center gap-1.5 text-xs">
+                  <span className="font-semibold text-slate-700 mr-1">Guru Pengampu:</span>
+                  {assignedSubjectTeachers.length === 0 ? (
+                    <span className="text-slate-400">Belum ada guru pengampu terdaftar pada Data Guru.</span>
+                  ) : (
+                    assignedSubjectTeachers.map(({ teacher, classes }) => (
+                      <span
+                        key={teacher.id}
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-indigo-50 border border-indigo-200 text-indigo-800 text-[11px] font-medium"
+                      >
+                        <span className="font-semibold">{teacher.name}</span>
+                        {classes.length > 0 && (
+                          <span className="text-indigo-600">({classes.join(', ')})</span>
+                        )}
+                      </span>
+                    ))
+                  )}
+                </div>
+              );
+            })()}
             <div className="max-h-[420px] overflow-y-auto table-scroll">
               <table className="w-full text-left border-collapse text-xs sm:text-sm">
                 <thead className="sticky top-0 bg-slate-50 border-b border-slate-200 z-10">
@@ -2464,11 +3046,37 @@ export function SettingsView({
         </div>
       )}
 
+      <SpecialClassModal
+        open={specialModalOpen}
+        onClose={() => {
+          setSpecialModalOpen(false);
+          setSpecialModalInitialClass(undefined);
+        }}
+        students={scopedDb.students}
+        teachers={scopedDb.teachers}
+        settings={settings}
+        onUpdateSettings={onUpdateSettings}
+        onBatchUpdateTeachers={onBatchUpdateTeachers}
+        onToast={onToast}
+        initialClassName={specialModalInitialClass}
+      />
+
       <StudentDetailModal
         student={detailStudent}
-        db={db}
+        db={scopedDb}
         onClose={() => setDetailStudent(null)}
       />
+
+      {onPullDataBetweenPeriods && (
+        <PeriodTransferModal
+          open={transferModalState.open}
+          db={db}
+          initialTargetPeriod={transferModalState.targetPeriod}
+          onClose={() => setTransferModalState({ open: false, targetPeriod: null })}
+          onPullData={onPullDataBetweenPeriods}
+          onToast={onToast}
+        />
+      )}
     </div>
   );
 }
