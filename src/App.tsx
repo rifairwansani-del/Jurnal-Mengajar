@@ -288,6 +288,7 @@ export default function App() {
           onSelectMenu={handleSelectMenu}
           settings={db.settings}
           session={db.session}
+          db={db}
           availableAcademicYears={availableAcademicYears}
           onChangePeriod={(academicYear, semester) => {
             setActivePeriod(academicYear, semester);
@@ -304,6 +305,15 @@ export default function App() {
                   setActivePeriod(academicYear, semester);
                   setHeaderTransferTarget({ academicYear, semester });
                 }
+              : undefined
+          }
+          onOpenPeriodTransfer={
+            roleScope.caps.canSwitchGlobalPeriod
+              ? () =>
+                  setHeaderTransferTarget({
+                    academicYear: db.session.academicYear,
+                    semester: db.session.semester,
+                  })
               : undefined
           }
           onOpenSelfProfile={
@@ -330,6 +340,7 @@ export default function App() {
                     : `Tampilan periode sesi dibuka: TA ${academicYear} (${semester}).`
                 );
               }}
+              onStartJournalFromSchedule={handleCreateJournalFromSchedule}
               onEditJournal={handleEditJournalFromDashboard}
               onDuplicateJournal={handleDuplicateJournalFromDashboard}
               onDeleteJournals={deleteJournals}
