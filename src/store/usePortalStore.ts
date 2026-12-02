@@ -1112,6 +1112,8 @@ export function usePortalStore() {
     try {
       const res = await fetch('/api/public/identity');
       if (!res.ok) return;
+      const contentType = res.headers.get('content-type') || '';
+      if (!contentType.includes('application/json')) return;
       const json = (await res.json()) as {
         ok?: boolean;
         hasSavedSettings?: boolean;
@@ -2003,6 +2005,27 @@ export function usePortalStore() {
       setSigningIn(true);
       try {
         await signInWithPopup(auth, googleAuthProvider);
+      } catch (err) {
+        const code =
+          typeof err === 'object' && err !== null && 'code' in err
+            ? String((err as { code?: unknown }).code || '')
+            : '';
+        if (code === 'auth/unauthorized-domain') {
+          const host =
+            typeof window !== 'undefined' ? window.location.hostname : 'domain ini';
+          throw new Error(
+            `Domain "${host}" belum diizinkan di Firebase Authentication. Tambahkan "${host}" pada Firebase Console → Authentication → Settings → Authorized domains.`
+          );
+        }
+        if (code === 'auth/popup-closed-by-user') {
+          throw new Error('Jendela login akun sekolah ditutup sebelum proses selesai.');
+        }
+        if (code === 'auth/popup-blocked') {
+          throw new Error(
+            'Pop-up login diblokir oleh browser. Izinkan pop-up untuk situs ini lalu coba lagi.'
+          );
+        }
+        throw err;
       } finally {
         setSigningIn(false);
       }
@@ -2025,7 +2048,9 @@ export function usePortalStore() {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ username, password, academicYear, semester }),
         });
-        const json = (await res.json()) as {
+
+        const rawText = await res.text();
+        let json: {
           ok?: boolean;
           error?: string;
           token?: string;
@@ -2048,7 +2073,19 @@ export function usePortalStore() {
               settings?: SystemSettings;
             } | null;
           };
-        };
+        } | null = null;
+
+        try {
+          json = rawText ? JSON.parse(rawText) : null;
+        } catch {
+          json = null;
+        }
+
+        if (!json) {
+          throw new Error(
+            'Server login Username & Password (/api) tidak aktif pada hosting ini. Gunakan mode "Masuk menggunakan Akun Sekolah" atau deploy aplikasi secara full-stack (Cloud Run / Node server).'
+          );
+        }
 
         if (!res.ok || !json.ok || !json.token || !json.user) {
           if (res.status === 503) {
