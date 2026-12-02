@@ -260,6 +260,13 @@ export function getCredentialMetaMap(): Record<string, CredentialMeta> {
   return out;
 }
 
+export function getCredentialCount(): number {
+  const { credentials } = loadCredentialsEnvelope();
+  return Object.values(credentials).filter(
+    (c) => Boolean(c && c.username && c.passwordHash && c.salt)
+  ).length;
+}
+
 export function getAccountAccessInfo(accountId: string): {
   exists: boolean;
   status: 'Aktif' | 'Nonaktif';
@@ -588,9 +595,21 @@ export function authenticateWithCredentials(
   }
 
   const credEnv = loadCredentialsEnvelope();
-  const cred = Object.values(credEnv.credentials).find(
-    (c) => c.username === cleanUsername
-  );
+  const allCreds = Object.values(credEnv.credentials);
+  const usableCredsCount = allCreds.filter(
+    (c) => Boolean(c && c.username && c.passwordHash && c.salt)
+  ).length;
+
+  if (usableCredsCount === 0) {
+    return {
+      ok: false,
+      statusCode: 503,
+      error:
+        'Cache akun Username & Password di server belum tersinkron (server baru dimulai ulang). Admin perlu masuk sekali via tab "Akun Google" untuk menyinkronkan akun dari Cloud.',
+    };
+  }
+
+  const cred = allCreds.find((c) => c.username === cleanUsername);
 
   if (!cred || !cred.passwordHash || !cred.salt) {
     return {

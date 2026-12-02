@@ -928,6 +928,7 @@ export function usePortalStore() {
   const [accessDeniedMessage, setAccessDeniedMessage] = useState<string | null>(null);
   const [pendingUserEmail, setPendingUserEmail] = useState<string | null>(null);
   const [fatalError, setFatalError] = useState<Error | null>(null);
+  const [serverHasCredentials, setServerHasCredentials] = useState(true);
 
   const dbRef = useRef<PortalDatabase>(db);
   dbRef.current = db;
@@ -941,6 +942,8 @@ export function usePortalStore() {
   const authModeRef = useRef<'none' | 'google' | 'credentials'>('none');
   const localTokenRef = useRef<string | null>(null);
   const credentialsMetaRef = useRef<Record<string, { username: string; hasPassword: boolean }>>({});
+  const serverCredentialsCountRef = useRef<number | null>(null);
+  const syncingCredentialsRef = useRef(false);
   const initialServerSyncedRef = useRef(false);
   const autoSyncedTeachersRef = useRef(false);
   const localPeriodLockRef = useRef(false);
@@ -968,6 +971,95 @@ export function usePortalStore() {
     return null;
   }, []);
 
+  const syncAdminCredentialsWithCloud = useCallback(async (firebaseUser: User | null): Promise<void> => {
+    if (!firebaseUser || syncingCredentialsRef.current) return;
+    syncingCredentialsRef.current = true;
+    try {
+      const idToken = await firebaseUser.getIdToken();
+      const cloudCredSnap = await getDocs(collection(firestoreDb, 'credential_sync'));
+      const cloudMap = new Map<string, CredentialSyncRecord>();
+      cloudCredSnap.docs.forEach((d) => {
+        const raw = stripServerMeta(d.data() as Record<string, unknown>) as unknown as CredentialSyncRecord;
+        if (raw && raw.accountId && raw.passwordHash && raw.salt) {
+          cloudMap.set(normalizeEmailId(raw.accountId), raw);
+        }
+      });
+
+      const syncRes = await fetch('/api/accounts/credentials-sync', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`,
+        },
+        body: JSON.stringify({
+          credentials: Array.from(cloudMap.values()),
+        }),
+      });
+
+      if (syncRes.ok) {
+        const syncJson = (await syncRes.json()) as {
+          ok?: boolean;
+          credentials?: CredentialSyncRecord[];
+          credentialsCount?: number;
+        };
+        const mergedList = Array.isArray(syncJson.credentials) ? syncJson.credentials : [];
+        const metaOut: Record<string, { username: string; hasPassword: boolean }> = {};
+        const toPushToCloud: CredentialSyncRecord[] = [];
+
+        mergedList.forEach((rec) => {
+          const id = normalizeEmailId(rec.accountId || rec.email);
+          if (!id) return;
+          metaOut[id] = {
+            username: rec.username || '',
+            hasPassword: Boolean(rec.passwordHash && rec.salt),
+          };
+          const existingCloud = cloudMap.get(id);
+          const localTime = Date.parse(rec.updatedAt || '') || 0;
+          const cloudTime = existingCloud ? Date.parse(existingCloud.updatedAt || '') || 0 : -1;
+          if (!existingCloud || localTime > cloudTime) {
+            toPushToCloud.push(rec);
+          }
+        });
+
+        credentialsMetaRef.current = {
+          ...credentialsMetaRef.current,
+          ...metaOut,
+        };
+
+        const count =
+          typeof syncJson.credentialsCount === 'number'
+            ? syncJson.credentialsCount
+            : Object.values(metaOut).filter((m) => m.username && m.hasPassword).length;
+        serverCredentialsCountRef.current = count;
+        setServerHasCredentials(count > 0);
+
+        if (toPushToCloud.length > 0) {
+          const ops: BatchWriteOp[] = toPushToCloud.map((rec) => {
+            const id = normalizeEmailId(rec.accountId || rec.email);
+            const exists = cloudMap.has(id);
+            return {
+              type: exists ? 'update' : 'set',
+              collectionName: 'credential_sync',
+              docId: id,
+              data: exists
+                ? { ...rec, serverUpdatedAt: serverTimestamp() }
+                : {
+                    ...rec,
+                    serverCreatedAt: serverTimestamp(),
+                    serverUpdatedAt: serverTimestamp(),
+                  },
+            };
+          });
+          await commitBatchChunked(ops);
+        }
+      }
+    } catch {
+      // Non-fatal; fallback to metadata endpoint
+    } finally {
+      syncingCredentialsRef.current = false;
+    }
+  }, []);
+
   const pushSnapshotToServer = useCallback(
     async (snapshotDb: PortalDatabase, markFirestoreSynced = false): Promise<void> => {
       try {
@@ -975,7 +1067,7 @@ export function usePortalStore() {
         if (caps.isReadOnlyMonitor) return;
         const token = await getActiveBearerToken();
         if (!token) return;
-        await fetch('/api/portal/state', {
+        const res = await fetch('/api/portal/state', {
           method: 'PUT',
           headers: {
             'Content-Type': 'application/json',
@@ -994,11 +1086,26 @@ export function usePortalStore() {
             },
           }),
         });
+        if (res.ok) {
+          const json = (await res.json()) as { credentialsCount?: number };
+          if (typeof json.credentialsCount === 'number') {
+            serverCredentialsCountRef.current = json.credentialsCount;
+            setServerHasCredentials(json.credentialsCount > 0);
+            if (
+              json.credentialsCount === 0 &&
+              authModeRef.current === 'google' &&
+              auth.currentUser &&
+              caps.isAdmin
+            ) {
+              void syncAdminCredentialsWithCloud(auth.currentUser);
+            }
+          }
+        }
       } catch {
         // Non-fatal network hiccup
       }
     },
-    [getActiveBearerToken]
+    [getActiveBearerToken, syncAdminCredentialsWithCloud]
   );
 
   const applyPublicIdentity = useCallback(async () => {
@@ -1008,13 +1115,21 @@ export function usePortalStore() {
       const json = (await res.json()) as {
         ok?: boolean;
         hasSavedSettings?: boolean;
+        hasCredentials?: boolean;
         academicYear?: string;
         semester?: SemesterType;
         masterAcademicYears?: string[];
         themeId?: SystemSettings['themeId'];
         identity?: SystemSettings['identity'] | null;
       };
-      if (!json.ok || !json.hasSavedSettings) return;
+      if (!json.ok) return;
+      if (typeof json.hasCredentials === 'boolean') {
+        setServerHasCredentials(json.hasCredentials);
+        if (!json.hasCredentials) {
+          serverCredentialsCountRef.current = 0;
+        }
+      }
+      if (!json.hasSavedSettings) return;
       if (authModeRef.current !== 'none') return;
       setDb((prev) => {
         if (prev.session.isLoggedIn) return prev;
@@ -1262,80 +1377,7 @@ export function usePortalStore() {
 
         // Sync Admin credentials bi-directionally between Cloud Firestore (/credential_sync) and this Express server
         if (isAdminUser) {
-          try {
-            const idToken = await firebaseUser.getIdToken();
-            const cloudCredSnap = await getDocs(collection(firestoreDb, 'credential_sync'));
-            const cloudMap = new Map<string, CredentialSyncRecord>();
-            cloudCredSnap.docs.forEach((d) => {
-              const raw = stripServerMeta(d.data() as Record<string, unknown>) as unknown as CredentialSyncRecord;
-              if (raw && raw.accountId && raw.passwordHash && raw.salt) {
-                cloudMap.set(normalizeEmailId(raw.accountId), raw);
-              }
-            });
-
-            const syncRes = await fetch('/api/accounts/credentials-sync', {
-              method: 'POST',
-              headers: {
-                'Content-Type': 'application/json',
-                Authorization: `Bearer ${idToken}`,
-              },
-              body: JSON.stringify({
-                credentials: Array.from(cloudMap.values()),
-              }),
-            });
-
-            if (syncRes.ok) {
-              const syncJson = (await syncRes.json()) as {
-                ok?: boolean;
-                credentials?: CredentialSyncRecord[];
-              };
-              const mergedList = Array.isArray(syncJson.credentials) ? syncJson.credentials : [];
-              const metaOut: Record<string, { username: string; hasPassword: boolean }> = {};
-              const toPushToCloud: CredentialSyncRecord[] = [];
-
-              mergedList.forEach((rec) => {
-                const id = normalizeEmailId(rec.accountId || rec.email);
-                if (!id) return;
-                metaOut[id] = {
-                  username: rec.username || '',
-                  hasPassword: Boolean(rec.passwordHash && rec.salt),
-                };
-                const existingCloud = cloudMap.get(id);
-                const localTime = Date.parse(rec.updatedAt || '') || 0;
-                const cloudTime = existingCloud ? Date.parse(existingCloud.updatedAt || '') || 0 : -1;
-                if (!existingCloud || localTime > cloudTime) {
-                  toPushToCloud.push(rec);
-                }
-              });
-
-              credentialsMetaRef.current = {
-                ...credentialsMetaRef.current,
-                ...metaOut,
-              };
-
-              if (toPushToCloud.length > 0) {
-                const ops: BatchWriteOp[] = toPushToCloud.map((rec) => {
-                  const id = normalizeEmailId(rec.accountId || rec.email);
-                  const exists = cloudMap.has(id);
-                  return {
-                    type: exists ? 'update' : 'set',
-                    collectionName: 'credential_sync',
-                    docId: id,
-                    data: exists
-                      ? { ...rec, serverUpdatedAt: serverTimestamp() }
-                      : {
-                          ...rec,
-                          serverCreatedAt: serverTimestamp(),
-                          serverUpdatedAt: serverTimestamp(),
-                        },
-                  };
-                });
-                await commitBatchChunked(ops);
-              }
-            }
-          } catch {
-            // Non-fatal; fallback to metadata endpoint
-          }
+          await syncAdminCredentialsWithCloud(firebaseUser);
         }
 
         // Load credential metadata (username & hasPassword) from Express server
@@ -1683,7 +1725,7 @@ export function usePortalStore() {
       unsubscribeAuth();
       cleanupListeners();
     };
-  }, [cleanupListeners, reportFirestoreError]);
+  }, [applyPublicIdentity, cleanupListeners, reportFirestoreError, syncAdminCredentialsWithCloud]);
 
   // Sync live Firestore snapshot to Express server; promote un-synced local credential edits into Firestore first
   useEffect(() => {
@@ -2009,12 +2051,18 @@ export function usePortalStore() {
         };
 
         if (!res.ok || !json.ok || !json.token || !json.user) {
+          if (res.status === 503) {
+            setServerHasCredentials(false);
+            serverCredentialsCountRef.current = 0;
+          }
           throw new Error(json.error || 'Gagal masuk dengan username dan password.');
         }
 
         cleanupListeners();
         authModeRef.current = 'credentials';
         localTokenRef.current = json.token;
+        setServerHasCredentials(true);
+        serverCredentialsCountRef.current = Math.max(serverCredentialsCountRef.current || 0, 1);
         setAccessDeniedMessage(null);
         setPendingUserEmail(null);
 
@@ -2130,6 +2178,24 @@ export function usePortalStore() {
   );
 
   const logout = useCallback(async () => {
+    const wasGoogleAuth = authModeRef.current === 'google' && Boolean(auth.currentUser);
+    const currentUserSnapshot = auth.currentUser;
+    const currentDbSnapshot = dbRef.current;
+
+    if (wasGoogleAuth && currentUserSnapshot && isSessionAdmin(currentDbSnapshot.session)) {
+      try {
+        await Promise.race([
+          Promise.all([
+            syncAdminCredentialsWithCloud(currentUserSnapshot),
+            pushSnapshotToServer(currentDbSnapshot, true),
+          ]),
+          new Promise<void>((resolve) => window.setTimeout(resolve, 2500)),
+        ]);
+      } catch {
+        // Non-fatal on logout
+      }
+    }
+
     cleanupListeners();
     sessionOverrideRef.current = {};
     localPeriodLockRef.current = false;
@@ -2142,9 +2208,27 @@ export function usePortalStore() {
     if (auth.currentUser) {
       await signOut(auth);
     } else {
-      setDb(createEmptyDatabase());
+      const emptyDb = createEmptyDatabase();
+      const prevSettings = currentDbSnapshot.settings;
+      setDb({
+        ...emptyDb,
+        settings: normalizeSettings({
+          ...emptyDb.settings,
+          academicYear: prevSettings.academicYear,
+          semester: prevSettings.semester,
+          masterAcademicYears: prevSettings.masterAcademicYears,
+          themeId: prevSettings.themeId,
+          identity: prevSettings.identity,
+        }),
+        session: {
+          ...emptyDb.session,
+          academicYear: prevSettings.academicYear,
+          semester: prevSettings.semester,
+        },
+      });
+      void applyPublicIdentity();
     }
-  }, [cleanupListeners]);
+  }, [applyPublicIdentity, cleanupListeners, pushSnapshotToServer, syncAdminCredentialsWithCloud]);
 
   // Journals
   const upsertJournal = useCallback(
@@ -4079,6 +4163,14 @@ export function usePortalStore() {
 
       if (credentials !== undefined || resolvedUsername) {
         try {
+          if (
+            authModeRef.current === 'google' &&
+            isAdminSession &&
+            auth.currentUser &&
+            (serverCredentialsCountRef.current === null || serverCredentialsCountRef.current === 0)
+          ) {
+            await syncAdminCredentialsWithCloud(auth.currentUser);
+          }
           const token = await getActiveBearerToken();
           if (token) {
             const res = await fetch('/api/accounts/credentials', {
@@ -4115,11 +4207,20 @@ export function usePortalStore() {
             }
             if (json.meta) {
               resolvedUsername = json.meta.username;
-              resolvedHasPassword = json.meta.hasPassword;
+              resolvedHasPassword =
+                Boolean(json.meta.hasPassword) ||
+                (!credentials?.password && Boolean(resolvedUsername) && Boolean(account.hasPassword));
               if (previousId && previousId !== emailLower) {
                 delete credentialsMetaRef.current[previousId];
               }
-              credentialsMetaRef.current[emailLower] = json.meta;
+              credentialsMetaRef.current[emailLower] = {
+                username: resolvedUsername,
+                hasPassword: resolvedHasPassword,
+              };
+              if (json.meta.hasPassword && resolvedUsername) {
+                setServerHasCredentials(true);
+                serverCredentialsCountRef.current = Math.max(serverCredentialsCountRef.current || 0, 1);
+              }
             }
             if (json.credentialRecord && json.credentialRecord.passwordHash && json.credentialRecord.salt) {
               syncedCredentialRecord = json.credentialRecord;
@@ -4315,7 +4416,7 @@ export function usePortalStore() {
         return { ok: false, error: 'Gagal menyimpan akun ke database.' };
       }
     },
-    [getActiveBearerToken, pushSnapshotToServer, reportFirestoreError]
+    [getActiveBearerToken, pushSnapshotToServer, reportFirestoreError, syncAdminCredentialsWithCloud]
   );
 
   const importAccountsBatch = useCallback(
@@ -5632,6 +5733,7 @@ export function usePortalStore() {
     accessDeniedMessage,
     pendingUserEmail,
     fatalError,
+    serverHasCredentials,
     loginWithGoogle,
     loginWithCredentials,
     logout,

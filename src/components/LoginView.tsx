@@ -22,6 +22,7 @@ interface LoginViewProps {
   signingIn: boolean;
   accessDeniedMessage: string | null;
   pendingUserEmail: string | null;
+  serverHasCredentials?: boolean;
   onGoogleLogin: (
     academicYear: string,
     semester: SemesterType,
@@ -43,6 +44,7 @@ export function LoginView({
   signingIn,
   accessDeniedMessage,
   pendingUserEmail,
+  serverHasCredentials = true,
   onGoogleLogin,
   onCredentialsLogin,
   onSwitchAccount,
@@ -290,6 +292,13 @@ export function LoginView({
             {errorMsg && (
               <div className="px-4 py-2.5 rounded-2xl bg-rose-50 border border-rose-200 text-xs font-medium text-rose-700 text-center">
                 {errorMsg}
+              </div>
+            )}
+
+            {loginMode === 'credentials' && !serverHasCredentials && !errorMsg && (
+              <div className="px-4 py-2.5 rounded-2xl bg-amber-50 border border-amber-200 text-[11px] font-medium text-amber-800 text-center leading-relaxed">
+                Cache login Username &amp; Password pada server baru dimulai ulang. Admin perlu masuk 1x lewat tab{' '}
+                <strong>Akun Google</strong> untuk menyinkronkan ulang daftar kredensial dari Cloud.
               </div>
             )}
 

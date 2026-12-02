@@ -9,6 +9,7 @@ import {
   checkLoginRateLimit,
   clearFailedLoginAttempts,
   deleteAccountCredential,
+  getCredentialCount,
   getCredentialMetaMap,
   getSanitizedPortalSnapshot,
   mergeSyncedCredentials,
@@ -44,9 +45,10 @@ async function startServer() {
 
   app.get('/api/public/identity', (_req, res) => {
     const snap = getSanitizedPortalSnapshot();
+    const hasCredentials = getCredentialCount() > 0;
     const s = snap.database?.settings;
     if (!s) {
-      res.json({ ok: true, hasSavedSettings: false });
+      res.json({ ok: true, hasSavedSettings: false, hasCredentials });
       return;
     }
     const yearSet = new Set<string>(
@@ -77,6 +79,7 @@ async function startServer() {
     res.json({
       ok: true,
       hasSavedSettings: true,
+      hasCredentials,
       academicYear: s.academicYear || '',
       semester: s.semester === 'Genap' ? 'Genap' : 'Ganjil',
       masterAcademicYears: Array.from(yearSet).filter(Boolean).sort(),
@@ -137,7 +140,9 @@ async function startServer() {
 
     const result = authenticateWithCredentials(username, password);
     if (!result.ok) {
-      recordFailedLoginAttempt(rateKey);
+      if (result.statusCode !== 503) {
+        recordFailedLoginAttempt(rateKey);
+      }
       res.status(result.statusCode).json({ ok: false, error: result.error });
       return;
     }
@@ -280,6 +285,7 @@ async function startServer() {
     res.json({
       ok: true,
       credentials: merged,
+      credentialsCount: getCredentialCount(),
     });
   });
 
@@ -331,7 +337,7 @@ async function startServer() {
       role: caller.role,
       markFirestoreSynced: Boolean(body.markFirestoreSynced),
     });
-    res.json({ ok: true, ...saved });
+    res.json({ ok: true, ...saved, credentialsCount: getCredentialCount() });
   });
 
   app.use('/api', (_req, res) => {

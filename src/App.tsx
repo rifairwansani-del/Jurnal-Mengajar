@@ -33,6 +33,7 @@ export default function App() {
     accessDeniedMessage,
     pendingUserEmail,
     fatalError,
+    serverHasCredentials,
     loginWithGoogle,
     loginWithCredentials,
     logout,
@@ -260,6 +261,7 @@ export default function App() {
           signingIn={signingIn}
           accessDeniedMessage={accessDeniedMessage}
           pendingUserEmail={pendingUserEmail}
+          serverHasCredentials={serverHasCredentials}
           onGoogleLogin={async (academicYear, semester, applyPeriodOverride) => {
             pendingLoginToastRef.current = true;
             await loginWithGoogle(academicYear, semester, applyPeriodOverride);
