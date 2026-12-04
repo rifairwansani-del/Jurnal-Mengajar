@@ -45,6 +45,7 @@ import {
   computeClassSummary,
   formatShortDateId,
   getPeriodScopedDatabase,
+  getStudentsForClass,
   getTodayISO,
   summarizeAttendanceCounts,
   summarizeDataByPeriod,
@@ -53,6 +54,7 @@ import {
 import { resolveUserRoleScope } from '../utils/rolePermissions';
 import { PORTAL_THEMES } from '../utils/themeConfig';
 import { ConfirmDialogState } from './FeedbackUI';
+import { FormModal } from './FormModal';
 import { TableExportToolbar } from './TableExportToolbar';
 
 interface DashboardViewProps {
@@ -160,9 +162,11 @@ export function DashboardView({
   const [archiveExpanded, setArchiveExpanded] = useState(false);
   const [heroImgFailed, setHeroImgFailed] = useState(false);
   const [failedShortcutIds, setFailedShortcutIds] = useState<Record<string, boolean>>({});
+  const [selectedClassDetail, setSelectedClassDetail] = useState<string | null>(null);
 
   useEffect(() => {
     setSelectedLatestIds(new Set());
+    setSelectedClassDetail(null);
   }, [session.academicYear, session.semester]);
 
   const activeJournals = useMemo(
@@ -269,6 +273,90 @@ export function DashboardView({
   );
 
   const periodArchiveRows = useMemo(() => summarizeDataByPeriod(db), [db]);
+
+  const selectedClassInfo = useMemo(() => {
+    if (!selectedClassDetail) return null;
+    const summary = classSummaries.find((c) => c.className === selectedClassDetail) || {
+      className: selectedClassDetail,
+      studentCount: 0,
+      journalCount: 0,
+      counts: { H: 0, S: 0, I: 0, A: 0, D: 0 },
+      totalAttendance: 0,
+      presentPercent: 100,
+      avgScore: 0,
+      gradedCount: 0,
+    };
+
+    const classStudents = getStudentsForClass(
+      students,
+      selectedClassDetail,
+      settings.specialClassMemberships
+    ).sort((a, b) => {
+      const absA = Number.parseInt(a.absentNo || '', 10);
+      const absB = Number.parseInt(b.absentNo || '', 10);
+      const validA = Number.isFinite(absA) ? absA : 9999;
+      const validB = Number.isFinite(absB) ? absB : 9999;
+      if (validA !== validB) return validA - validB;
+      return a.name.localeCompare(b.name, 'id');
+    });
+
+    const maleCount = classStudents.filter((s) => s.gender === 'L').length;
+    const femaleCount = classStudents.filter((s) => s.gender === 'P').length;
+    const homeroomNames = Array.from(
+      new Set(classStudents.map((s) => (s.homeroomTeacher || '').trim()).filter(Boolean))
+    );
+    const counselorNames = Array.from(
+      new Set(classStudents.map((s) => (s.counselorTeacher || '').trim()).filter(Boolean))
+    );
+
+    const classSchedules = activeSchedules
+      .filter((s) => s.className === selectedClassDetail)
+      .sort((a, b) => {
+        const dayDiff = DAY_ORDER.indexOf(a.day) - DAY_ORDER.indexOf(b.day);
+        if (dayDiff !== 0) return dayDiff;
+        return a.jamKe.localeCompare(b.jamKe, 'id', { numeric: true });
+      });
+
+    const classJournals = activeJournals
+      .filter((j) => j.className === selectedClassDetail)
+      .slice(0, 6);
+
+    const subjectSet = new Set<string>();
+    classSchedules.forEach((s) => {
+      if (s.subject) subjectSet.add(s.subject);
+    });
+    activeJournals
+      .filter((j) => j.className === selectedClassDetail)
+      .forEach((j) => {
+        if (j.subject) subjectSet.add(j.subject);
+      });
+    activeGrades
+      .filter((g) => g.className === selectedClassDetail)
+      .forEach((g) => {
+        if (g.subject) subjectSet.add(g.subject);
+      });
+
+    return {
+      className: selectedClassDetail,
+      summary,
+      students: classStudents,
+      maleCount,
+      femaleCount,
+      homeroomNames,
+      counselorNames,
+      schedules: classSchedules,
+      journals: classJournals,
+      subjects: Array.from(subjectSet).sort((a, b) => a.localeCompare(b, 'id')),
+    };
+  }, [
+    selectedClassDetail,
+    classSummaries,
+    students,
+    settings.specialClassMemberships,
+    activeSchedules,
+    activeJournals,
+    activeGrades,
+  ]);
 
   // Recent 7-day journal count & sparkline series derived from real records
   const thisWeekJournalCount = useMemo(() => {
@@ -741,11 +829,12 @@ export function DashboardView({
             </div>
 
             <h2
-              className={`font-display text-2xl sm:text-[34px] font-extrabold tracking-tight leading-[1.12] text-balance ${
+              className={`font-display text-2xl sm:text-[34px] font-extrabold tracking-tight leading-[1.15] ${
                 isDark ? 'text-white' : 'text-[#1c163a]'
               }`}
             >
-              Selamat datang, {fullName}
+              <span className="block">Selamat datang,</span>
+              <span className="block">{fullName}</span>
             </h2>
 
             <p
@@ -844,10 +933,10 @@ export function DashboardView({
             <div className="w-9 h-9 rounded-xl bg-[#7c5dfa] text-white flex items-center justify-center shadow-[0_6px_14px_rgba(124,93,250,0.3)]">
               <BookOpen className="w-4 h-4" />
             </div>
-            <p className="mt-3 text-xs font-semibold text-slate-600 dark:text-slate-400">
+            <p className="mt-3 text-xs font-semibold text-slate-800 dark:text-slate-300">
               {caps.isGuruBk ? 'Layanan & Jurnal BK' : 'Total Jurnal'}
             </p>
-            <p className="mt-0.5 font-display text-2xl sm:text-[28px] font-extrabold text-[#1c163a] dark:text-white tabular-nums">
+            <p className="mt-0.5 font-display text-2xl sm:text-[28px] font-extrabold text-black dark:text-white tabular-nums">
               {activeJournals.length}
             </p>
             <p className="mt-1 text-[11px] font-medium text-emerald-700 dark:text-emerald-400 inline-flex items-center gap-1 tabular-nums">
@@ -879,10 +968,10 @@ export function DashboardView({
             <div className="w-9 h-9 rounded-xl bg-[#f45c84] text-white flex items-center justify-center shadow-[0_6px_14px_rgba(244,92,132,0.3)]">
               <CalendarCheck className="w-4 h-4" />
             </div>
-            <p className="mt-3 text-xs font-semibold text-slate-600 dark:text-slate-400">
+            <p className="mt-3 text-xs font-semibold text-slate-800 dark:text-slate-300">
               Kehadiran (H)
             </p>
-            <p className="mt-0.5 font-display text-2xl sm:text-[28px] font-extrabold text-[#1c163a] dark:text-white tabular-nums">
+            <p className="mt-0.5 font-display text-2xl sm:text-[28px] font-extrabold text-black dark:text-white tabular-nums">
               {attendanceOverview.presentPercent.toFixed(1)}%
             </p>
             <p className="mt-1 text-[11px] font-medium text-emerald-700 dark:text-emerald-400 inline-flex items-center gap-1 tabular-nums">
@@ -916,10 +1005,10 @@ export function DashboardView({
             <div className="w-9 h-9 rounded-xl bg-[#f5b638] text-white flex items-center justify-center shadow-[0_6px_14px_rgba(245,182,56,0.3)]">
               <Award className="w-4 h-4" />
             </div>
-            <p className="mt-3 text-xs font-semibold text-slate-600 dark:text-slate-400">
+            <p className="mt-3 text-xs font-semibold text-slate-800 dark:text-slate-300">
               {caps.isGuruBk ? 'Kasus S / I / A' : 'Rata-rata Nilai'}
             </p>
-            <p className="mt-0.5 font-display text-2xl sm:text-[28px] font-extrabold text-[#1c163a] dark:text-white tabular-nums">
+            <p className="mt-0.5 font-display text-2xl sm:text-[28px] font-extrabold text-black dark:text-white tabular-nums">
               {caps.isGuruBk ? siaTotal : averageScore.toFixed(1)}
             </p>
             <p className="mt-1 text-[11px] font-medium text-emerald-700 dark:text-emerald-400 inline-flex items-center gap-1 tabular-nums">
@@ -955,14 +1044,14 @@ export function DashboardView({
             <div className="w-9 h-9 rounded-xl bg-[#34c77b] text-white flex items-center justify-center shadow-[0_6px_14px_rgba(52,199,123,0.3)]">
               <Sprout className="w-4 h-4" />
             </div>
-            <p className="mt-3 text-xs font-semibold text-slate-600 dark:text-slate-400">
+            <p className="mt-3 text-xs font-semibold text-slate-800 dark:text-slate-300">
               {caps.isGuruBk
                 ? 'Siswa Binaan'
                 : caps.isWaliKelas
                 ? 'Siswa Perwalian'
                 : 'Siswa Lingkup'}
             </p>
-            <p className="mt-0.5 font-display text-2xl sm:text-[28px] font-extrabold text-[#1c163a] dark:text-white tabular-nums">
+            <p className="mt-0.5 font-display text-2xl sm:text-[28px] font-extrabold text-black dark:text-white tabular-nums">
               {scopedStudentCount}
             </p>
             <p className="mt-1 text-[11px] font-medium text-emerald-700 dark:text-emerald-400 inline-flex items-center gap-1 tabular-nums">
@@ -996,7 +1085,7 @@ export function DashboardView({
           <div className={`rounded-[24px] p-5 ${cardSurface}`}>
             <div className="flex items-center justify-between gap-3 mb-3">
               <div>
-                <h3 className="font-display text-base font-bold text-[#1c163a] dark:text-white">
+                <h3 className="font-display text-base font-bold text-black dark:text-white">
                   Agenda Mengajar — {selectedWeekdayName}
                 </h3>
                 <p className="text-xs text-slate-500 mt-0.5 tabular-nums">
@@ -1061,7 +1150,7 @@ export function DashboardView({
                             className={`text-sm font-semibold truncate ${
                               isDone
                                 ? 'text-slate-700 dark:text-slate-300'
-                                : 'text-[#1c163a] dark:text-white'
+                                : 'text-black dark:text-white'
                             }`}
                           >
                             {schedule.subject} · {schedule.className}
@@ -1127,7 +1216,7 @@ export function DashboardView({
                           <BookOpen className="w-4 h-4" />
                         </span>
                         <div className="min-w-0">
-                          <p className="text-sm font-semibold text-[#1c163a] dark:text-white truncate">
+                          <p className="text-sm font-semibold text-black dark:text-white truncate">
                             {j.subject} · {j.className}
                           </p>
                           <p className="text-[11px] text-slate-500 truncate tabular-nums">
@@ -1171,11 +1260,11 @@ export function DashboardView({
           <div className={`rounded-[24px] p-5 ${cardSurface}`}>
             <div className="flex items-center justify-between gap-3 mb-3">
               <div>
-                <h3 className="font-display text-base font-bold text-[#1c163a] dark:text-white">
+                <h3 className="font-display text-base font-bold text-black dark:text-white">
                   Progres Kehadiran per Kelas
                 </h3>
                 <p className="text-xs text-slate-500 mt-0.5 tabular-nums">
-                  {classSummaries.length} kelas dalam periode aktif
+                  {classSummaries.length} kelas dalam periode aktif · Klik kelas untuk detail
                 </p>
               </div>
               {classSummaries.length > 3 && (
@@ -1194,7 +1283,7 @@ export function DashboardView({
                 Belum ada data kelas pada periode ini.
               </p>
             ) : (
-              <div className="space-y-3.5">
+              <div className="space-y-1.5">
                 {displayedGoals.map((cls, idx) => {
                   const pct = Math.min(100, Math.max(0, Math.round(cls.presentPercent)));
                   const barGradients = [
@@ -1210,7 +1299,12 @@ export function DashboardView({
                     'bg-amber-100 text-amber-600',
                   ];
                   return (
-                    <div key={cls.className} className="flex items-center gap-3">
+                    <button
+                      key={cls.className}
+                      type="button"
+                      onClick={() => setSelectedClassDetail(cls.className)}
+                      className="w-full flex items-center gap-3 p-2 -mx-2 rounded-2xl text-left hover:bg-indigo-50/70 dark:hover:bg-slate-800/70 transition-colors group"
+                    >
                       <span
                         className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 ${
                           tileColors[idx % tileColors.length]
@@ -1220,15 +1314,16 @@ export function DashboardView({
                       </span>
                       <div className="flex-1 min-w-0">
                         <div className="flex items-center justify-between gap-2 mb-1.5">
-                          <span className="text-xs sm:text-sm font-semibold text-[#1c163a] dark:text-white truncate">
+                          <span className="text-xs sm:text-sm font-semibold text-black dark:text-white group-hover:text-[#6b4ce6] truncate transition-colors">
                             {cls.className}
                             <span className="ml-1.5 text-[11px] font-normal text-slate-500 tabular-nums">
                               · {cls.studentCount} siswa · {cls.journalCount} jurnal
                               {cls.gradedCount > 0 ? ` · Rata-rata ${cls.avgScore.toFixed(1)}` : ''}
                             </span>
                           </span>
-                          <span className="text-xs font-bold text-[#1c163a] dark:text-slate-200 tabular-nums shrink-0">
-                            {pct}%
+                          <span className="text-xs font-bold text-black dark:text-slate-200 tabular-nums shrink-0 inline-flex items-center gap-1">
+                            <span>{pct}%</span>
+                            <ChevronRight className="w-3.5 h-3.5 text-slate-400 group-hover:text-[#6b4ce6] group-hover:translate-x-0.5 transition-all" />
                           </span>
                         </div>
                         <div className="h-2.5 w-full rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
@@ -1240,7 +1335,7 @@ export function DashboardView({
                           />
                         </div>
                       </div>
-                    </div>
+                    </button>
                   );
                 })}
               </div>
@@ -1253,7 +1348,7 @@ export function DashboardView({
           {/* Card C: Interactive Mini Calendar */}
           <div className={`rounded-[24px] p-5 ${cardSurface}`}>
             <div className="flex items-center justify-between gap-2 mb-3">
-              <h3 className="font-display text-base font-bold text-[#1c163a] dark:text-white">
+              <h3 className="font-display text-base font-bold text-black dark:text-white">
                 {INDONESIAN_MONTHS[calendarMonth.month]} {calendarMonth.year}
               </h3>
               <div className="flex items-center gap-1">
@@ -1347,7 +1442,7 @@ export function DashboardView({
           {/* Card D: Jadwal Terdekat (Upcoming) */}
           <div className={`rounded-[24px] p-5 ${cardSurface}`}>
             <div className="flex items-center justify-between gap-3 mb-3">
-              <h3 className="font-display text-base font-bold text-[#1c163a] dark:text-white">
+              <h3 className="font-display text-base font-bold text-black dark:text-white">
                 Jadwal Terdekat
               </h3>
               <button
@@ -1410,7 +1505,7 @@ export function DashboardView({
                           </span>
                         </div>
                         <div className="min-w-0">
-                          <p className="text-sm font-semibold text-[#1c163a] dark:text-white truncate">
+                          <p className="text-sm font-semibold text-black dark:text-white truncate">
                             {sch.subject} · {sch.className}
                           </p>
                           <p className="text-[11px] text-slate-500 truncate inline-flex items-center gap-1 tabular-nums">
@@ -1437,7 +1532,7 @@ export function DashboardView({
         <section className={`rounded-[24px] p-5 ${cardSurface}`}>
           <div className="flex items-center justify-between gap-3 mb-4">
             <div>
-              <h3 className="font-display text-base font-bold text-[#1c163a] dark:text-white">
+              <h3 className="font-display text-base font-bold text-black dark:text-white">
                 Pintasan Kerja Cepat
               </h3>
               <p className="text-xs text-slate-500 mt-0.5">
@@ -1488,7 +1583,7 @@ export function DashboardView({
                   </div>
                   <div className="flex items-end justify-between gap-2 px-0.5">
                     <div className="min-w-0">
-                      <h4 className="text-sm font-bold text-[#1c163a] dark:text-white truncate">
+                      <h4 className="text-sm font-bold text-black dark:text-white truncate">
                         {card.title}
                       </h4>
                       <p className="text-[11px] text-slate-500 mt-0.5 line-clamp-2 leading-relaxed">
@@ -1509,7 +1604,7 @@ export function DashboardView({
       {/* Row 5: 3 Grafik Interaktif (Chart.js) */}
       <section className="grid grid-cols-1 lg:grid-cols-3 gap-5">
         <div className={`rounded-[24px] p-5 flex flex-col ${cardSurface}`}>
-          <h3 className="font-display text-sm font-bold text-[#1c163a] dark:text-white">
+          <h3 className="font-display text-sm font-bold text-black dark:text-white">
             Komposisi Kehadiran
           </h3>
           <p className="text-xs text-slate-500 mt-0.5">
@@ -1521,7 +1616,7 @@ export function DashboardView({
         </div>
 
         <div className={`rounded-[24px] p-5 flex flex-col ${cardSurface}`}>
-          <h3 className="font-display text-sm font-bold text-[#1c163a] dark:text-white">
+          <h3 className="font-display text-sm font-bold text-black dark:text-white">
             Persentase Kehadiran per Kelas
           </h3>
           <p className="text-xs text-slate-500 mt-0.5">
@@ -1533,7 +1628,7 @@ export function DashboardView({
         </div>
 
         <div className={`rounded-[24px] p-5 flex flex-col ${cardSurface}`}>
-          <h3 className="font-display text-sm font-bold text-[#1c163a] dark:text-white">
+          <h3 className="font-display text-sm font-bold text-black dark:text-white">
             Rata-rata Nilai per Kelas
           </h3>
           <p className="text-xs text-slate-500 mt-0.5">
@@ -1560,7 +1655,7 @@ export function DashboardView({
           >
             <div className="min-w-0">
               <div className="flex flex-wrap items-center gap-2">
-                <h3 className="font-display text-sm font-bold text-[#1c163a] dark:text-white group-hover:text-[#6b4ce6] transition-colors">
+                <h3 className="font-display text-sm font-bold text-black dark:text-white group-hover:text-[#6b4ce6] transition-colors">
                   Rekap Kehadiran &amp; Nilai per Kelas
                 </h3>
                 <span className="text-xs text-slate-500 tabular-nums">
@@ -1662,9 +1757,23 @@ export function DashboardView({
                   </tr>
                 ) : (
                   classSummaries.map((row) => (
-                    <tr key={row.className} className="hover:bg-slate-50/80 transition-colors">
+                    <tr
+                      key={row.className}
+                      onClick={() => setSelectedClassDetail(row.className)}
+                      className="hover:bg-indigo-50/50 transition-colors cursor-pointer group"
+                    >
                       <td className="px-4 py-3 font-semibold text-slate-900 whitespace-nowrap">
-                        {row.className}
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setSelectedClassDetail(row.className);
+                          }}
+                          className="inline-flex items-center gap-1.5 font-semibold text-slate-900 group-hover:text-indigo-700 hover:underline underline-offset-2"
+                        >
+                          <span>{row.className}</span>
+                          <ChevronRight className="w-3.5 h-3.5 text-slate-400 group-hover:text-indigo-600" />
+                        </button>
                       </td>
                       <td className="px-4 py-3 text-right tabular-nums">{row.studentCount}</td>
                       <td className="px-4 py-3 text-right tabular-nums">{row.journalCount}</td>
@@ -1704,7 +1813,7 @@ export function DashboardView({
             >
               <div className="min-w-0">
                 <div className="flex flex-wrap items-center gap-2">
-                  <h3 className="font-display text-sm font-bold text-[#1c163a] dark:text-white group-hover:text-[#6b4ce6] transition-colors">
+                  <h3 className="font-display text-sm font-bold text-black dark:text-white group-hover:text-[#6b4ce6] transition-colors">
                     Kegiatan Mengajar Terbaru
                   </h3>
                   <span className="text-xs text-slate-500 tabular-nums">
@@ -1929,7 +2038,7 @@ export function DashboardView({
             <div className="min-w-0">
               <div className="flex flex-wrap items-center gap-2">
                 <Archive className="w-4 h-4 text-[#7c5dfa] shrink-0" />
-                <h3 className="font-display text-sm font-bold text-[#1c163a] dark:text-white group-hover:text-[#6b4ce6] transition-colors">
+                <h3 className="font-display text-sm font-bold text-black dark:text-white group-hover:text-[#6b4ce6] transition-colors">
                   Arsip Data Tersimpan per Semester &amp; Tahun Ajaran
                 </h3>
                 <span className="text-xs text-slate-500 tabular-nums">
@@ -2008,6 +2117,302 @@ export function DashboardView({
           </div>
         )}
       </section>
+
+      {/* Pop-up Informasi Detail Kelas */}
+      <FormModal
+        open={Boolean(selectedClassInfo)}
+        onClose={() => setSelectedClassDetail(null)}
+        title={selectedClassInfo ? `Informasi Kelas ${selectedClassInfo.className}` : 'Informasi Kelas'}
+        subtitle={
+          selectedClassInfo
+            ? `TA ${session.academicYear} · Semester ${session.semester} · ${selectedClassInfo.students.length} siswa (${selectedClassInfo.maleCount} L / ${selectedClassInfo.femaleCount} P)`
+            : undefined
+        }
+        maxWidthClass="max-w-4xl"
+      >
+        {selectedClassInfo && (
+          <div className="p-5 space-y-5">
+            {/* Ringkasan Statistik Kelas */}
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+              <div className="rounded-xl border border-slate-200 bg-slate-50 p-3.5">
+                <p className="text-xs font-medium text-slate-500">Total Siswa</p>
+                <p className="mt-1 text-xl font-extrabold text-slate-900 tabular-nums">
+                  {selectedClassInfo.students.length}
+                </p>
+                <p className="mt-0.5 text-[11px] text-slate-500 tabular-nums">
+                  {selectedClassInfo.maleCount} Laki-laki · {selectedClassInfo.femaleCount} Perempuan
+                </p>
+              </div>
+              <div className="rounded-xl border border-slate-200 bg-slate-50 p-3.5">
+                <p className="text-xs font-medium text-slate-500">Jurnal KBM</p>
+                <p className="mt-1 text-xl font-extrabold text-slate-900 tabular-nums">
+                  {selectedClassInfo.summary.journalCount}
+                </p>
+                <p className="mt-0.5 text-[11px] text-slate-500 tabular-nums">
+                  {selectedClassInfo.subjects.length} mata pelajaran
+                </p>
+              </div>
+              <div className="rounded-xl border border-slate-200 bg-slate-50 p-3.5">
+                <p className="text-xs font-medium text-slate-500">Kehadiran (H)</p>
+                <p className="mt-1 text-xl font-extrabold text-emerald-700 tabular-nums">
+                  {selectedClassInfo.summary.presentPercent.toFixed(1)}%
+                </p>
+                <p className="mt-0.5 text-[11px] text-slate-500 tabular-nums">
+                  H:{selectedClassInfo.summary.counts.H} · S:{selectedClassInfo.summary.counts.S} · I:
+                  {selectedClassInfo.summary.counts.I} · A:{selectedClassInfo.summary.counts.A}
+                </p>
+              </div>
+              <div className="rounded-xl border border-slate-200 bg-slate-50 p-3.5">
+                <p className="text-xs font-medium text-slate-500">Rata-rata Nilai</p>
+                <p className="mt-1 text-xl font-extrabold text-indigo-700 tabular-nums">
+                  {selectedClassInfo.summary.gradedCount > 0
+                    ? selectedClassInfo.summary.avgScore.toFixed(1)
+                    : '-'}
+                </p>
+                <p className="mt-0.5 text-[11px] text-slate-500 tabular-nums">
+                  {selectedClassInfo.summary.gradedCount} entri nilai
+                </p>
+              </div>
+            </div>
+
+            {/* Pembina & Mata Pelajaran */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+              <div className="rounded-xl border border-slate-200 p-3.5 space-y-1">
+                <p className="font-semibold text-slate-800">Wali Kelas &amp; Guru BK</p>
+                <p className="text-slate-600">
+                  Wali Kelas:{' '}
+                  <span className="font-semibold text-slate-900">
+                    {selectedClassInfo.homeroomNames.length > 0
+                      ? selectedClassInfo.homeroomNames.join(', ')
+                      : 'Belum diatur'}
+                  </span>
+                </p>
+                <p className="text-slate-600">
+                  Guru BK:{' '}
+                  <span className="font-semibold text-slate-900">
+                    {selectedClassInfo.counselorNames.length > 0
+                      ? selectedClassInfo.counselorNames.join(', ')
+                      : 'Belum diatur'}
+                  </span>
+                </p>
+              </div>
+              <div className="rounded-xl border border-slate-200 p-3.5 space-y-1">
+                <p className="font-semibold text-slate-800">Mata Pelajaran Aktif</p>
+                <p className="text-slate-600 leading-relaxed">
+                  {selectedClassInfo.subjects.length > 0
+                    ? selectedClassInfo.subjects.join(' · ')
+                    : 'Belum ada mata pelajaran terjadwal pada kelas ini.'}
+                </p>
+              </div>
+            </div>
+
+            {/* Jadwal & Jurnal Terbaru */}
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+              <div className="rounded-xl border border-slate-200 overflow-hidden">
+                <div className="px-4 py-2.5 bg-slate-50 border-b border-slate-200 flex items-center justify-between gap-2">
+                  <h4 className="text-xs font-bold text-slate-800">
+                    Jadwal Mengajar ({selectedClassInfo.schedules.length})
+                  </h4>
+                  {caps.allowedMenus.includes('schedule') && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelectedClassDetail(null);
+                        onNavigate('schedule');
+                      }}
+                      className="text-[11px] font-semibold text-indigo-600 hover:underline whitespace-nowrap"
+                    >
+                      Kelola Jadwal
+                    </button>
+                  )}
+                </div>
+                {selectedClassInfo.schedules.length === 0 ? (
+                  <p className="p-4 text-xs text-slate-500 text-center">
+                    Belum ada jadwal untuk kelas {selectedClassInfo.className}.
+                  </p>
+                ) : (
+                  <div className="divide-y divide-slate-100 max-h-56 overflow-y-auto table-scroll">
+                    {selectedClassInfo.schedules.map((sch) => (
+                      <div
+                        key={sch.id}
+                        className="px-4 py-2.5 flex items-center justify-between gap-2 text-xs"
+                      >
+                        <div className="min-w-0">
+                          <p className="font-semibold text-slate-900 truncate">
+                            {sch.subject}
+                          </p>
+                          <p className="text-[11px] text-slate-500 truncate tabular-nums">
+                            {sch.day} · Jam {sch.jamKe}
+                            {sch.timeRange ? ` (${sch.timeRange})` : ''}
+                            {sch.teacherName ? ` · ${sch.teacherName}` : ''}
+                          </p>
+                        </div>
+                        {onStartJournalFromSchedule && caps.canWriteJournals && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSelectedClassDetail(null);
+                              onStartJournalFromSchedule(sch);
+                            }}
+                            className="px-2.5 py-1 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-[11px] font-semibold whitespace-nowrap shrink-0"
+                          >
+                            Isi Jurnal
+                          </button>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              <div className="rounded-xl border border-slate-200 overflow-hidden">
+                <div className="px-4 py-2.5 bg-slate-50 border-b border-slate-200 flex items-center justify-between gap-2">
+                  <h4 className="text-xs font-bold text-slate-800">
+                    Jurnal Terbaru ({selectedClassInfo.journals.length})
+                  </h4>
+                  {caps.allowedMenus.includes('journal') && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelectedClassDetail(null);
+                        onNavigate('journal');
+                      }}
+                      className="text-[11px] font-semibold text-indigo-600 hover:underline whitespace-nowrap"
+                    >
+                      Buka Jurnal
+                    </button>
+                  )}
+                </div>
+                {selectedClassInfo.journals.length === 0 ? (
+                  <p className="p-4 text-xs text-slate-500 text-center">
+                    Belum ada jurnal KBM tercatat untuk kelas {selectedClassInfo.className}.
+                  </p>
+                ) : (
+                  <div className="divide-y divide-slate-100 max-h-56 overflow-y-auto table-scroll">
+                    {selectedClassInfo.journals.map((j) => {
+                      const s = summarizeJournalRow(j);
+                      return (
+                        <div key={j.id} className="px-4 py-2.5 text-xs space-y-0.5">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-semibold text-slate-900 truncate">
+                              {j.subject} — {j.topic}
+                            </span>
+                            <span className="text-[11px] text-slate-500 tabular-nums shrink-0">
+                              {formatShortDateId(j.date)}
+                            </span>
+                          </div>
+                          <p className="text-[11px] text-slate-500 tabular-nums">
+                            Jam {j.jamKe || '-'} · H:{s.counts.H} S:{s.counts.S} I:{s.counts.I} A:
+                            {s.counts.A} D:{s.counts.D}
+                          </p>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {/* Daftar Siswa Kelas */}
+            <div className="rounded-xl border border-slate-200 overflow-hidden">
+              <div className="px-4 py-2.5 bg-slate-50 border-b border-slate-200 flex items-center justify-between gap-2">
+                <h4 className="text-xs font-bold text-slate-800">
+                  Daftar Siswa Kelas {selectedClassInfo.className} ({selectedClassInfo.students.length})
+                </h4>
+                {caps.allowedMenus.includes('students') && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedClassDetail(null);
+                      onNavigate('students');
+                    }}
+                    className="text-[11px] font-semibold text-indigo-600 hover:underline whitespace-nowrap"
+                  >
+                    Kelola Data Siswa
+                  </button>
+                )}
+              </div>
+              {selectedClassInfo.students.length === 0 ? (
+                <p className="p-4 text-xs text-slate-500 text-center">
+                  Belum ada siswa terdaftar di kelas ini.
+                </p>
+              ) : (
+                <div className="overflow-x-auto max-h-60 table-scroll">
+                  <table className="w-full text-left border-collapse text-xs">
+                    <thead className="sticky top-0 bg-slate-100 text-slate-700 border-b border-slate-200">
+                      <tr>
+                        <th className="px-3 py-2 whitespace-nowrap">Absen</th>
+                        <th className="px-3 py-2 whitespace-nowrap">NIS</th>
+                        <th className="px-3 py-2 whitespace-nowrap">Nama Siswa</th>
+                        <th className="px-3 py-2 whitespace-nowrap text-center">L/P</th>
+                        <th className="px-3 py-2 whitespace-nowrap">Status</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 text-slate-700">
+                      {selectedClassInfo.students.map((st, idx) => (
+                        <tr key={st.id} className="hover:bg-slate-50">
+                          <td className="px-3 py-2 tabular-nums text-slate-500">
+                            {st.absentNo || idx + 1}
+                          </td>
+                          <td className="px-3 py-2 font-mono-tabular text-slate-600">
+                            {st.nis || '-'}
+                          </td>
+                          <td className="px-3 py-2 font-medium text-slate-900">{st.name}</td>
+                          <td className="px-3 py-2 text-center tabular-nums">{st.gender}</td>
+                          <td className="px-3 py-2 text-slate-600">{st.status || 'Aktif'}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+
+            {/* Aksi Cepat Halaman Kelas */}
+            <div className="pt-2 border-t border-slate-200 flex flex-wrap items-center justify-end gap-2">
+              {caps.allowedMenus.includes('journal') && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSelectedClassDetail(null);
+                    onNavigate('journal');
+                  }}
+                  className="px-3.5 py-2 rounded-xl border border-slate-200 hover:bg-slate-50 text-xs font-semibold text-slate-700 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                >
+                  <BookOpen className="w-3.5 h-3.5 text-indigo-600" />
+                  <span>Jurnal &amp; Absensi</span>
+                </button>
+              )}
+              {caps.allowedMenus.includes('grades') && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSelectedClassDetail(null);
+                    onNavigate('grades');
+                  }}
+                  className="px-3.5 py-2 rounded-xl border border-slate-200 hover:bg-slate-50 text-xs font-semibold text-slate-700 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                >
+                  <Award className="w-3.5 h-3.5 text-amber-600" />
+                  <span>Nilai &amp; Matriks</span>
+                </button>
+              )}
+              {caps.allowedMenus.includes('reports') && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSelectedClassDetail(null);
+                    onNavigate('reports');
+                  }}
+                  className="px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                >
+                  <Printer className="w-3.5 h-3.5" />
+                  <span>Laporan &amp; Cetak</span>
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+      </FormModal>
     </div>
   );
 }

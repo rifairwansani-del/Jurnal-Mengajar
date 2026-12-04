@@ -20,6 +20,7 @@ import {
   Pencil,
   PenLine,
   Plus,
+  RefreshCw,
   RotateCcw,
   Save,
   Stamp,
@@ -88,6 +89,9 @@ interface SettingsViewProps {
   ) => Promise<{ deletedCount: number }>;
   onRestoreDatabase: (incoming: PortalDatabase) => void;
   onResetAllData: () => void;
+  syncing?: boolean;
+  lastSyncedAt?: string | null;
+  onSyncNow?: () => void;
   onToast: (type: 'success' | 'error' | 'info', message: string) => void;
   onConfirm: (cfg: Omit<ConfirmDialogState, 'open'>) => void;
 }
@@ -669,6 +673,9 @@ export function SettingsView({
   onClearPeriodData,
   onRestoreDatabase,
   onResetAllData,
+  syncing = false,
+  lastSyncedAt,
+  onSyncNow,
   onToast,
   onConfirm,
 }: SettingsViewProps) {
@@ -2748,13 +2755,32 @@ export function SettingsView({
       {/* Utilitas Manajemen Data Cloud */}
       <section className="bg-white border border-slate-200 rounded-xl p-5 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
         <div>
-          <h2 className="text-base font-bold text-slate-900">Utilitas Manajemen Data (Cloud Backup & Restore)</h2>
+          <h2 className="text-base font-bold text-slate-900">Utilitas Manajemen Data (Cloud Backup & Sinkronisasi)</h2>
           <p className="text-xs text-slate-500 mt-0.5">
-            Cadangkan seluruh data sekolah dari Cloud Firestore ke file JSON atau pulihkan cadangan JSON ke server
+            Lingkungan Draft dan Deploy terhubung ke database Cloud Firestore yang sama. Gunakan tombol Sinkronkan untuk menyamakan data, pengaturan, dan cache server secara instan, atau ekspor/impor cadangan JSON.
+            {lastSyncedAt
+              ? ` Terakhir sinkron: ${new Date(lastSyncedAt).toLocaleTimeString('id-ID', {
+                  hour: '2-digit',
+                  minute: '2-digit',
+                  second: '2-digit',
+                })}.`
+              : ''}
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5">
+          {onSyncNow && (
+            <button
+              type="button"
+              onClick={onSyncNow}
+              disabled={syncing}
+              className="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:opacity-75 disabled:cursor-wait text-white text-xs sm:text-sm font-semibold transition-colors inline-flex items-center gap-2 whitespace-nowrap shrink-0"
+            >
+              <RefreshCw className={`w-4 h-4 shrink-0 ${syncing ? 'animate-spin' : ''}`} />
+              {syncing ? 'Menyinkronkan Database...' : 'Sinkron Cloud Aktif (Draf & Deploy)'}
+            </button>
+          )}
+
           <button
             type="button"
             onClick={handleExportJson}

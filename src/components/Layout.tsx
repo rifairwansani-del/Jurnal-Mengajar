@@ -11,6 +11,7 @@ import {
   Menu,
   Plus,
   Printer,
+  RefreshCw,
   Search,
   Settings,
   ShieldCheck,
@@ -48,6 +49,9 @@ interface LayoutProps {
   onCreateYearAndPull?: (academicYear: string, semester: SemesterType) => void;
   onOpenPeriodTransfer?: () => void;
   onOpenSelfProfile?: () => void;
+  syncing?: boolean;
+  lastSyncedAt?: string | null;
+  onSyncNow?: () => void;
   onLogout: () => void;
   children: React.ReactNode;
 }
@@ -152,6 +156,9 @@ export function Layout({
   onCreateYearAndPull,
   onOpenPeriodTransfer,
   onOpenSelfProfile,
+  syncing = false,
+  lastSyncedAt,
+  onSyncNow,
   onLogout,
   children,
 }: LayoutProps) {
@@ -809,6 +816,49 @@ export function Layout({
                   </option>
                 </select>
               </div>
+
+              {onSyncNow && (
+                <button
+                  type="button"
+                  onClick={onSyncNow}
+                  disabled={syncing}
+                  title={
+                    lastSyncedAt
+                      ? `Sinkron Cloud Aktif (Draft & Deploy) — Klik untuk menyinkronkan (Terakhir: ${new Date(
+                          lastSyncedAt
+                        ).toLocaleTimeString('id-ID', {
+                          hour: '2-digit',
+                          minute: '2-digit',
+                          second: '2-digit',
+                        })})`
+                      : 'Sinkron Cloud Aktif (Draft & Deploy) — Klik untuk menyinkronkan database & pengaturan'
+                  }
+                  aria-label={syncing ? 'Menyinkronkan Database...' : 'Sinkron Cloud Aktif'}
+                  className={`h-9 px-3 rounded-full inline-flex items-center gap-1.5 text-xs font-semibold transition-all whitespace-nowrap shrink-0 cursor-pointer disabled:cursor-wait ${
+                    syncing
+                      ? isDark
+                        ? 'bg-indigo-950/80 border border-indigo-600/80 text-indigo-200 shadow-[0_0_0_2px_rgba(99,102,241,0.2)]'
+                        : 'bg-indigo-50 border border-indigo-300 text-[#4c38e8] shadow-[0_4px_16px_rgba(91,78,150,0.16)]'
+                      : isDark
+                      ? 'bg-slate-800 border border-slate-700 text-emerald-300 hover:bg-slate-700 hover:border-indigo-500/60'
+                      : 'bg-white border border-emerald-200/90 text-slate-700 hover:bg-indigo-50 hover:border-indigo-200 hover:text-[#4c38e8] shadow-[0_4px_14px_rgba(91,78,150,0.08)]'
+                  }`}
+                >
+                  {syncing ? (
+                    <>
+                      <RefreshCw className="w-3.5 h-3.5 shrink-0 animate-spin text-indigo-600 dark:text-indigo-300" />
+                      <span>Menyinkronkan Database...</span>
+                    </>
+                  ) : (
+                    <>
+                      <span className="w-2 h-2 rounded-full bg-emerald-500 shrink-0" />
+                      <RefreshCw className="w-3.5 h-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                      <span className="hidden sm:inline">Sinkron Cloud Aktif</span>
+                      <span className="sm:hidden">Sinkron</span>
+                    </>
+                  )}
+                </button>
+              )}
 
               {/* Real Notification Bell */}
               <div ref={notifRef} className="relative">

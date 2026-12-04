@@ -34,6 +34,8 @@ export default function App() {
     pendingUserEmail,
     fatalError,
     serverHasCredentials,
+    syncing,
+    lastSyncedAt,
     loginWithGoogle,
     loginWithCredentials,
     logout,
@@ -67,6 +69,7 @@ export default function App() {
     clearPeriodData,
     restoreDatabase,
     resetAllData,
+    syncDatabaseNow,
   } = usePortalStore();
 
   if (fatalError) {
@@ -250,6 +253,11 @@ export default function App() {
     setDraftTeacherPrint(null);
   }, []);
 
+  const handleSyncNow = useCallback(async () => {
+    const res = await syncDatabaseNow();
+    showToast(res.ok ? 'success' : 'error', res.message);
+  }, [syncDatabaseNow, showToast]);
+
   const availableAcademicYears = useMemo(() => collectAllAcademicYears(db), [db]);
 
   return (
@@ -321,6 +329,11 @@ export default function App() {
               ? () => setSelfProfileOpen(true)
               : undefined
           }
+          syncing={syncing}
+          lastSyncedAt={lastSyncedAt}
+          onSyncNow={() => {
+            void handleSyncNow();
+          }}
           onLogout={() => {
             void logout().then(() => {
               showToast('info', 'Anda telah keluar dari sesi Portal E-Guru.');
@@ -450,6 +463,11 @@ export default function App() {
               onClearPeriodData={clearPeriodData}
               onRestoreDatabase={restoreDatabase}
               onResetAllData={resetAllData}
+              syncing={syncing}
+              lastSyncedAt={lastSyncedAt}
+              onSyncNow={() => {
+                void handleSyncNow();
+              }}
               onToast={showToast}
               onConfirm={showConfirm}
             />

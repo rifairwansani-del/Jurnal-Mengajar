@@ -73,7 +73,12 @@ service cloud.firestore {
 
     // --- Validation Primitives ---
     function isValidId(id) {
-      return id is string && id.size() >= 1 && id.size() <= 160 && !id.matches('.*[/].*');
+      return id is string
+        && id.size() >= 1
+        && id.size() <= 160
+        && id != '.'
+        && id != '..'
+        && !id.matches('.*[/].*');
     }
 
     function isValidEmailId(id) {
@@ -269,7 +274,7 @@ service cloud.firestore {
         && isStr(data.academicYear, 32)
         && data.semester in ['Ganjil', 'Genap']
         && data.attendance is map
-        && data.attendance.size() <= 120
+        && data.attendance.size() <= 250
         && isStr(data.createdAt, 64);
     }
 
@@ -331,10 +336,10 @@ service cloud.firestore {
         && isStr(data.schoolName, 160)
         && isStr(data.email, 160)
         && data.themeId in ['slate-indigo', 'royal-blue', 'emerald-forest', 'crimson-charcoal', 'midnight-dark']
-        && data.identity is map
-        && data.signaturePosition is map
-        && data.reportPrintPreferences is map
-        && data.kopSurat is map
+        && data.identity is map && data.identity.size() <= 30
+        && data.signaturePosition is map && data.signaturePosition.size() <= 25
+        && data.reportPrintPreferences is map && data.reportPrintPreferences.size() <= 30
+        && data.kopSurat is map && data.kopSurat.size() <= 30
         && data.masterClasses is list && data.masterClasses.size() <= 100
         && data.masterSubjects is list && data.masterSubjects.size() <= 100
         && data.masterExamTypes is list && data.masterExamTypes.size() <= 50
@@ -368,7 +373,10 @@ service cloud.firestore {
         && request.resource.data.createdAt == resource.data.createdAt
         && request.resource.data.lastLoginAt == request.time
         && (isAdmin()
-            || (isOwner(userId) && request.resource.data.role == resource.data.role));
+            || (isOwner(userId)
+                && request.resource.data.role == resource.data.role
+                && request.resource.data.email == resource.data.email
+                && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['displayName', 'lastLoginAt'])));
       allow delete: if isAdmin();
     }
 
@@ -384,6 +392,8 @@ service cloud.firestore {
         && isValidEmailId(accountId)
         && request.resource.data.id == accountId
         && request.resource.data.email.lower() == accountId
+        && (accountId != 'rifairwansani@sma1kudus.sch.id'
+            || (request.resource.data.role == 'Admin' && request.resource.data.status == 'Aktif'))
         && validServerTimestampsOnUpdate(request.resource.data, resource.data)
         && (isAdmin()
             || (isStaff()
@@ -419,9 +429,12 @@ service cloud.firestore {
       allow update: if (isAdmin()
           || ((isWaliKelas() || isGuruBk())
               && request.resource.data.nis == resource.data.nis
+              && request.resource.data.nisn == resource.data.nisn
               && request.resource.data.className == resource.data.className
               && request.resource.data.homeroomTeacher == resource.data.homeroomTeacher
-              && request.resource.data.counselorTeacher == resource.data.counselorTeacher))
+              && request.resource.data.counselorTeacher == resource.data.counselorTeacher
+              && (!('academicYear' in resource.data) || request.resource.data.academicYear == resource.data.academicYear)
+              && (!('semester' in resource.data) || request.resource.data.semester == resource.data.semester)))
         && isValidId(studentId)
         && isValidStudent(request.resource.data)
         && request.resource.data.id == resource.data.id

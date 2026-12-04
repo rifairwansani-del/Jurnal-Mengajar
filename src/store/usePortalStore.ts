@@ -5,7 +5,9 @@ import {
   deleteDoc,
   doc,
   getDoc,
+  getDocFromServer,
   getDocs,
+  getDocsFromServer,
   onSnapshot,
   serverTimestamp,
   setDoc,
@@ -929,6 +931,8 @@ export function usePortalStore() {
   const [pendingUserEmail, setPendingUserEmail] = useState<string | null>(null);
   const [fatalError, setFatalError] = useState<Error | null>(null);
   const [serverHasCredentials, setServerHasCredentials] = useState(true);
+  const [syncing, setSyncing] = useState(false);
+  const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
 
   const dbRef = useRef<PortalDatabase>(db);
   dbRef.current = db;
@@ -944,9 +948,69 @@ export function usePortalStore() {
   const credentialsMetaRef = useRef<Record<string, { username: string; hasPassword: boolean }>>({});
   const serverCredentialsCountRef = useRef<number | null>(null);
   const syncingCredentialsRef = useRef(false);
+  const syncingNowRef = useRef(false);
   const initialServerSyncedRef = useRef(false);
   const autoSyncedTeachersRef = useRef(false);
   const localPeriodLockRef = useRef(false);
+  const activeSyncCountRef = useRef(0);
+  const syncStartMsRef = useRef(0);
+  const syncStopTimerRef = useRef<number | null>(null);
+
+  const beginSyncIndicator = useCallback(() => {
+    if (syncStopTimerRef.current !== null) {
+      window.clearTimeout(syncStopTimerRef.current);
+      syncStopTimerRef.current = null;
+    }
+    if (activeSyncCountRef.current === 0) {
+      syncStartMsRef.current = Date.now();
+    }
+    activeSyncCountRef.current += 1;
+    setSyncing(true);
+  }, []);
+
+  const endSyncIndicator = useCallback((markSynced = false) => {
+    if (markSynced) {
+      setLastSyncedAt(new Date().toISOString());
+    }
+    activeSyncCountRef.current = Math.max(0, activeSyncCountRef.current - 1);
+    if (activeSyncCountRef.current === 0) {
+      const elapsed = Date.now() - syncStartMsRef.current;
+      const remaining = Math.max(0, 650 - elapsed);
+      if (remaining === 0) {
+        setSyncing(false);
+      } else {
+        syncStopTimerRef.current = window.setTimeout(() => {
+          syncStopTimerRef.current = null;
+          if (activeSyncCountRef.current === 0) {
+            setSyncing(false);
+          }
+        }, remaining);
+      }
+    }
+  }, []);
+
+  const trackSyncWrite = useCallback(
+    async <T,>(task: () => Promise<T>, markSynced = true): Promise<T> => {
+      beginSyncIndicator();
+      let succeeded = false;
+      try {
+        const res = await task();
+        succeeded = true;
+        return res;
+      } finally {
+        endSyncIndicator(markSynced && succeeded);
+      }
+    },
+    [beginSyncIndicator, endSyncIndicator]
+  );
+
+  useEffect(() => {
+    return () => {
+      if (syncStopTimerRef.current !== null) {
+        window.clearTimeout(syncStopTimerRef.current);
+      }
+    };
+  }, []);
 
   const cleanupListeners = useCallback(() => {
     unsubsRef.current.forEach((unsub) => unsub());
@@ -1087,6 +1151,9 @@ export function usePortalStore() {
           }),
         });
         if (res.ok) {
+          if (markFirestoreSynced) {
+            setLastSyncedAt(new Date().toISOString());
+          }
           const json = (await res.json()) as { credentialsCount?: number };
           if (typeof json.credentialsCount === 'number') {
             serverCredentialsCountRef.current = json.credentialsCount;
@@ -1729,13 +1796,252 @@ export function usePortalStore() {
     };
   }, [applyPublicIdentity, cleanupListeners, reportFirestoreError, syncAdminCredentialsWithCloud]);
 
+  const promoteLocalServerEditsToFirestore = useCallback(async (): Promise<boolean> => {
+    const cur = dbRef.current;
+    if (!cur.session.isLoggedIn || authModeRef.current !== 'google') return false;
+    const sessionCaps = getRoleCapabilities(cur.session.userRole, cur.session.email);
+    const sessionAdmin = sessionCaps.isAdmin;
+    if (sessionCaps.isReadOnlyMonitor) return false;
+
+    try {
+      const token = await getActiveBearerToken();
+      if (!token) return false;
+      const stateRes = await fetch('/api/portal/state', {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (!stateRes.ok) return false;
+      const contentType = stateRes.headers.get('content-type') || '';
+      if (!contentType.includes('application/json')) return false;
+
+      const stateJson = (await stateRes.json()) as {
+        ok?: boolean;
+        database?: {
+          students?: Student[];
+          teachers?: Teacher[];
+          schedules?: TeachingSchedule[];
+          journals?: JournalEntry[];
+          grades?: GradeEntry[];
+          settings?: SystemSettings;
+        } | null;
+        meta?: { lastLocalEditAt?: number; lastFirestoreSyncAt?: number };
+      };
+      const lastLocal = Number(stateJson.meta?.lastLocalEditAt) || 0;
+      const lastCloud = Number(stateJson.meta?.lastFirestoreSyncAt) || 0;
+      if (!(lastLocal > lastCloud && stateJson.database)) return false;
+
+      const localDb = stateJson.database;
+      const ops: BatchWriteOp[] = [];
+      const fallbackYr = cur.settings.academicYear || createDefaultSettings().academicYear;
+
+      if (sessionCaps.canEditStudents) {
+        const studentMap = new Map(cur.students.map((s) => [s.id, s]));
+        (localDb.students || []).forEach((raw, idx) => {
+          const clean = normalizeStudent(raw, idx);
+          const existing = studentMap.get(clean.id);
+          if (!existing) {
+            ops.push({
+              type: 'set',
+              collectionName: 'students',
+              docId: clean.id,
+              data: { ...clean, serverCreatedAt: serverTimestamp(), serverUpdatedAt: serverTimestamp() },
+            });
+          } else if (JSON.stringify(clean) !== JSON.stringify(existing)) {
+            ops.push({
+              type: 'update',
+              collectionName: 'students',
+              docId: clean.id,
+              data: { ...clean, serverUpdatedAt: serverTimestamp() },
+            });
+          }
+        });
+      }
+
+      if (sessionAdmin) {
+        const teacherMap = new Map(cur.teachers.map((t) => [t.id, t]));
+        (localDb.teachers || []).forEach((raw, idx) => {
+          const clean = normalizeTeacher(raw, idx);
+          const existing = teacherMap.get(clean.id);
+          if (!existing) {
+            ops.push({
+              type: 'set',
+              collectionName: 'teachers',
+              docId: clean.id,
+              data: { ...clean, serverCreatedAt: serverTimestamp(), serverUpdatedAt: serverTimestamp() },
+            });
+          } else if (JSON.stringify(clean) !== JSON.stringify(existing)) {
+            ops.push({
+              type: 'update',
+              collectionName: 'teachers',
+              docId: clean.id,
+              data: { ...clean, serverUpdatedAt: serverTimestamp() },
+            });
+          }
+        });
+      }
+
+      const localSchedules = (localDb.schedules || []).map((raw, idx) =>
+        normalizeSchedule(raw, idx, fallbackYr)
+      );
+      if (sessionCaps.canManageSchedules) {
+        const schMap = new Map(cur.schedules.map((s) => [s.id, s]));
+        localSchedules.forEach((clean) => {
+          const existing = schMap.get(clean.id);
+          if (!existing) {
+            ops.push({
+              type: 'set',
+              collectionName: 'schedules',
+              docId: clean.id,
+              data: { ...clean, serverCreatedAt: serverTimestamp(), serverUpdatedAt: serverTimestamp() },
+            });
+          } else if (JSON.stringify(clean) !== JSON.stringify(existing)) {
+            ops.push({
+              type: 'update',
+              collectionName: 'schedules',
+              docId: clean.id,
+              data: { ...clean, serverUpdatedAt: serverTimestamp() },
+            });
+          }
+        });
+      }
+
+      const localJournals = (localDb.journals || []).map((raw, idx) =>
+        normalizeJournal(raw, idx, fallbackYr)
+      );
+      if (sessionCaps.canWriteJournals) {
+        const jrnMap = new Map(cur.journals.map((j) => [j.id, j]));
+        localJournals.forEach((clean) => {
+          const existing = jrnMap.get(clean.id);
+          if (!existing) {
+            ops.push({
+              type: 'set',
+              collectionName: 'journals',
+              docId: clean.id,
+              data: { ...clean, serverCreatedAt: serverTimestamp(), serverUpdatedAt: serverTimestamp() },
+            });
+          } else {
+            const mergedJournal = { ...clean, createdAt: existing.createdAt };
+            if (JSON.stringify(mergedJournal) !== JSON.stringify(existing)) {
+              ops.push({
+                type: 'update',
+                collectionName: 'journals',
+                docId: clean.id,
+                data: { ...mergedJournal, serverUpdatedAt: serverTimestamp() },
+              });
+            }
+          }
+        });
+      }
+
+      const localGrades = (localDb.grades || []).map((raw, idx) =>
+        normalizeGrade(raw, idx, fallbackYr)
+      );
+      if (sessionCaps.canWriteGrades) {
+        const grdMap = new Map(cur.grades.map((g) => [g.id, g]));
+        localGrades.forEach((clean) => {
+          const existing = grdMap.get(clean.id);
+          if (!existing || clean.updatedAt > existing.updatedAt) {
+            ops.push({
+              type: existing ? 'update' : 'set',
+              collectionName: 'grades',
+              docId: clean.id,
+              data: existing
+                ? { ...clean, serverUpdatedAt: serverTimestamp() }
+                : { ...clean, serverCreatedAt: serverTimestamp(), serverUpdatedAt: serverTimestamp() },
+            });
+          }
+        });
+      }
+
+      if (sessionAdmin) {
+        const localSet = localDb.settings ? normalizeSettings(localDb.settings) : null;
+        const yearCandidates = [
+          ...(localSet?.masterAcademicYears || []),
+          localSet?.academicYear || '',
+          ...localSchedules.map((s) => s.academicYear),
+          ...localJournals.map((j) => j.academicYear),
+          ...localGrades.map((g) => g.academicYear),
+          ...cur.schedules.map((s) => s.academicYear),
+          ...cur.journals.map((j) => j.academicYear),
+          ...cur.grades.map((g) => g.academicYear),
+        ];
+        const mergedYears = addMissingAcademicYearsToMaster(
+          cur.settings.masterAcademicYears,
+          yearCandidates
+        );
+        const mergedClasses = addMissingValuesToMaster(
+          cur.settings.masterClasses,
+          localSet?.masterClasses || [],
+          100
+        );
+        const mergedSubjects = addMissingValuesToMaster(
+          cur.settings.masterSubjects,
+          localSet?.masterSubjects || [],
+          100
+        );
+        const mergedExamTypes = addMissingValuesToMaster(
+          cur.settings.masterExamTypes,
+          localSet?.masterExamTypes || [],
+          50
+        );
+
+        const mergedSpecialMemberships: Record<string, string[]> = {
+          ...(cur.settings.specialClassMemberships || {}),
+        };
+        if (localSet?.specialClassMemberships) {
+          Object.entries(localSet.specialClassMemberships).forEach(([cls, ids]) => {
+            if (!mergedSpecialMemberships[cls] || mergedSpecialMemberships[cls].length === 0) {
+              mergedSpecialMemberships[cls] = ids;
+            } else {
+              mergedSpecialMemberships[cls] = Array.from(
+                new Set([...mergedSpecialMemberships[cls], ...ids])
+              ).slice(0, 150);
+            }
+          });
+        }
+
+        const nextSettingsCandidate = normalizeSettings({
+          ...cur.settings,
+          ...(localSet || {}),
+          masterAcademicYears: mergedYears || cur.settings.masterAcademicYears,
+          masterClasses: mergedClasses || cur.settings.masterClasses,
+          masterSubjects: mergedSubjects || cur.settings.masterSubjects,
+          masterExamTypes: mergedExamTypes || cur.settings.masterExamTypes,
+          specialClassMemberships: normalizeSpecialClassMemberships(mergedSpecialMemberships),
+        });
+
+        if (JSON.stringify(nextSettingsCandidate) !== JSON.stringify(cur.settings)) {
+          const settingsSnap = await getDoc(doc(firestoreDb, 'settings', 'global'));
+          ops.push({
+            type: settingsSnap.exists() ? 'update' : 'set',
+            collectionName: 'settings',
+            docId: 'global',
+            data: settingsSnap.exists()
+              ? { ...nextSettingsCandidate, serverUpdatedAt: serverTimestamp() }
+              : {
+                  ...nextSettingsCandidate,
+                  serverCreatedAt: serverTimestamp(),
+                  serverUpdatedAt: serverTimestamp(),
+                },
+          });
+        }
+      }
+
+      if (ops.length > 0) {
+        await commitBatchChunked(ops);
+        return true;
+      }
+    } catch {
+      // Non-fatal
+    }
+    return false;
+  }, [getActiveBearerToken]);
+
   // Sync live Firestore snapshot to Express server; promote un-synced local credential edits into Firestore first
   useEffect(() => {
     if (!db.session.isLoggedIn || db.session.authMethod !== 'google' || dataLoading) {
       return;
     }
     const sessionCaps = getRoleCapabilities(db.session.userRole, db.session.email);
-    const sessionAdmin = sessionCaps.isAdmin;
     if (sessionCaps.isReadOnlyMonitor) {
       return;
     }
@@ -1743,236 +2049,8 @@ export function usePortalStore() {
       void (async () => {
         if (!initialServerSyncedRef.current) {
           initialServerSyncedRef.current = true;
-          try {
-            const token = await getActiveBearerToken();
-            if (token) {
-              const stateRes = await fetch('/api/portal/state', {
-                headers: { Authorization: `Bearer ${token}` },
-              });
-              if (stateRes.ok) {
-                const stateJson = (await stateRes.json()) as {
-                  ok?: boolean;
-                  database?: {
-                    students?: Student[];
-                    teachers?: Teacher[];
-                    schedules?: TeachingSchedule[];
-                    journals?: JournalEntry[];
-                    grades?: GradeEntry[];
-                    settings?: SystemSettings;
-                  } | null;
-                  meta?: { lastLocalEditAt?: number; lastFirestoreSyncAt?: number };
-                };
-                const lastLocal = Number(stateJson.meta?.lastLocalEditAt) || 0;
-                const lastCloud = Number(stateJson.meta?.lastFirestoreSyncAt) || 0;
-                if (lastLocal > lastCloud && stateJson.database) {
-                  const localDb = stateJson.database;
-                  const ops: BatchWriteOp[] = [];
-                  const cur = dbRef.current;
-                  const fallbackYr = cur.settings.academicYear || createDefaultSettings().academicYear;
-
-                  if (sessionCaps.canEditStudents) {
-                    const studentMap = new Map(cur.students.map((s) => [s.id, s]));
-                    (localDb.students || []).forEach((raw, idx) => {
-                      const clean = normalizeStudent(raw, idx);
-                      const existing = studentMap.get(clean.id);
-                      if (!existing) {
-                        ops.push({
-                          type: 'set',
-                          collectionName: 'students',
-                          docId: clean.id,
-                          data: { ...clean, serverCreatedAt: serverTimestamp(), serverUpdatedAt: serverTimestamp() },
-                        });
-                      } else if (JSON.stringify(clean) !== JSON.stringify(existing)) {
-                        ops.push({
-                          type: 'update',
-                          collectionName: 'students',
-                          docId: clean.id,
-                          data: { ...clean, serverUpdatedAt: serverTimestamp() },
-                        });
-                      }
-                    });
-                  }
-
-                  if (sessionAdmin) {
-                    const teacherMap = new Map(cur.teachers.map((t) => [t.id, t]));
-                    (localDb.teachers || []).forEach((raw, idx) => {
-                      const clean = normalizeTeacher(raw, idx);
-                      const existing = teacherMap.get(clean.id);
-                      if (!existing) {
-                        ops.push({
-                          type: 'set',
-                          collectionName: 'teachers',
-                          docId: clean.id,
-                          data: { ...clean, serverCreatedAt: serverTimestamp(), serverUpdatedAt: serverTimestamp() },
-                        });
-                      } else if (JSON.stringify(clean) !== JSON.stringify(existing)) {
-                        ops.push({
-                          type: 'update',
-                          collectionName: 'teachers',
-                          docId: clean.id,
-                          data: { ...clean, serverUpdatedAt: serverTimestamp() },
-                        });
-                      }
-                    });
-                  }
-
-                  const localSchedules = (localDb.schedules || []).map((raw, idx) =>
-                    normalizeSchedule(raw, idx, fallbackYr)
-                  );
-                  if (sessionCaps.canManageSchedules) {
-                    const schMap = new Map(cur.schedules.map((s) => [s.id, s]));
-                    localSchedules.forEach((clean) => {
-                      const existing = schMap.get(clean.id);
-                      if (!existing) {
-                        ops.push({
-                          type: 'set',
-                          collectionName: 'schedules',
-                          docId: clean.id,
-                          data: { ...clean, serverCreatedAt: serverTimestamp(), serverUpdatedAt: serverTimestamp() },
-                        });
-                      } else if (JSON.stringify(clean) !== JSON.stringify(existing)) {
-                        ops.push({
-                          type: 'update',
-                          collectionName: 'schedules',
-                          docId: clean.id,
-                          data: { ...clean, serverUpdatedAt: serverTimestamp() },
-                        });
-                      }
-                    });
-                  }
-
-                  const localJournals = (localDb.journals || []).map((raw, idx) =>
-                    normalizeJournal(raw, idx, fallbackYr)
-                  );
-                  if (sessionCaps.canWriteJournals) {
-                    const jrnMap = new Map(cur.journals.map((j) => [j.id, j]));
-                    localJournals.forEach((clean) => {
-                      const existing = jrnMap.get(clean.id);
-                      if (!existing) {
-                        ops.push({
-                          type: 'set',
-                          collectionName: 'journals',
-                          docId: clean.id,
-                          data: { ...clean, serverCreatedAt: serverTimestamp(), serverUpdatedAt: serverTimestamp() },
-                        });
-                      } else {
-                        const mergedJournal = { ...clean, createdAt: existing.createdAt };
-                        if (JSON.stringify(mergedJournal) !== JSON.stringify(existing)) {
-                          ops.push({
-                            type: 'update',
-                            collectionName: 'journals',
-                            docId: clean.id,
-                            data: { ...mergedJournal, serverUpdatedAt: serverTimestamp() },
-                          });
-                        }
-                      }
-                    });
-                  }
-
-                  const localGrades = (localDb.grades || []).map((raw, idx) =>
-                    normalizeGrade(raw, idx, fallbackYr)
-                  );
-                  if (sessionCaps.canWriteGrades) {
-                    const grdMap = new Map(cur.grades.map((g) => [g.id, g]));
-                    localGrades.forEach((clean) => {
-                      const existing = grdMap.get(clean.id);
-                      if (!existing || clean.updatedAt > existing.updatedAt) {
-                        ops.push({
-                          type: existing ? 'update' : 'set',
-                          collectionName: 'grades',
-                          docId: clean.id,
-                          data: existing
-                            ? { ...clean, serverUpdatedAt: serverTimestamp() }
-                            : { ...clean, serverCreatedAt: serverTimestamp(), serverUpdatedAt: serverTimestamp() },
-                        });
-                      }
-                    });
-                  }
-
-                  if (sessionAdmin) {
-                    const localSet = localDb.settings ? normalizeSettings(localDb.settings) : null;
-                    const yearCandidates = [
-                      ...(localSet?.masterAcademicYears || []),
-                      localSet?.academicYear || '',
-                      ...localSchedules.map((s) => s.academicYear),
-                      ...localJournals.map((j) => j.academicYear),
-                      ...localGrades.map((g) => g.academicYear),
-                      ...cur.schedules.map((s) => s.academicYear),
-                      ...cur.journals.map((j) => j.academicYear),
-                      ...cur.grades.map((g) => g.academicYear),
-                    ];
-                    const mergedYears = addMissingAcademicYearsToMaster(
-                      cur.settings.masterAcademicYears,
-                      yearCandidates
-                    );
-                    const mergedClasses = addMissingValuesToMaster(
-                      cur.settings.masterClasses,
-                      localSet?.masterClasses || [],
-                      100
-                    );
-                    const mergedSubjects = addMissingValuesToMaster(
-                      cur.settings.masterSubjects,
-                      localSet?.masterSubjects || [],
-                      100
-                    );
-                    const mergedExamTypes = addMissingValuesToMaster(
-                      cur.settings.masterExamTypes,
-                      localSet?.masterExamTypes || [],
-                      50
-                    );
-
-                    const mergedSpecialMemberships: Record<string, string[]> = {
-                      ...(cur.settings.specialClassMemberships || {}),
-                    };
-                    if (localSet?.specialClassMemberships) {
-                      Object.entries(localSet.specialClassMemberships).forEach(([cls, ids]) => {
-                        if (!mergedSpecialMemberships[cls] || mergedSpecialMemberships[cls].length === 0) {
-                          mergedSpecialMemberships[cls] = ids;
-                        } else {
-                          mergedSpecialMemberships[cls] = Array.from(
-                            new Set([...mergedSpecialMemberships[cls], ...ids])
-                          ).slice(0, 150);
-                        }
-                      });
-                    }
-
-                    const nextSettingsCandidate = normalizeSettings({
-                      ...cur.settings,
-                      ...(localSet || {}),
-                      masterAcademicYears: mergedYears || cur.settings.masterAcademicYears,
-                      masterClasses: mergedClasses || cur.settings.masterClasses,
-                      masterSubjects: mergedSubjects || cur.settings.masterSubjects,
-                      masterExamTypes: mergedExamTypes || cur.settings.masterExamTypes,
-                      specialClassMemberships: normalizeSpecialClassMemberships(mergedSpecialMemberships),
-                    });
-
-                    if (JSON.stringify(nextSettingsCandidate) !== JSON.stringify(cur.settings)) {
-                      const settingsSnap = await getDoc(doc(firestoreDb, 'settings', 'global'));
-                      ops.push({
-                        type: settingsSnap.exists() ? 'update' : 'set',
-                        collectionName: 'settings',
-                        docId: 'global',
-                        data: settingsSnap.exists()
-                          ? { ...nextSettingsCandidate, serverUpdatedAt: serverTimestamp() }
-                          : {
-                              ...nextSettingsCandidate,
-                              serverCreatedAt: serverTimestamp(),
-                              serverUpdatedAt: serverTimestamp(),
-                            },
-                      });
-                    }
-                  }
-
-                  if (ops.length > 0) {
-                    await commitBatchChunked(ops);
-                    return;
-                  }
-                }
-              }
-            }
-          } catch {
-            // Non-fatal
-          }
+          const promoted = await promoteLocalServerEditsToFirestore();
+          if (promoted) return;
         }
         await pushSnapshotToServer(dbRef.current, true);
       })();
@@ -1991,8 +2069,309 @@ export function usePortalStore() {
     db.grades,
     db.settings,
     dataLoading,
-    getActiveBearerToken,
+    promoteLocalServerEditsToFirestore,
     pushSnapshotToServer,
+  ]);
+
+  const syncDatabaseNow = useCallback(async (): Promise<{
+    ok: boolean;
+    mode: 'cloud' | 'server-only';
+    message: string;
+  }> => {
+    if (syncingNowRef.current) {
+      return {
+        ok: true,
+        mode: authModeRef.current === 'google' ? 'cloud' : 'server-only',
+        message: 'Sinkronisasi sedang berjalan...',
+      };
+    }
+
+    const cur = dbRef.current;
+    if (!cur.session.isLoggedIn) {
+      return {
+        ok: false,
+        mode: 'server-only',
+        message: 'Silakan masuk terlebih dahulu untuk menyinkronkan data.',
+      };
+    }
+
+    syncingNowRef.current = true;
+    beginSyncIndicator();
+    let syncSucceeded = false;
+    try {
+      if (authModeRef.current === 'google' && auth.currentUser) {
+        const firebaseUser = auth.currentUser;
+        await promoteLocalServerEditsToFirestore();
+
+        const caps = getRoleCapabilities(cur.session.userRole, cur.session.email);
+        if (caps.isAdmin) {
+          await syncAdminCredentialsWithCloud(firebaseUser);
+        }
+
+        try {
+          const idToken = await firebaseUser.getIdToken();
+          const metaRes = await fetch('/api/accounts/credentials-meta', {
+            headers: { Authorization: `Bearer ${idToken}` },
+          });
+          if (metaRes.ok) {
+            const contentType = metaRes.headers.get('content-type') || '';
+            if (contentType.includes('application/json')) {
+              const metaJson = (await metaRes.json()) as {
+                ok?: boolean;
+                items?: Record<string, { username: string; hasPassword: boolean }>;
+              };
+              if (metaJson.ok && metaJson.items) {
+                credentialsMetaRef.current = {
+                  ...credentialsMetaRef.current,
+                  ...metaJson.items,
+                };
+              }
+            }
+          }
+        } catch {
+          // Non-fatal on static hosting
+        }
+
+        const [
+          settingsSnap,
+          accountsSnap,
+          studentsSnap,
+          teachersSnap,
+          schedulesSnap,
+          journalsSnap,
+          gradesSnap,
+        ] = await Promise.all([
+          getDocFromServer(doc(firestoreDb, 'settings', 'global')),
+          getDocsFromServer(collection(firestoreDb, 'accounts')),
+          getDocsFromServer(collection(firestoreDb, 'students')),
+          getDocsFromServer(collection(firestoreDb, 'teachers')),
+          getDocsFromServer(collection(firestoreDb, 'schedules')),
+          getDocsFromServer(collection(firestoreDb, 'journals')),
+          getDocsFromServer(collection(firestoreDb, 'grades')),
+        ]);
+
+        const latestCur = dbRef.current;
+        const nextSettings = settingsSnap.exists()
+          ? normalizeSettings(
+              stripServerMeta(settingsSnap.data() as Record<string, unknown>) as Partial<SystemSettings>
+            )
+          : latestCur.settings;
+
+        const keepLocalPeriod = localPeriodLockRef.current && !isSessionAdmin(latestCur.session);
+        const mergedMasterYears =
+          keepLocalPeriod &&
+          latestCur.session.academicYear &&
+          !nextSettings.masterAcademicYears.includes(latestCur.session.academicYear)
+            ? [...nextSettings.masterAcademicYears, latestCur.session.academicYear]
+            : nextSettings.masterAcademicYears;
+
+        const finalSettings: SystemSettings = {
+          ...nextSettings,
+          masterAcademicYears: mergedMasterYears,
+        };
+
+        const nextAccounts = accountsSnap.docs.map((d) => {
+          const acc = normalizeAccount(
+            stripServerMeta(d.data() as Record<string, unknown>) as Partial<UserAccount>,
+            finalSettings.defaultSchoolStampImage
+          );
+          const meta = credentialsMetaRef.current[acc.id];
+          return meta
+            ? {
+                ...acc,
+                username: meta.username || acc.username || '',
+                hasPassword: meta.hasPassword || Boolean(acc.hasPassword),
+              }
+            : acc;
+        });
+
+        const nextStudents = studentsSnap.docs.map((d, idx) =>
+          normalizeStudent(
+            stripServerMeta(d.data() as Record<string, unknown>) as Partial<Student>,
+            idx
+          )
+        );
+        const nextTeachers = teachersSnap.docs.map((d, idx) =>
+          normalizeTeacher(
+            stripServerMeta(d.data() as Record<string, unknown>) as Partial<Teacher>,
+            idx
+          )
+        );
+        const fallbackYear = finalSettings.academicYear || createDefaultSettings().academicYear;
+        const nextSchedules = schedulesSnap.docs.map((d, idx) =>
+          normalizeSchedule(
+            stripServerMeta(d.data() as Record<string, unknown>) as Partial<TeachingSchedule>,
+            idx,
+            fallbackYear
+          )
+        );
+        const nextJournals = journalsSnap.docs.map((d, idx) =>
+          normalizeJournal(
+            stripServerMeta(d.data() as Record<string, unknown>) as Partial<JournalEntry>,
+            idx,
+            fallbackYear
+          )
+        );
+        const nextGrades = gradesSnap.docs.map((d, idx) =>
+          normalizeGrade(
+            stripServerMeta(d.data() as Record<string, unknown>) as Partial<GradeEntry>,
+            idx,
+            fallbackYear
+          )
+        );
+
+        const emailLower = normalizeEmailId(latestCur.session.email);
+        const currentAcc = nextAccounts.find((a) => normalizeEmailId(a.email) === emailLower);
+
+        const freshDb: PortalDatabase = {
+          students: nextStudents,
+          teachers: nextTeachers,
+          schedules: nextSchedules,
+          accounts: nextAccounts,
+          journals: nextJournals,
+          grades: nextGrades,
+          settings: finalSettings,
+          session: {
+            ...latestCur.session,
+            userName: currentAcc?.name || latestCur.session.userName,
+            userRole:
+              emailLower === DEFAULT_ADMIN_EMAIL
+                ? 'Admin'
+                : currentAcc?.role || latestCur.session.userRole,
+            username: currentAcc?.username || latestCur.session.username,
+            academicYear: keepLocalPeriod
+              ? latestCur.session.academicYear
+              : finalSettings.academicYear,
+            semester: keepLocalPeriod ? latestCur.session.semester : finalSettings.semester,
+          },
+        };
+
+        setDb(freshDb);
+        if (!caps.isReadOnlyMonitor) {
+          await pushSnapshotToServer(freshDb, true);
+        }
+        syncSucceeded = true;
+        return {
+          ok: true,
+          mode: 'cloud',
+          message:
+            'Data dan pengaturan berhasil disinkronkan dengan Cloud Firestore (Draft & Deploy sama).',
+        };
+      }
+
+      // Credentials auth mode: refresh from /api/portal/state on active Node server
+      const token = await getActiveBearerToken();
+      if (!token) {
+        return {
+          ok: false,
+          mode: 'server-only',
+          message: 'Token sesi tidak ditemukan. Silakan masuk ulang.',
+        };
+      }
+
+      const res = await fetch('/api/portal/state', {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const contentType = res.headers.get('content-type') || '';
+      if (!res.ok || !contentType.includes('application/json')) {
+        return {
+          ok: false,
+          mode: 'server-only',
+          message:
+            'Server sinkronisasi lokal (/api) tidak aktif pada hosting ini. Masuk via Akun Sekolah untuk sinkronisasi langsung ke Cloud Firestore.',
+        };
+      }
+
+      const stateJson = (await res.json()) as {
+        ok?: boolean;
+        database?: {
+          students?: Student[];
+          teachers?: Teacher[];
+          schedules?: TeachingSchedule[];
+          accounts?: UserAccount[];
+          journals?: JournalEntry[];
+          grades?: GradeEntry[];
+          settings?: SystemSettings;
+        } | null;
+        meta?: { lastLocalEditAt?: number; lastFirestoreSyncAt?: number };
+      };
+
+      if (stateJson.database) {
+        const snapDb = stateJson.database;
+        const latestCur = dbRef.current;
+        const nextSettings = snapDb.settings
+          ? normalizeSettings(snapDb.settings)
+          : latestCur.settings;
+        const keepLocalPeriod = localPeriodLockRef.current && !isSessionAdmin(latestCur.session);
+        const fallbackYear = nextSettings.academicYear || createDefaultSettings().academicYear;
+
+        const freshDb: PortalDatabase = {
+          students: Array.isArray(snapDb.students)
+            ? snapDb.students.map((s, idx) => normalizeStudent(s, idx))
+            : latestCur.students,
+          teachers: Array.isArray(snapDb.teachers)
+            ? snapDb.teachers.map((t, idx) => normalizeTeacher(t, idx))
+            : latestCur.teachers,
+          schedules: Array.isArray(snapDb.schedules)
+            ? snapDb.schedules.map((s, idx) => normalizeSchedule(s, idx, fallbackYear))
+            : latestCur.schedules,
+          accounts: Array.isArray(snapDb.accounts)
+            ? snapDb.accounts.map((a) => normalizeAccount(a, nextSettings.defaultSchoolStampImage))
+            : latestCur.accounts,
+          journals: Array.isArray(snapDb.journals)
+            ? snapDb.journals.map((j, idx) => normalizeJournal(j, idx, fallbackYear))
+            : latestCur.journals,
+          grades: Array.isArray(snapDb.grades)
+            ? snapDb.grades.map((g, idx) => normalizeGrade(g, idx, fallbackYear))
+            : latestCur.grades,
+          settings: nextSettings,
+          session: {
+            ...latestCur.session,
+            academicYear: keepLocalPeriod
+              ? latestCur.session.academicYear
+              : nextSettings.academicYear,
+            semester: keepLocalPeriod ? latestCur.session.semester : nextSettings.semester,
+          },
+        };
+        setDb(freshDb);
+      }
+
+      syncSucceeded = true;
+      const lastLocal = Number(stateJson.meta?.lastLocalEditAt) || 0;
+      const lastCloud = Number(stateJson.meta?.lastFirestoreSyncAt) || 0;
+      if (lastLocal > lastCloud) {
+        return {
+          ok: true,
+          mode: 'server-only',
+          message:
+            'Data dimuat ulang dari server. Perubahan dari login Username akan otomatis naik ke Cloud Firestore saat Admin masuk 1x via Akun Sekolah.',
+        };
+      }
+      return {
+        ok: true,
+        mode: 'server-only',
+        message: 'Data dan pengaturan berhasil disinkronkan dari snapshot server terbaru.',
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        mode: authModeRef.current === 'google' ? 'cloud' : 'server-only',
+        message:
+          err instanceof Error
+            ? `Gagal menyinkronkan data: ${err.message}`
+            : 'Gagal menyinkronkan data dengan Cloud Firestore.',
+      };
+    } finally {
+      syncingNowRef.current = false;
+      endSyncIndicator(syncSucceeded);
+    }
+  }, [
+    beginSyncIndicator,
+    endSyncIndicator,
+    getActiveBearerToken,
+    promoteLocalServerEditsToFirestore,
+    pushSnapshotToServer,
+    syncAdminCredentialsWithCloud,
   ]);
 
   const loginWithGoogle = useCallback(
@@ -2308,11 +2687,11 @@ export function usePortalStore() {
       setDb(nextDb);
 
       if (authModeRef.current === 'credentials') {
-        void pushSnapshotToServer(nextDb);
+        void trackSyncWrite(() => pushSnapshotToServer(nextDb), false);
         return;
       }
 
-      void (async () => {
+      void trackSyncWrite(async () => {
         try {
           const docRef = doc(firestoreDb, 'journals', safeId);
           const snap = await getDoc(docRef);
@@ -2342,6 +2721,7 @@ export function usePortalStore() {
               });
             }
           }
+          await pushSnapshotToServer(nextDb, true);
         } catch (err) {
           reportFirestoreError(
             err,
@@ -2349,9 +2729,9 @@ export function usePortalStore() {
             `journals/${safeId}`
           );
         }
-      })();
+      });
     },
-    [pushSnapshotToServer, reportFirestoreError]
+    [pushSnapshotToServer, reportFirestoreError, trackSyncWrite]
   );
 
   const importJournalsBatch = useCallback(
@@ -2408,11 +2788,11 @@ export function usePortalStore() {
       setDb(nextDb);
 
       if (authModeRef.current === 'credentials') {
-        void pushSnapshotToServer(nextDb);
+        void trackSyncWrite(() => pushSnapshotToServer(nextDb), false);
         return createdEntries.length;
       }
 
-      void (async () => {
+      void trackSyncWrite(async () => {
         try {
           const ops: BatchWriteOp[] = createdEntries.map((entry) => ({
             type: 'set',
@@ -2441,14 +2821,15 @@ export function usePortalStore() {
             }
           }
           await commitBatchChunked(ops);
+          await pushSnapshotToServer(nextDb, true);
         } catch (err) {
           reportFirestoreError(err, OperationType.WRITE, 'journals');
         }
-      })();
+      });
 
       return createdEntries.length;
     },
-    [pushSnapshotToServer, reportFirestoreError]
+    [pushSnapshotToServer, reportFirestoreError, trackSyncWrite]
   );
 
   const deleteJournals = useCallback(
@@ -2465,7 +2846,7 @@ export function usePortalStore() {
       setDb(nextDb);
 
       if (authModeRef.current === 'credentials') {
-        void pushSnapshotToServer(nextDb);
+        void trackSyncWrite(() => pushSnapshotToServer(nextDb), false);
         return;
       }
 
@@ -2474,11 +2855,16 @@ export function usePortalStore() {
         collectionName: 'journals',
         docId: id,
       }));
-      void commitBatchChunked(ops).catch((err) =>
-        reportFirestoreError(err, OperationType.DELETE, 'journals')
-      );
+      void trackSyncWrite(async () => {
+        try {
+          await commitBatchChunked(ops);
+          await pushSnapshotToServer(nextDb, true);
+        } catch (err) {
+          reportFirestoreError(err, OperationType.DELETE, 'journals');
+        }
+      });
     },
-    [pushSnapshotToServer, reportFirestoreError]
+    [pushSnapshotToServer, reportFirestoreError, trackSyncWrite]
   );
 
   const batchUpdateJournals = useCallback(
@@ -2511,7 +2897,7 @@ export function usePortalStore() {
       setDb(nextDb);
 
       if (authModeRef.current === 'credentials') {
-        void pushSnapshotToServer(nextDb);
+        void trackSyncWrite(() => pushSnapshotToServer(nextDb), false);
         return;
       }
 
@@ -2524,11 +2910,16 @@ export function usePortalStore() {
           serverUpdatedAt: serverTimestamp(),
         },
       }));
-      void commitBatchChunked(ops).catch((err) =>
-        reportFirestoreError(err, OperationType.UPDATE, 'journals')
-      );
+      void trackSyncWrite(async () => {
+        try {
+          await commitBatchChunked(ops);
+          await pushSnapshotToServer(nextDb, true);
+        } catch (err) {
+          reportFirestoreError(err, OperationType.UPDATE, 'journals');
+        }
+      });
     },
-    [pushSnapshotToServer, reportFirestoreError]
+    [pushSnapshotToServer, reportFirestoreError, trackSyncWrite]
   );
 
   // Schedules
@@ -2622,11 +3013,11 @@ export function usePortalStore() {
       setDb(nextDb);
 
       if (authModeRef.current === 'credentials') {
-        void pushSnapshotToServer(nextDb);
+        void trackSyncWrite(() => pushSnapshotToServer(nextDb), false);
         return;
       }
 
-      void (async () => {
+      void trackSyncWrite(async () => {
         try {
           await upsertDocSafe('schedules', safeId, cleanItem as unknown as Record<string, unknown>);
           if (isAdminUser && syncedTeacher) {
@@ -2649,6 +3040,7 @@ export function usePortalStore() {
               });
             }
           }
+          await pushSnapshotToServer(nextDb, true);
         } catch (err) {
           reportFirestoreError(
             err,
@@ -2656,9 +3048,9 @@ export function usePortalStore() {
             `schedules/${safeId}`
           );
         }
-      })();
+      });
     },
-    [pushSnapshotToServer, reportFirestoreError]
+    [pushSnapshotToServer, reportFirestoreError, trackSyncWrite]
   );
 
   const importSchedulesBatch = useCallback(
@@ -2779,11 +3171,11 @@ export function usePortalStore() {
       setDb(nextDb);
 
       if (authModeRef.current === 'credentials') {
-        void pushSnapshotToServer(nextDb);
+        void trackSyncWrite(() => pushSnapshotToServer(nextDb), false);
         return created.length;
       }
 
-      void (async () => {
+      void trackSyncWrite(async () => {
         try {
           if (isAdminUser) {
             teacherMap.forEach((t) => {
@@ -2815,13 +3207,14 @@ export function usePortalStore() {
             }
           }
           await commitBatchChunked(ops);
+          await pushSnapshotToServer(nextDb, true);
         } catch (err) {
           reportFirestoreError(err, OperationType.WRITE, 'schedules');
         }
-      })();
+      });
       return created.length;
     },
-    [pushSnapshotToServer, reportFirestoreError]
+    [pushSnapshotToServer, reportFirestoreError, trackSyncWrite]
   );
 
   const deleteSchedules = useCallback(
@@ -2838,7 +3231,7 @@ export function usePortalStore() {
       setDb(nextDb);
 
       if (authModeRef.current === 'credentials') {
-        void pushSnapshotToServer(nextDb);
+        void trackSyncWrite(() => pushSnapshotToServer(nextDb), false);
         return;
       }
 
@@ -2847,11 +3240,16 @@ export function usePortalStore() {
         collectionName: 'schedules',
         docId: id,
       }));
-      void commitBatchChunked(ops).catch((err) =>
-        reportFirestoreError(err, OperationType.DELETE, 'schedules')
-      );
+      void trackSyncWrite(async () => {
+        try {
+          await commitBatchChunked(ops);
+          await pushSnapshotToServer(nextDb, true);
+        } catch (err) {
+          reportFirestoreError(err, OperationType.DELETE, 'schedules');
+        }
+      });
     },
-    [pushSnapshotToServer, reportFirestoreError]
+    [pushSnapshotToServer, reportFirestoreError, trackSyncWrite]
   );
 
   const deleteSchedule = useCallback(
@@ -2866,15 +3264,20 @@ export function usePortalStore() {
       setDb(nextDb);
 
       if (authModeRef.current === 'credentials') {
-        void pushSnapshotToServer(nextDb);
+        void trackSyncWrite(() => pushSnapshotToServer(nextDb), false);
         return;
       }
 
-      void deleteDoc(doc(firestoreDb, 'schedules', id)).catch((err) =>
-        reportFirestoreError(err, OperationType.DELETE, `schedules/${id}`)
-      );
+      void trackSyncWrite(async () => {
+        try {
+          await deleteDoc(doc(firestoreDb, 'schedules', id));
+          await pushSnapshotToServer(nextDb, true);
+        } catch (err) {
+          reportFirestoreError(err, OperationType.DELETE, `schedules/${id}`);
+        }
+      });
     },
-    [pushSnapshotToServer, reportFirestoreError]
+    [pushSnapshotToServer, reportFirestoreError, trackSyncWrite]
   );
 
   // Grades
@@ -2919,11 +3322,11 @@ export function usePortalStore() {
       setDb(nextDb);
 
       if (authModeRef.current === 'credentials') {
-        void pushSnapshotToServer(nextDb);
+        void trackSyncWrite(() => pushSnapshotToServer(nextDb), false);
         return;
       }
 
-      void (async () => {
+      void trackSyncWrite(async () => {
         try {
           const existingSnap = await getDocs(collection(firestoreDb, 'grades'));
           const existingIds = new Set(existingSnap.docs.map((d) => d.id));
@@ -2957,12 +3360,13 @@ export function usePortalStore() {
             }
           }
           await commitBatchChunked(ops);
+          await pushSnapshotToServer(nextDb, true);
         } catch (err) {
           reportFirestoreError(err, OperationType.WRITE, 'grades');
         }
-      })();
+      });
     },
-    [pushSnapshotToServer, reportFirestoreError]
+    [pushSnapshotToServer, reportFirestoreError, trackSyncWrite]
   );
 
   const deleteGradesForStudents = useCallback(
@@ -2990,7 +3394,7 @@ export function usePortalStore() {
       setDb(nextDb);
 
       if (authModeRef.current === 'credentials') {
-        void pushSnapshotToServer(nextDb);
+        void trackSyncWrite(() => pushSnapshotToServer(nextDb), false);
         return;
       }
 
@@ -2999,11 +3403,16 @@ export function usePortalStore() {
         collectionName: 'grades',
         docId: g.id,
       }));
-      void commitBatchChunked(ops).catch((err) =>
-        reportFirestoreError(err, OperationType.DELETE, 'grades')
-      );
+      void trackSyncWrite(async () => {
+        try {
+          await commitBatchChunked(ops);
+          await pushSnapshotToServer(nextDb, true);
+        } catch (err) {
+          reportFirestoreError(err, OperationType.DELETE, 'grades');
+        }
+      });
     },
-    [pushSnapshotToServer, reportFirestoreError]
+    [pushSnapshotToServer, reportFirestoreError, trackSyncWrite]
   );
 
   // Students
@@ -3058,11 +3467,11 @@ export function usePortalStore() {
       setDb(nextDb);
 
       if (authModeRef.current === 'credentials') {
-        void pushSnapshotToServer(nextDb);
+        void trackSyncWrite(() => pushSnapshotToServer(nextDb), false);
         return;
       }
 
-      void (async () => {
+      void trackSyncWrite(async () => {
         try {
           const studentSnap = await getDoc(doc(firestoreDb, 'students', safeId));
           const ops: BatchWriteOp[] = [
@@ -3095,6 +3504,7 @@ export function usePortalStore() {
             }
           }
           await commitBatchChunked(ops);
+          await pushSnapshotToServer(nextDb, true);
         } catch (err) {
           reportFirestoreError(
             err,
@@ -3102,9 +3512,9 @@ export function usePortalStore() {
             `students/${safeId}`
           );
         }
-      })();
+      });
     },
-    [pushSnapshotToServer, reportFirestoreError]
+    [pushSnapshotToServer, reportFirestoreError, trackSyncWrite]
   );
 
   const importStudentsBatch = useCallback(
@@ -3200,11 +3610,11 @@ export function usePortalStore() {
       setDb(nextDb);
 
       if (authModeRef.current === 'credentials') {
-        void pushSnapshotToServer(nextDb);
+        void trackSyncWrite(() => pushSnapshotToServer(nextDb), false);
         return { added, updated };
       }
 
-      void (async () => {
+      void trackSyncWrite(async () => {
         try {
           const existingSnap = await getDocs(collection(firestoreDb, 'students'));
           const existingIds = new Set(existingSnap.docs.map((d) => d.id));
@@ -3237,14 +3647,15 @@ export function usePortalStore() {
             });
           }
           await commitBatchChunked(ops);
+          await pushSnapshotToServer(nextDb, true);
         } catch (err) {
           reportFirestoreError(err, OperationType.WRITE, 'students');
         }
-      })();
+      });
 
       return { added, updated };
     },
-    [pushSnapshotToServer, reportFirestoreError]
+    [pushSnapshotToServer, reportFirestoreError, trackSyncWrite]
   );
 
   const deleteStudent = useCallback(
@@ -3287,7 +3698,7 @@ export function usePortalStore() {
       setDb(nextDb);
 
       if (authModeRef.current === 'credentials') {
-        void pushSnapshotToServer(nextDb);
+        void trackSyncWrite(() => pushSnapshotToServer(nextDb), false);
         return;
       }
 
@@ -3313,11 +3724,16 @@ export function usePortalStore() {
             ]
           : []),
       ];
-      void commitBatchChunked(ops).catch((err) =>
-        reportFirestoreError(err, OperationType.DELETE, `students/${studentId}`)
-      );
+      void trackSyncWrite(async () => {
+        try {
+          await commitBatchChunked(ops);
+          await pushSnapshotToServer(nextDb, true);
+        } catch (err) {
+          reportFirestoreError(err, OperationType.DELETE, `students/${studentId}`);
+        }
+      });
     },
-    [pushSnapshotToServer, reportFirestoreError]
+    [pushSnapshotToServer, reportFirestoreError, trackSyncWrite]
   );
 
   const deleteStudentsBatch = useCallback(
@@ -3356,7 +3772,7 @@ export function usePortalStore() {
       setDb(nextDb);
 
       if (authModeRef.current === 'credentials') {
-        void pushSnapshotToServer(nextDb);
+        void trackSyncWrite(() => pushSnapshotToServer(nextDb), false);
         return;
       }
 
@@ -3386,11 +3802,16 @@ export function usePortalStore() {
             ]
           : []),
       ];
-      void commitBatchChunked(ops).catch((err) =>
-        reportFirestoreError(err, OperationType.DELETE, 'students')
-      );
+      void trackSyncWrite(async () => {
+        try {
+          await commitBatchChunked(ops);
+          await pushSnapshotToServer(nextDb, true);
+        } catch (err) {
+          reportFirestoreError(err, OperationType.DELETE, 'students');
+        }
+      });
     },
-    [pushSnapshotToServer, reportFirestoreError]
+    [pushSnapshotToServer, reportFirestoreError, trackSyncWrite]
   );
 
   // Teachers
@@ -3574,11 +3995,11 @@ export function usePortalStore() {
       setDb(nextDb);
 
       if (authModeRef.current === 'credentials') {
-        void pushSnapshotToServer(nextDb);
+        void trackSyncWrite(() => pushSnapshotToServer(nextDb), false);
         return;
       }
 
-      void (async () => {
+      void trackSyncWrite(async () => {
         try {
           await upsertDocSafe(
             'teachers',
@@ -3634,6 +4055,7 @@ export function usePortalStore() {
               syncedAccount as unknown as Record<string, unknown>
             );
           }
+          await pushSnapshotToServer(nextDb, true);
         } catch (err) {
           reportFirestoreError(
             err,
@@ -3641,9 +4063,9 @@ export function usePortalStore() {
             `teachers/${safeId}`
           );
         }
-      })();
+      });
     },
-    [pushSnapshotToServer, reportFirestoreError]
+    [pushSnapshotToServer, reportFirestoreError, trackSyncWrite]
   );
 
   const batchUpdateTeachers = useCallback(
@@ -3700,11 +4122,11 @@ export function usePortalStore() {
       setDb(nextDb);
 
       if (authModeRef.current === 'credentials') {
-        void pushSnapshotToServer(nextDb);
+        void trackSyncWrite(() => pushSnapshotToServer(nextDb), false);
         return;
       }
 
-      void (async () => {
+      void trackSyncWrite(async () => {
         try {
           const ops: BatchWriteOp[] = normalized.map((t) => ({
             type: existingIds.has(t.id) ? 'update' : 'set',
@@ -3735,12 +4157,13 @@ export function usePortalStore() {
             }
           }
           await commitBatchChunked(ops);
+          await pushSnapshotToServer(nextDb, true);
         } catch (err) {
           reportFirestoreError(err, OperationType.UPDATE, 'teachers');
         }
-      })();
+      });
     },
-    [pushSnapshotToServer, reportFirestoreError]
+    [pushSnapshotToServer, reportFirestoreError, trackSyncWrite]
   );
 
   const importTeachersBatch = useCallback(
@@ -3828,11 +4251,11 @@ export function usePortalStore() {
       setDb(nextDb);
 
       if (authModeRef.current === 'credentials') {
-        void pushSnapshotToServer(nextDb);
+        void trackSyncWrite(() => pushSnapshotToServer(nextDb), false);
         return { added, updated };
       }
 
-      void (async () => {
+      void trackSyncWrite(async () => {
         try {
           const existingSnap = await getDocs(collection(firestoreDb, 'teachers'));
           const existingIds = new Set(existingSnap.docs.map((d) => d.id));
@@ -3868,14 +4291,15 @@ export function usePortalStore() {
             }
           }
           await commitBatchChunked(ops);
+          await pushSnapshotToServer(nextDb, true);
         } catch (err) {
           reportFirestoreError(err, OperationType.WRITE, 'teachers');
         }
-      })();
+      });
 
       return { added, updated };
     },
-    [pushSnapshotToServer, reportFirestoreError]
+    [pushSnapshotToServer, reportFirestoreError, trackSyncWrite]
   );
 
   const deleteTeacher = useCallback(
@@ -3898,11 +4322,11 @@ export function usePortalStore() {
       setDb(nextDb);
 
       if (authModeRef.current === 'credentials') {
-        void pushSnapshotToServer(nextDb);
+        void trackSyncWrite(() => pushSnapshotToServer(nextDb), false);
         return;
       }
 
-      void (async () => {
+      void trackSyncWrite(async () => {
         try {
           await deleteDoc(doc(firestoreDb, 'teachers', teacherId));
           if (clearSelectedPreset) {
@@ -3914,12 +4338,13 @@ export function usePortalStore() {
               });
             }
           }
+          await pushSnapshotToServer(nextDb, true);
         } catch (err) {
           reportFirestoreError(err, OperationType.DELETE, `teachers/${teacherId}`);
         }
-      })();
+      });
     },
-    [pushSnapshotToServer, reportFirestoreError]
+    [pushSnapshotToServer, reportFirestoreError, trackSyncWrite]
   );
 
   const deleteTeachersBatch = useCallback(
@@ -3946,7 +4371,7 @@ export function usePortalStore() {
       setDb(nextDb);
 
       if (authModeRef.current === 'credentials') {
-        void pushSnapshotToServer(nextDb);
+        void trackSyncWrite(() => pushSnapshotToServer(nextDb), false);
         return;
       }
 
@@ -3955,7 +4380,7 @@ export function usePortalStore() {
         collectionName: 'teachers',
         docId: id,
       }));
-      void (async () => {
+      void trackSyncWrite(async () => {
         try {
           if (clearSelectedPreset) {
             const settingsSnap = await getDoc(doc(firestoreDb, 'settings', 'global'));
@@ -3972,12 +4397,13 @@ export function usePortalStore() {
             }
           }
           await commitBatchChunked(ops);
+          await pushSnapshotToServer(nextDb, true);
         } catch (err) {
           reportFirestoreError(err, OperationType.DELETE, 'teachers');
         }
-      })();
+      });
     },
-    [pushSnapshotToServer, reportFirestoreError]
+    [pushSnapshotToServer, reportFirestoreError, trackSyncWrite]
   );
 
   const syncTeachersFromAccounts = useCallback((): {
@@ -4106,11 +4532,11 @@ export function usePortalStore() {
     setDb(nextDb);
 
     if (authModeRef.current === 'credentials') {
-      void pushSnapshotToServer(nextDb);
+      void trackSyncWrite(() => pushSnapshotToServer(nextDb), false);
       return { added, updated, scheduleLinks };
     }
 
-    void (async () => {
+    void trackSyncWrite(async () => {
       try {
         const ops: BatchWriteOp[] = [];
         if (recordsToSave.length > 0) {
@@ -4151,13 +4577,14 @@ export function usePortalStore() {
         if (ops.length > 0) {
           await commitBatchChunked(ops);
         }
+        await pushSnapshotToServer(nextDb, true);
       } catch (err) {
         reportFirestoreError(err, OperationType.WRITE, 'teachers');
       }
-    })();
+    });
 
     return { added, updated, scheduleLinks };
-  }, [pushSnapshotToServer, reportFirestoreError]);
+  }, [pushSnapshotToServer, reportFirestoreError, trackSyncWrite]);
 
   useEffect(() => {
     if (!db.session.isLoggedIn || dataLoading || autoSyncedTeachersRef.current) return;
@@ -4357,103 +4784,106 @@ export function usePortalStore() {
       setDb(nextDb);
 
       if (authModeRef.current === 'credentials') {
-        await pushSnapshotToServer(nextDb);
+        await trackSyncWrite(() => pushSnapshotToServer(nextDb), false);
         return { ok: true };
       }
 
-      try {
-        const targetRef = doc(firestoreDb, 'accounts', emailLower);
-        const targetSnap = await getDoc(targetRef);
-        const ops: BatchWriteOp[] = [];
-        if (
-          isAdminSession &&
-          previousId &&
-          previousId !== emailLower &&
-          previousId !== DEFAULT_ADMIN_EMAIL
-        ) {
-          ops.push({ type: 'delete', collectionName: 'accounts', docId: previousId });
-          ops.push({ type: 'delete', collectionName: 'credential_sync', docId: previousId });
-        }
-        if (targetSnap.exists()) {
-          const existingData = targetSnap.data() as Record<string, unknown>;
-          if (isAdminSession) {
-            const payload: Record<string, unknown> = {
-              ...cleanAccount,
-              serverUpdatedAt: serverTimestamp(),
-            };
-            if (existingData.serverCreatedAt !== undefined) {
-              payload.serverCreatedAt = existingData.serverCreatedAt;
+      return trackSyncWrite(async () => {
+        try {
+          const targetRef = doc(firestoreDb, 'accounts', emailLower);
+          const targetSnap = await getDoc(targetRef);
+          const ops: BatchWriteOp[] = [];
+          if (
+            isAdminSession &&
+            previousId &&
+            previousId !== emailLower &&
+            previousId !== DEFAULT_ADMIN_EMAIL
+          ) {
+            ops.push({ type: 'delete', collectionName: 'accounts', docId: previousId });
+            ops.push({ type: 'delete', collectionName: 'credential_sync', docId: previousId });
+          }
+          if (targetSnap.exists()) {
+            const existingData = targetSnap.data() as Record<string, unknown>;
+            if (isAdminSession) {
+              const payload: Record<string, unknown> = {
+                ...cleanAccount,
+                serverUpdatedAt: serverTimestamp(),
+              };
+              if (existingData.serverCreatedAt !== undefined) {
+                payload.serverCreatedAt = existingData.serverCreatedAt;
+              }
+              ops.push({
+                type: 'set',
+                collectionName: 'accounts',
+                docId: emailLower,
+                data: payload,
+              });
+            } else {
+              ops.push({
+                type: 'update',
+                collectionName: 'accounts',
+                docId: emailLower,
+                data: {
+                  name: cleanAccount.name,
+                  nip: cleanAccount.nip,
+                  signatureImage: cleanAccount.signatureImage,
+                  schoolStampImage: cleanAccount.schoolStampImage,
+                  serverUpdatedAt: serverTimestamp(),
+                },
+              });
             }
+          } else {
             ops.push({
               type: 'set',
               collectionName: 'accounts',
               docId: emailLower,
-              data: payload,
-            });
-          } else {
-            ops.push({
-              type: 'update',
-              collectionName: 'accounts',
-              docId: emailLower,
               data: {
-                name: cleanAccount.name,
-                nip: cleanAccount.nip,
-                signatureImage: cleanAccount.signatureImage,
-                schoolStampImage: cleanAccount.schoolStampImage,
+                ...cleanAccount,
+                serverCreatedAt: serverTimestamp(),
                 serverUpdatedAt: serverTimestamp(),
               },
             });
           }
-        } else {
-          ops.push({
-            type: 'set',
-            collectionName: 'accounts',
-            docId: emailLower,
-            data: {
-              ...cleanAccount,
-              serverCreatedAt: serverTimestamp(),
-              serverUpdatedAt: serverTimestamp(),
-            },
-          });
+          if (isAdminSession && syncedTeacher) {
+            const teacherSnap = await getDoc(doc(firestoreDb, 'teachers', syncedTeacher.id));
+            ops.push({
+              type: teacherSnap.exists() ? 'update' : 'set',
+              collectionName: 'teachers',
+              docId: syncedTeacher.id,
+              data: teacherSnap.exists()
+                ? { ...syncedTeacher, serverUpdatedAt: serverTimestamp() }
+                : {
+                    ...syncedTeacher,
+                    serverCreatedAt: serverTimestamp(),
+                    serverUpdatedAt: serverTimestamp(),
+                  },
+            });
+          }
+          if (isAdminSession && syncedCredentialRecord) {
+            const credSyncSnap = await getDoc(doc(firestoreDb, 'credential_sync', emailLower));
+            ops.push({
+              type: credSyncSnap.exists() ? 'update' : 'set',
+              collectionName: 'credential_sync',
+              docId: emailLower,
+              data: credSyncSnap.exists()
+                ? { ...syncedCredentialRecord, serverUpdatedAt: serverTimestamp() }
+                : {
+                    ...syncedCredentialRecord,
+                    serverCreatedAt: serverTimestamp(),
+                    serverUpdatedAt: serverTimestamp(),
+                  },
+            });
+          }
+          await commitBatchChunked(ops);
+          await pushSnapshotToServer(nextDb, true);
+          return { ok: true };
+        } catch (err) {
+          reportFirestoreError(err, OperationType.WRITE, `accounts/${emailLower}`);
+          return { ok: false, error: 'Gagal menyimpan akun ke database.' };
         }
-        if (isAdminSession && syncedTeacher) {
-          const teacherSnap = await getDoc(doc(firestoreDb, 'teachers', syncedTeacher.id));
-          ops.push({
-            type: teacherSnap.exists() ? 'update' : 'set',
-            collectionName: 'teachers',
-            docId: syncedTeacher.id,
-            data: teacherSnap.exists()
-              ? { ...syncedTeacher, serverUpdatedAt: serverTimestamp() }
-              : {
-                  ...syncedTeacher,
-                  serverCreatedAt: serverTimestamp(),
-                  serverUpdatedAt: serverTimestamp(),
-                },
-          });
-        }
-        if (isAdminSession && syncedCredentialRecord) {
-          const credSyncSnap = await getDoc(doc(firestoreDb, 'credential_sync', emailLower));
-          ops.push({
-            type: credSyncSnap.exists() ? 'update' : 'set',
-            collectionName: 'credential_sync',
-            docId: emailLower,
-            data: credSyncSnap.exists()
-              ? { ...syncedCredentialRecord, serverUpdatedAt: serverTimestamp() }
-              : {
-                  ...syncedCredentialRecord,
-                  serverCreatedAt: serverTimestamp(),
-                  serverUpdatedAt: serverTimestamp(),
-                },
-          });
-        }
-        await commitBatchChunked(ops);
-        return { ok: true };
-      } catch (err) {
-        reportFirestoreError(err, OperationType.WRITE, `accounts/${emailLower}`);
-        return { ok: false, error: 'Gagal menyimpan akun ke database.' };
-      }
+      });
     },
-    [getActiveBearerToken, pushSnapshotToServer, reportFirestoreError, syncAdminCredentialsWithCloud]
+    [getActiveBearerToken, pushSnapshotToServer, reportFirestoreError, syncAdminCredentialsWithCloud, trackSyncWrite]
   );
 
   const importAccountsBatch = useCallback(
@@ -4551,11 +4981,11 @@ export function usePortalStore() {
       setDb(nextDb);
 
       if (authModeRef.current === 'credentials') {
-        void pushSnapshotToServer(nextDb);
+        void trackSyncWrite(() => pushSnapshotToServer(nextDb), false);
         return { added, updated };
       }
 
-      void (async () => {
+      void trackSyncWrite(async () => {
         try {
           const existingSnap = await getDocs(collection(firestoreDb, 'accounts'));
           const existingMap = new Map(
@@ -4609,14 +5039,15 @@ export function usePortalStore() {
             });
           }
           await commitBatchChunked(ops);
+          await pushSnapshotToServer(nextDb, true);
         } catch (err) {
           reportFirestoreError(err, OperationType.WRITE, 'accounts');
         }
-      })();
+      });
 
       return { added, updated };
     },
-    [pushSnapshotToServer, reportFirestoreError]
+    [pushSnapshotToServer, reportFirestoreError, trackSyncWrite]
   );
 
   const deleteAccount = useCallback(
@@ -4646,11 +5077,11 @@ export function usePortalStore() {
       })();
 
       if (authModeRef.current === 'credentials') {
-        void pushSnapshotToServer(nextDb);
+        void trackSyncWrite(() => pushSnapshotToServer(nextDb), false);
         return;
       }
 
-      void (async () => {
+      void trackSyncWrite(async () => {
         try {
           const ops: BatchWriteOp[] = [
             { type: 'delete', collectionName: 'accounts', docId: accountId },
@@ -4660,12 +5091,13 @@ export function usePortalStore() {
             ops.push({ type: 'delete', collectionName: 'credential_sync', docId: normalized });
           }
           await commitBatchChunked(ops);
+          await pushSnapshotToServer(nextDb, true);
         } catch (err) {
           reportFirestoreError(err, OperationType.DELETE, `accounts/${accountId}`);
         }
-      })();
+      });
     },
-    [getActiveBearerToken, pushSnapshotToServer, reportFirestoreError]
+    [getActiveBearerToken, pushSnapshotToServer, reportFirestoreError, trackSyncWrite]
   );
 
   const deleteAccountsBatch = useCallback(
@@ -4710,11 +5142,11 @@ export function usePortalStore() {
       })();
 
       if (authModeRef.current === 'credentials') {
-        void pushSnapshotToServer(nextDb);
+        void trackSyncWrite(() => pushSnapshotToServer(nextDb), false);
         return;
       }
 
-      void (async () => {
+      void trackSyncWrite(async () => {
         try {
           const ops: BatchWriteOp[] = deletableIds.map((id) => ({
             type: 'delete',
@@ -4730,12 +5162,13 @@ export function usePortalStore() {
             }
           });
           await commitBatchChunked(ops);
+          await pushSnapshotToServer(nextDb, true);
         } catch (err) {
           reportFirestoreError(err, OperationType.DELETE, 'accounts');
         }
-      })();
+      });
     },
-    [getActiveBearerToken, pushSnapshotToServer, reportFirestoreError]
+    [getActiveBearerToken, pushSnapshotToServer, reportFirestoreError, trackSyncWrite]
   );
 
   // Settings
@@ -4825,15 +5258,20 @@ export function usePortalStore() {
       setDb(nextDb);
 
       if (authModeRef.current === 'credentials') {
-        void pushSnapshotToServer(nextDb);
+        void trackSyncWrite(() => pushSnapshotToServer(nextDb), false);
         return;
       }
 
-      void upsertDocSafe('settings', 'global', finalSettings as unknown as Record<string, unknown>).catch(
-        (err) => reportFirestoreError(err, OperationType.UPDATE, 'settings/global')
-      );
+      void trackSyncWrite(async () => {
+        try {
+          await upsertDocSafe('settings', 'global', finalSettings as unknown as Record<string, unknown>);
+          await pushSnapshotToServer(nextDb, true);
+        } catch (err) {
+          reportFirestoreError(err, OperationType.UPDATE, 'settings/global');
+        }
+      });
     },
-    [pushSnapshotToServer, reportFirestoreError]
+    [pushSnapshotToServer, reportFirestoreError, trackSyncWrite]
   );
 
   const setActivePeriod = useCallback(
@@ -5384,32 +5822,35 @@ export function usePortalStore() {
       setDb(nextDb);
 
       if (authModeRef.current === 'credentials') {
-        await pushSnapshotToServer(nextDb);
+        await trackSyncWrite(() => pushSnapshotToServer(nextDb), false);
         return result;
       }
 
-      try {
-        const settingsSnap = await getDoc(doc(firestoreDb, 'settings', 'global'));
-        ops.push({
-          type: settingsSnap.exists() ? 'update' : 'set',
-          collectionName: 'settings',
-          docId: 'global',
-          data: settingsSnap.exists()
-            ? { ...nextSettings, serverUpdatedAt: serverTimestamp() }
-            : {
-                ...nextSettings,
-                serverCreatedAt: serverTimestamp(),
-                serverUpdatedAt: serverTimestamp(),
-              },
-        });
-        await commitBatchChunked(ops);
-      } catch (err) {
-        reportFirestoreError(err, OperationType.WRITE, 'pullDataBetweenPeriods');
-      }
+      await trackSyncWrite(async () => {
+        try {
+          const settingsSnap = await getDoc(doc(firestoreDb, 'settings', 'global'));
+          ops.push({
+            type: settingsSnap.exists() ? 'update' : 'set',
+            collectionName: 'settings',
+            docId: 'global',
+            data: settingsSnap.exists()
+              ? { ...nextSettings, serverUpdatedAt: serverTimestamp() }
+              : {
+                  ...nextSettings,
+                  serverCreatedAt: serverTimestamp(),
+                  serverUpdatedAt: serverTimestamp(),
+                },
+          });
+          await commitBatchChunked(ops);
+          await pushSnapshotToServer(nextDb, true);
+        } catch (err) {
+          reportFirestoreError(err, OperationType.WRITE, 'pullDataBetweenPeriods');
+        }
+      });
 
       return result;
     },
-    [pushSnapshotToServer, reportFirestoreError]
+    [pushSnapshotToServer, reportFirestoreError, trackSyncWrite]
   );
 
   const clearPeriodData = useCallback(
@@ -5494,59 +5935,62 @@ export function usePortalStore() {
         delGrades.length;
 
       if (authModeRef.current === 'credentials') {
-        await pushSnapshotToServer(nextDb);
+        await trackSyncWrite(() => pushSnapshotToServer(nextDb), false);
         return { deletedCount };
       }
 
-      try {
-        const ops: BatchWriteOp[] = [
-          ...delStudents.map((s) => ({
-            type: 'delete' as const,
-            collectionName: 'students',
-            docId: s.id,
-          })),
-          ...delTeachers.map((t) => ({
-            type: 'delete' as const,
-            collectionName: 'teachers',
-            docId: t.id,
-          })),
-          ...delSchedules.map((s) => ({
-            type: 'delete' as const,
-            collectionName: 'schedules',
-            docId: s.id,
-          })),
-          ...delJournals.map((j) => ({
-            type: 'delete' as const,
-            collectionName: 'journals',
-            docId: j.id,
-          })),
-          ...delGrades.map((g) => ({
-            type: 'delete' as const,
-            collectionName: 'grades',
-            docId: g.id,
-          })),
-        ];
-        const settingsSnap = await getDoc(doc(firestoreDb, 'settings', 'global'));
-        ops.push({
-          type: settingsSnap.exists() ? 'update' : 'set',
-          collectionName: 'settings',
-          docId: 'global',
-          data: settingsSnap.exists()
-            ? { ...nextSettings, serverUpdatedAt: serverTimestamp() }
-            : {
-                ...nextSettings,
-                serverCreatedAt: serverTimestamp(),
-                serverUpdatedAt: serverTimestamp(),
-              },
-        });
-        await commitBatchChunked(ops);
-      } catch (err) {
-        reportFirestoreError(err, OperationType.DELETE, 'clearPeriodData');
-      }
+      await trackSyncWrite(async () => {
+        try {
+          const ops: BatchWriteOp[] = [
+            ...delStudents.map((s) => ({
+              type: 'delete' as const,
+              collectionName: 'students',
+              docId: s.id,
+            })),
+            ...delTeachers.map((t) => ({
+              type: 'delete' as const,
+              collectionName: 'teachers',
+              docId: t.id,
+            })),
+            ...delSchedules.map((s) => ({
+              type: 'delete' as const,
+              collectionName: 'schedules',
+              docId: s.id,
+            })),
+            ...delJournals.map((j) => ({
+              type: 'delete' as const,
+              collectionName: 'journals',
+              docId: j.id,
+            })),
+            ...delGrades.map((g) => ({
+              type: 'delete' as const,
+              collectionName: 'grades',
+              docId: g.id,
+            })),
+          ];
+          const settingsSnap = await getDoc(doc(firestoreDb, 'settings', 'global'));
+          ops.push({
+            type: settingsSnap.exists() ? 'update' : 'set',
+            collectionName: 'settings',
+            docId: 'global',
+            data: settingsSnap.exists()
+              ? { ...nextSettings, serverUpdatedAt: serverTimestamp() }
+              : {
+                  ...nextSettings,
+                  serverCreatedAt: serverTimestamp(),
+                  serverUpdatedAt: serverTimestamp(),
+                },
+          });
+          await commitBatchChunked(ops);
+          await pushSnapshotToServer(nextDb, true);
+        } catch (err) {
+          reportFirestoreError(err, OperationType.DELETE, 'clearPeriodData');
+        }
+      });
 
       return { deletedCount };
     },
-    [pushSnapshotToServer, reportFirestoreError]
+    [pushSnapshotToServer, reportFirestoreError, trackSyncWrite]
   );
 
   // Backup & Restore
@@ -5601,11 +6045,11 @@ export function usePortalStore() {
       setDb(nextDb);
 
       if (authModeRef.current === 'credentials') {
-        void pushSnapshotToServer(nextDb);
+        void trackSyncWrite(() => pushSnapshotToServer(nextDb), false);
         return;
       }
 
-      void (async () => {
+      void trackSyncWrite(async () => {
         try {
           const ops: BatchWriteOp[] = [];
           const colNames = ['students', 'teachers', 'schedules', 'journals', 'grades'] as const;
@@ -5700,12 +6144,13 @@ export function usePortalStore() {
           });
 
           await commitBatchChunked(ops);
+          await pushSnapshotToServer(nextDb, true);
         } catch (err) {
           reportFirestoreError(err, OperationType.WRITE, 'restoreDatabase');
         }
-      })();
+      });
     },
-    [pushSnapshotToServer, reportFirestoreError]
+    [pushSnapshotToServer, reportFirestoreError, trackSyncWrite]
   );
 
   const resetAllData = useCallback(() => {
@@ -5728,11 +6173,11 @@ export function usePortalStore() {
     setDb(nextDb);
 
     if (authModeRef.current === 'credentials') {
-      void pushSnapshotToServer(nextDb);
+      void trackSyncWrite(() => pushSnapshotToServer(nextDb), false);
       return;
     }
 
-    void (async () => {
+    void trackSyncWrite(async () => {
       try {
         const ops: BatchWriteOp[] = [];
         const colNames = ['students', 'teachers', 'schedules', 'journals', 'grades'] as const;
@@ -5756,11 +6201,12 @@ export function usePortalStore() {
               },
         });
         await commitBatchChunked(ops);
+        await pushSnapshotToServer(nextDb, true);
       } catch (err) {
         reportFirestoreError(err, OperationType.WRITE, 'resetAllData');
       }
-    })();
-  }, [pushSnapshotToServer, reportFirestoreError]);
+    });
+  }, [pushSnapshotToServer, reportFirestoreError, trackSyncWrite]);
 
   return {
     db,
@@ -5771,6 +6217,9 @@ export function usePortalStore() {
     pendingUserEmail,
     fatalError,
     serverHasCredentials,
+    syncing,
+    lastSyncedAt,
+    syncDatabaseNow,
     loginWithGoogle,
     loginWithCredentials,
     logout,
