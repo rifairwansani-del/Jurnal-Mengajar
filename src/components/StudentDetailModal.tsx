@@ -13,11 +13,13 @@ import {
 import { AttendanceStatus, PortalDatabase, Student } from '../types';
 import {
   ATTENDANCE_STATUS_META,
+  formatDailyGradeLabel,
   formatLongDateId,
   formatShortDateId,
   getClassesForStudent,
   getStudentDummyPhoto,
   isGoogleDrivePhotoUrl,
+  isPlannedJournal,
 } from '../utils/portalHelpers';
 import { PersonAvatar } from './PersonAvatar';
 
@@ -85,6 +87,7 @@ export function StudentDetailModal({
     const activeJournals = db.journals
       .filter(
         (j) =>
+          !isPlannedJournal(j) &&
           studentClassSet.has(j.className) &&
           j.academicYear === db.session.academicYear &&
           j.semester === db.session.semester
@@ -180,33 +183,46 @@ export function StudentDetailModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-[2px] flex items-center justify-center p-4"
+      className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-[2px] flex items-end sm:items-center justify-center p-0 sm:p-4"
       onClick={onClose}
       role="dialog"
       aria-modal="true"
       aria-labelledby="student-detail-title"
     >
       <div
-        className="bg-white border border-slate-200 rounded-2xl max-w-3xl w-full shadow-2xl overflow-hidden flex flex-col max-h-[90vh]"
+        className="bg-white border border-slate-200 rounded-t-3xl sm:rounded-2xl max-w-3xl w-full shadow-2xl overflow-hidden flex flex-col max-h-[92dvh] sm:max-h-[90vh] pb-safe sm:pb-0"
         onClick={(e) => e.stopPropagation()}
       >
+        <div className="sm:hidden flex justify-center pt-2.5 pb-1 bg-slate-900 shrink-0">
+          <span className="w-10 h-1 rounded-full bg-white/25" />
+        </div>
         {/* Top Dark Navy Header */}
-        <div className="bg-slate-900 px-6 py-5 text-white flex items-start justify-between gap-4">
-          <div className="flex items-center gap-4 min-w-0">
+        <div className="bg-slate-900 px-4 sm:px-6 py-4 sm:py-5 text-white flex flex-col sm:flex-row sm:items-start justify-between gap-3 sm:gap-4 shrink-0">
+          <div className="flex items-start gap-3 sm:gap-4 min-w-0">
             <PersonAvatar
               src={student.photo}
               fallbackSrc={getStudentDummyPhoto(student.gender)}
               alt={student.name}
-              className="w-16 h-16 rounded-2xl object-cover object-top border-2 border-white/20 bg-white/10 shrink-0 shadow-md"
+              className="w-14 h-14 sm:w-16 sm:h-16 rounded-2xl object-cover object-top border-2 border-white/20 bg-white/10 shrink-0 shadow-md"
             />
 
-            <div className="min-w-0">
-              <h3
-                id="student-detail-title"
-                className="text-lg sm:text-xl font-bold text-white leading-tight truncate"
-              >
-                {student.name}
-              </h3>
+            <div className="min-w-0 flex-1">
+              <div className="flex items-start justify-between gap-2">
+                <h3
+                  id="student-detail-title"
+                  className="text-base sm:text-xl font-bold text-white leading-tight truncate"
+                >
+                  {student.name}
+                </h3>
+                <button
+                  type="button"
+                  onClick={onClose}
+                  className="sm:hidden min-w-[44px] min-h-[44px] -mr-2 -mt-2 flex items-center justify-center rounded-xl text-slate-300 hover:text-white hover:bg-white/10 transition-colors shrink-0"
+                  aria-label="Tutup detail siswa"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
 
               <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-200 mt-1 font-mono-tabular">
                 <span className="font-sans font-semibold text-indigo-200 underline underline-offset-4 decoration-indigo-400/60">
@@ -264,7 +280,7 @@ export function StudentDetailModal({
                   onClose();
                   onEdit(student);
                 }}
-                className="px-3.5 py-2 rounded-xl bg-white/10 hover:bg-white/20 border border-white/15 text-white text-xs font-semibold transition-colors inline-flex items-center gap-1.5 whitespace-nowrap"
+                className="app-pressable w-full sm:w-auto min-h-[44px] sm:min-h-0 px-3.5 py-2 rounded-xl bg-white/10 hover:bg-white/20 border border-white/15 text-white text-xs font-semibold transition-colors inline-flex items-center justify-center gap-1.5 whitespace-nowrap"
               >
                 <Pencil className="w-3.5 h-3.5" />
                 <span>Edit Biodata</span>
@@ -273,7 +289,7 @@ export function StudentDetailModal({
             <button
               type="button"
               onClick={onClose}
-              className="p-2 rounded-xl text-slate-300 hover:text-white hover:bg-white/10 transition-colors"
+              className="hidden sm:inline-flex p-2 rounded-xl text-slate-300 hover:text-white hover:bg-white/10 transition-colors"
               aria-label="Tutup detail siswa"
             >
               <X className="w-4 h-4" />
@@ -356,37 +372,37 @@ export function StudentDetailModal({
           </div>
 
           {/* Tab Navigation */}
-          <div className="px-6 border-b border-slate-200 flex items-center gap-6 bg-white">
+          <div className="px-4 sm:px-6 border-b border-slate-200 flex items-center gap-4 sm:gap-6 bg-white overflow-x-auto no-scrollbar">
             <button
               type="button"
               onClick={() => setActiveTab('attendance')}
-              className={`py-3 text-xs sm:text-sm font-semibold inline-flex items-center gap-1.5 border-b-2 transition-colors whitespace-nowrap ${
+              className={`min-h-[44px] py-3 text-xs sm:text-sm font-semibold inline-flex items-center gap-1.5 border-b-2 transition-colors whitespace-nowrap shrink-0 ${
                 activeTab === 'attendance'
                   ? 'border-indigo-600 text-indigo-600'
                   : 'border-transparent text-slate-500 hover:text-slate-800'
               }`}
             >
               <ClipboardCheck className="w-4 h-4" />
-              <span>Aktivitas & Kehadiran di Kelas ({stats.meetingHistory.length})</span>
+              <span>Aktivitas & Kehadiran ({stats.meetingHistory.length})</span>
             </button>
 
             <button
               type="button"
               onClick={() => setActiveTab('grades')}
-              className={`py-3 text-xs sm:text-sm font-semibold inline-flex items-center gap-1.5 border-b-2 transition-colors whitespace-nowrap ${
+              className={`min-h-[44px] py-3 text-xs sm:text-sm font-semibold inline-flex items-center gap-1.5 border-b-2 transition-colors whitespace-nowrap shrink-0 ${
                 activeTab === 'grades'
                   ? 'border-indigo-600 text-indigo-600'
                   : 'border-transparent text-slate-500 hover:text-slate-800'
               }`}
             >
               <FileText className="w-4 h-4" />
-              <span>Riwayat Nilai & Evaluasi ({stats.studentGrades.length})</span>
+              <span>Riwayat Nilai ({stats.studentGrades.length})</span>
             </button>
           </div>
         </div>
 
         {/* Scrollable Tab Content */}
-        <div className="flex-1 overflow-y-auto table-scroll bg-slate-50/40 min-h-[190px] max-h-[280px]">
+        <div className="flex-1 overflow-y-auto table-scroll bg-slate-50/40 min-h-[190px] sm:max-h-[280px]">
           {activeTab === 'attendance' ? (
             stats.meetingHistory.length === 0 ? (
               <div className="h-44 flex items-center justify-center px-6 text-center">
@@ -395,51 +411,85 @@ export function StudentDetailModal({
                 </p>
               </div>
             ) : (
-              <table className="w-full text-left border-collapse text-xs sm:text-sm">
-                <thead className="sticky top-0 bg-slate-100/95 border-b border-slate-200 z-10">
-                  <tr>
-                    <th className="px-5 py-2.5 font-semibold text-slate-700 whitespace-nowrap">Tanggal</th>
-                    <th className="px-3 py-2.5 font-semibold text-slate-700 whitespace-nowrap">Jam</th>
-                    <th className="px-3 py-2.5 font-semibold text-slate-700">Mata Pelajaran</th>
-                    <th className="px-3 py-2.5 font-semibold text-slate-700">Materi Pokok</th>
-                    <th className="px-5 py-2.5 font-semibold text-slate-700 text-right whitespace-nowrap">Status</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100 bg-white">
+              <>
+                {/* Mobile Card List */}
+                <div className="md:hidden divide-y divide-slate-100 bg-white">
                   {stats.meetingHistory.map((m) => {
                     const meta = ATTENDANCE_STATUS_META[m.status];
                     return (
-                      <tr key={m.id} className="hover:bg-slate-50">
-                        <td className="px-5 py-2 font-mono-tabular text-slate-700 whitespace-nowrap">
-                          {formatShortDateId(m.date)}
-                        </td>
-                        <td className="px-3 py-2 font-mono-tabular text-slate-500 whitespace-nowrap">
-                          {m.jamKe}
-                        </td>
-                        <td className="px-3 py-2 font-medium text-slate-900">
+                      <div key={m.id} className="px-4 py-3 space-y-1">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-mono-tabular text-slate-500">
+                            {formatShortDateId(m.date)} · Jam {m.jamKe}
+                          </span>
+                          <span className={`text-xs font-bold ${meta.text}`}>
+                            {meta.label} ({m.status})
+                          </span>
+                        </div>
+                        <p className="text-sm font-semibold text-slate-900">
                           {m.subject}
                           {m.className !== student.className && (
                             <span className="ml-1.5 inline-block px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-800 text-[10px] font-semibold">
                               {m.className}
                             </span>
                           )}
-                        </td>
-                        <td className="px-3 py-2 text-slate-600">
-                          {m.topic}
-                          {m.note && (
-                            <span className="block text-[11px] text-slate-400 mt-0.5">
-                              Catatan: {m.note}
-                            </span>
-                          )}
-                        </td>
-                        <td className={`px-5 py-2 text-right font-semibold whitespace-nowrap ${meta.text}`}>
-                          {meta.label} ({m.status})
-                        </td>
-                      </tr>
+                        </p>
+                        <p className="text-xs text-slate-600">{m.topic}</p>
+                        {m.note && (
+                          <p className="text-[11px] text-slate-400">Catatan: {m.note}</p>
+                        )}
+                      </div>
                     );
                   })}
-                </tbody>
-              </table>
+                </div>
+
+                {/* Desktop Table */}
+                <table className="hidden md:table w-full text-left border-collapse text-xs sm:text-sm">
+                  <thead className="sticky top-0 bg-slate-100/95 border-b border-slate-200 z-10">
+                    <tr>
+                      <th className="px-5 py-2.5 font-semibold text-slate-700 whitespace-nowrap">Tanggal</th>
+                      <th className="px-3 py-2.5 font-semibold text-slate-700 whitespace-nowrap">Jam</th>
+                      <th className="px-3 py-2.5 font-semibold text-slate-700">Mata Pelajaran</th>
+                      <th className="px-3 py-2.5 font-semibold text-slate-700">Materi Pokok</th>
+                      <th className="px-5 py-2.5 font-semibold text-slate-700 text-right whitespace-nowrap">Status</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 bg-white">
+                    {stats.meetingHistory.map((m) => {
+                      const meta = ATTENDANCE_STATUS_META[m.status];
+                      return (
+                        <tr key={m.id} className="hover:bg-slate-50">
+                          <td className="px-5 py-2 font-mono-tabular text-slate-700 whitespace-nowrap">
+                            {formatShortDateId(m.date)}
+                          </td>
+                          <td className="px-3 py-2 font-mono-tabular text-slate-500 whitespace-nowrap">
+                            {m.jamKe}
+                          </td>
+                          <td className="px-3 py-2 font-medium text-slate-900">
+                            {m.subject}
+                            {m.className !== student.className && (
+                              <span className="ml-1.5 inline-block px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-800 text-[10px] font-semibold">
+                                {m.className}
+                              </span>
+                            )}
+                          </td>
+                          <td className="px-3 py-2 text-slate-600">
+                            {m.topic}
+                            {m.note && (
+                              <span className="block text-[11px] text-slate-400 mt-0.5">
+                                Catatan: {m.note}
+                              </span>
+                            )}
+                          </td>
+                          <td className={`px-5 py-2 text-right font-semibold whitespace-nowrap ${meta.text}`}>
+                            {meta.label} ({m.status})
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </>
             )
           ) : stats.studentGrades.length === 0 ? (
             <div className="h-44 flex items-center justify-center px-6 text-center">
@@ -448,36 +498,62 @@ export function StudentDetailModal({
               </p>
             </div>
           ) : (
-            <table className="w-full text-left border-collapse text-xs sm:text-sm">
-              <thead className="sticky top-0 bg-slate-100/95 border-b border-slate-200 z-10">
-                <tr>
-                  <th className="px-5 py-2.5 font-semibold text-slate-700">Mata Pelajaran</th>
-                  <th className="px-3 py-2.5 font-semibold text-slate-700">Jenis Ujian</th>
-                  <th className="px-3 py-2.5 font-semibold text-slate-700 text-right">Nilai</th>
-                  <th className="px-3 py-2.5 font-semibold text-slate-700">Keterangan</th>
-                  <th className="px-5 py-2.5 font-semibold text-slate-700">Catatan</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100 bg-white">
+            <>
+              {/* Mobile Card List */}
+              <div className="md:hidden divide-y divide-slate-100 bg-white">
                 {stats.studentGrades.map((g, idx) => (
-                  <tr key={`${g.subject}-${g.examType}-${idx}`} className="hover:bg-slate-50">
-                    <td className="px-5 py-2 font-medium text-slate-900">{g.subject}</td>
-                    <td className="px-3 py-2 text-slate-700">{g.examType}</td>
-                    <td className="px-3 py-2 text-right font-mono-tabular font-bold text-slate-900">
-                      {g.score}
-                    </td>
-                    <td
-                      className={`px-3 py-2 font-semibold whitespace-nowrap ${
-                        g.score >= 75 ? 'text-emerald-700' : 'text-rose-700'
-                      }`}
-                    >
-                      {g.score >= 75 ? 'Tuntas' : 'Remedial'}
-                    </td>
-                    <td className="px-5 py-2 text-slate-500">{g.note || '-'}</td>
-                  </tr>
+                  <div key={`${g.subject}-${g.examType}-${idx}`} className="px-4 py-3 flex items-center justify-between gap-3">
+                    <div className="min-w-0">
+                      <p className="text-sm font-semibold text-slate-900 truncate">{g.subject}</p>
+                      <p className="text-xs text-slate-500">{formatDailyGradeLabel(g.examType)}</p>
+                      {g.note && <p className="text-[11px] text-slate-400 mt-0.5">{g.note}</p>}
+                    </div>
+                    <div className="text-right shrink-0">
+                      <p className="text-base font-bold font-mono-tabular text-slate-900">{g.score}</p>
+                      <p
+                        className={`text-[11px] font-semibold ${
+                          g.score >= 75 ? 'text-emerald-700' : 'text-rose-700'
+                        }`}
+                      >
+                        {g.score >= 75 ? 'Tuntas' : 'Remedial'}
+                      </p>
+                    </div>
+                  </div>
                 ))}
-              </tbody>
-            </table>
+              </div>
+
+              {/* Desktop Table */}
+              <table className="hidden md:table w-full text-left border-collapse text-xs sm:text-sm">
+                <thead className="sticky top-0 bg-slate-100/95 border-b border-slate-200 z-10">
+                  <tr>
+                    <th className="px-5 py-2.5 font-semibold text-slate-700">Mata Pelajaran</th>
+                    <th className="px-3 py-2.5 font-semibold text-slate-700">Jenis Ujian</th>
+                    <th className="px-3 py-2.5 font-semibold text-slate-700 text-right">Nilai</th>
+                    <th className="px-3 py-2.5 font-semibold text-slate-700">Keterangan</th>
+                    <th className="px-5 py-2.5 font-semibold text-slate-700">Catatan</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 bg-white">
+                  {stats.studentGrades.map((g, idx) => (
+                    <tr key={`${g.subject}-${g.examType}-${idx}`} className="hover:bg-slate-50">
+                      <td className="px-5 py-2 font-medium text-slate-900">{g.subject}</td>
+                      <td className="px-3 py-2 text-slate-700">{formatDailyGradeLabel(g.examType)}</td>
+                      <td className="px-3 py-2 text-right font-mono-tabular font-bold text-slate-900">
+                        {g.score}
+                      </td>
+                      <td
+                        className={`px-3 py-2 font-semibold whitespace-nowrap ${
+                          g.score >= 75 ? 'text-emerald-700' : 'text-rose-700'
+                        }`}
+                      >
+                        {g.score >= 75 ? 'Tuntas' : 'Remedial'}
+                      </td>
+                      <td className="px-5 py-2 text-slate-500">{g.note || '-'}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </>
           )}
         </div>
       </div>

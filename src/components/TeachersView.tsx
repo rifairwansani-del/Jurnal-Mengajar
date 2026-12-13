@@ -1,11 +1,15 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import * as XLSX from 'xlsx';
 import {
   BookOpen,
   Check,
   Copy,
+  Eye,
+  EyeOff,
   GripVertical,
   ImagePlus,
+  KeyRound,
+  Lock,
   Pencil,
   Plus,
   Printer,
@@ -13,9 +17,18 @@ import {
   Search,
   Trash2,
   Upload,
+  User,
   UserCheck,
 } from 'lucide-react';
-import { PortalDatabase, SystemSettings, Teacher, TeacherEmploymentStatus } from '../types';
+import {
+  AccountRole,
+  PortalDatabase,
+  SystemSettings,
+  Teacher,
+  TeacherAccountSyncInput,
+  TeacherEmploymentStatus,
+  UserAccount,
+} from '../types';
 import {
   exportDatasetToPdf,
   exportDatasetToWordDoc,
@@ -24,8 +37,11 @@ import {
   printDatasetExact,
 } from '../utils/exportHelpers';
 import {
+  compactClassList,
   compareClassNames,
   compressImageFileToDataUrl,
+  DEFAULT_ADMIN_EMAIL,
+  formatSpecialClassTag,
   formatTeacherAssignmentsSummary,
   getAllTeacherClasses,
   getTeacherClassesForSubject,
@@ -34,6 +50,7 @@ import {
   getTodayISO,
   isNonTeachingSubjectLabel,
   isSpecialClass,
+  normalizeEmailId,
   normalizePhotoInputUrl,
   normalizeTeacherSubjectClasses,
 } from '../utils/portalHelpers';
@@ -43,9 +60,99 @@ import { PersonAvatar } from './PersonAvatar';
 import { TableExportToolbar } from './TableExportToolbar';
 import { resolveUserRoleScope } from '../utils/rolePermissions';
 
+const ACCOUNT_ROLE_OPTIONS: AccountRole[] = [
+  'Guru Mapel',
+  'Wali Kelas',
+  'Guru BK',
+  'Kepala Sekolah',
+  'Admin',
+];
+
+function mapPositionToDefaultRole(position: string): AccountRole {
+  const norm = position.trim().toLowerCase();
+  if (norm === 'kepala sekolah') return 'Kepala Sekolah';
+  if (norm === 'wali kelas') return 'Wali Kelas';
+  if (norm === 'guru bk' || norm === 'bimbingan konseling' || norm === 'konselor') {
+    return 'Guru BK';
+  }
+  if (norm.includes('admin') || norm.includes('operator')) {
+    return 'Admin';
+  }
+  return 'Guru Mapel';
+}
+
+function findLinkedAccountForTeacher(
+  accounts: UserAccount[],
+  teacher: Pick<Teacher, 'id' | 'email' | 'nip' | 'name'>
+): UserAccount | undefined {
+  const makeAccTeacherSuffix = (email: string) => {
+    const clean = normalizeEmailId(email)
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-|-$/g, '');
+    return `tch-acc-${clean}`;
+  };
+
+  const byId = accounts.find((a) => {
+    const suffix = makeAccTeacherSuffix(a.email || a.id);
+    return teacher.id === suffix || teacher.id.endsWith(`__${suffix}`);
+  });
+  if (byId) return byId;
+
+  const emailLower = normalizeEmailId(teacher.email || '');
+  if (emailLower) {
+    const byEmail = accounts.find(
+      (a) => normalizeEmailId(a.email || a.id) === emailLower
+    );
+    if (byEmail) return byEmail;
+  }
+
+  const nipLower = (teacher.nip || '').trim().toLowerCase();
+  if (nipLower) {
+    const byNip = accounts.find(
+      (a) => (a.nip || '').trim().toLowerCase() === nipLower
+    );
+    if (byNip) return byNip;
+  }
+
+  const nameLower = (teacher.name || '').trim().toLowerCase();
+  if (nameLower) {
+    const byName = accounts.find(
+      (a) => (a.name || '').trim().toLowerCase() === nameLower
+    );
+    if (byName) return byName;
+  }
+  return undefined;
+}
+
+function suggestUsernameFromTeacher(name: string, email: string): string {
+  const trimmedEmail = email.trim();
+  if (trimmedEmail.includes('@')) {
+    const prefix = trimmedEmail
+      .split('@')[0]
+      .toLowerCase()
+      .replace(/[^a-z0-9._-]/g, '');
+    if (prefix.length >= 3) return prefix.slice(0, 40);
+  }
+  const baseName = name
+    .split(',')[0]
+    .replace(/^\s*(prof|drs|dra|dr|ir|h|hj)\.?\s+/gi, '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9\s._-]/g, ' ')
+    .trim()
+    .replace(/\s+/g, '.')
+    .replace(/\.+/g, '.')
+    .replace(/^[._-]+|[._-]+$/g, '');
+  if (baseName.length >= 3) return baseName.slice(0, 40);
+  return '';
+}
+
 interface TeachersViewProps {
   db: PortalDatabase;
-  onUpsertTeacher: (teacher: Teacher) => void;
+  onUpsertTeacher: (
+    teacher: Teacher,
+    accountInput?: TeacherAccountSyncInput
+  ) => Promise<{ ok: boolean; error?: string }> | { ok: boolean; error?: string } | void;
   onImportTeachersBatch: (incoming: Omit<Teacher, 'id'>[]) => { added: number; updated: number };
   onDeleteTeacher: (id: string) => void;
   onDeleteTeachersBatch: (ids: string[]) => void;
@@ -125,6 +232,113 @@ const TEACHER_IMPORT_HEADERS = [
   'No HP',
   'Alamat',
 ];
+
+interface TeacherFormDraft {
+  editingId: string | null;
+  nip: string;
+  name: string;
+  position: string;
+  customPositionMode: boolean;
+  selectedSubjects: string[];
+  subjectClassesMap: Record<string, string[]>;
+  customSubjectInput: string;
+  customClassInputs: Record<string, string>;
+  email: string;
+  phone: string;
+  gender: 'L' | 'P' | '';
+  employmentStatus: TeacherEmploymentStatus | '';
+  status: 'Aktif' | 'Cuti' | 'Nonaktif' | '';
+  address: string;
+  photo: string;
+  createAccount: boolean;
+  linkedAccountId: string | null;
+  accountUsername: string;
+  accountRole: AccountRole;
+  accountRoleTouched: boolean;
+}
+
+function readTeacherFormDraft(key: string): TeacherFormDraft | null {
+  try {
+    const raw = window.sessionStorage.getItem(key);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<TeacherFormDraft>;
+    if (!parsed || typeof parsed !== 'object') return null;
+    const validAccountRole: AccountRole =
+      parsed.accountRole === 'Admin' ||
+      parsed.accountRole === 'Guru Mapel' ||
+      parsed.accountRole === 'Wali Kelas' ||
+      parsed.accountRole === 'Guru BK' ||
+      parsed.accountRole === 'Kepala Sekolah'
+        ? parsed.accountRole
+        : 'Guru Mapel';
+    return {
+      editingId: typeof parsed.editingId === 'string' ? parsed.editingId : null,
+      nip: typeof parsed.nip === 'string' ? parsed.nip : '',
+      name: typeof parsed.name === 'string' ? parsed.name : '',
+      position: typeof parsed.position === 'string' ? parsed.position : '',
+      customPositionMode: Boolean(parsed.customPositionMode),
+      selectedSubjects: Array.isArray(parsed.selectedSubjects)
+        ? parsed.selectedSubjects.filter((s): s is string => typeof s === 'string')
+        : [],
+      subjectClassesMap:
+        parsed.subjectClassesMap && typeof parsed.subjectClassesMap === 'object'
+          ? parsed.subjectClassesMap
+          : {},
+      customSubjectInput: typeof parsed.customSubjectInput === 'string' ? parsed.customSubjectInput : '',
+      customClassInputs:
+        parsed.customClassInputs && typeof parsed.customClassInputs === 'object'
+          ? parsed.customClassInputs
+          : {},
+      email: typeof parsed.email === 'string' ? parsed.email : '',
+      phone: typeof parsed.phone === 'string' ? parsed.phone : '',
+      gender: parsed.gender === 'L' || parsed.gender === 'P' ? parsed.gender : '',
+      employmentStatus:
+        parsed.employmentStatus === 'PNS' ||
+        parsed.employmentStatus === 'PPPK' ||
+        parsed.employmentStatus === 'Tetap Yayasan' ||
+        parsed.employmentStatus === 'Honorer'
+          ? parsed.employmentStatus
+          : '',
+      status:
+        parsed.status === 'Aktif' || parsed.status === 'Cuti' || parsed.status === 'Nonaktif'
+          ? parsed.status
+          : '',
+      address: typeof parsed.address === 'string' ? parsed.address : '',
+      photo: typeof parsed.photo === 'string' ? parsed.photo : '',
+      createAccount: typeof parsed.createAccount === 'boolean' ? parsed.createAccount : true,
+      linkedAccountId: typeof parsed.linkedAccountId === 'string' ? parsed.linkedAccountId : null,
+      accountUsername: typeof parsed.accountUsername === 'string' ? parsed.accountUsername : '',
+      accountRole: validAccountRole,
+      accountRoleTouched: Boolean(parsed.accountRoleTouched),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function writeTeacherFormDraft(key: string, draft: TeacherFormDraft) {
+  try {
+    window.sessionStorage.setItem(key, JSON.stringify(draft));
+  } catch {
+    try {
+      const compact: TeacherFormDraft = {
+        ...draft,
+        photo: draft.photo.startsWith('data:') ? '' : draft.photo,
+      };
+      window.sessionStorage.setItem(key, JSON.stringify(compact));
+    } catch {
+      // ignore storage quota errors
+    }
+  }
+}
+
+function clearTeacherFormDraft(key: string) {
+  try {
+    window.sessionStorage.removeItem(key);
+  } catch {
+    // ignore storage errors
+  }
+}
 
 export function TeachersView({
   db,
@@ -236,6 +450,14 @@ export function TeachersView({
   const [status, setStatus] = useState<'Aktif' | 'Cuti' | 'Nonaktif' | ''>('');
   const [address, setAddress] = useState('');
   const [photo, setPhoto] = useState('');
+  const [createAccount, setCreateAccount] = useState(true);
+  const [linkedAccountId, setLinkedAccountId] = useState<string | null>(null);
+  const [accountUsername, setAccountUsername] = useState('');
+  const [accountPassword, setAccountPassword] = useState('');
+  const [showAccountPassword, setShowAccountPassword] = useState(false);
+  const [accountRole, setAccountRole] = useState<AccountRole>('Guru Mapel');
+  const [accountRoleTouched, setAccountRoleTouched] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
 
   // Import state
   const [pasteText, setPasteText] = useState('');
@@ -245,8 +467,126 @@ export function TeachersView({
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState('');
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [expandedSubjectTeacherIds, setExpandedSubjectTeacherIds] = useState<Set<string>>(
+    new Set()
+  );
   const [formModalOpen, setFormModalOpen] = useState(false);
   const [importModalOpen, setImportModalOpen] = useState(false);
+
+  const linkedAccount = useMemo(() => {
+    if (linkedAccountId) {
+      const exact = accounts.find((a) => a.id === linkedAccountId);
+      if (exact) return exact;
+    }
+    if (editingId) {
+      const currentTeacher = teachers.find((t) => t.id === editingId);
+      if (currentTeacher) {
+        return findLinkedAccountForTeacher(accounts, currentTeacher);
+      }
+    }
+    return undefined;
+  }, [accounts, linkedAccountId, editingId, teachers]);
+
+  const isProtectedBootstrapAccount = Boolean(
+    linkedAccount && normalizeEmailId(linkedAccount.email || linkedAccount.id) === DEFAULT_ADMIN_EMAIL
+  );
+
+  const draftStorageKey = useMemo(
+    () =>
+      `portal_eguru_teacher_draft:${(db.session.email || 'anon').toLowerCase()}:${db.session.academicYear}:${db.session.semester}`,
+    [db.session.email, db.session.academicYear, db.session.semester]
+  );
+  const hydratedDraftKeyRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (hydratedDraftKeyRef.current === draftStorageKey) return;
+    hydratedDraftKeyRef.current = draftStorageKey;
+    if (!caps.canManageTeachers) return;
+
+    const saved = readTeacherFormDraft(draftStorageKey);
+    if (!saved) return;
+
+    setEditingId(saved.editingId);
+    setNip(saved.nip);
+    setName(saved.name);
+    setPosition(saved.position);
+    setCustomPositionMode(saved.customPositionMode);
+    setSelectedSubjects(saved.selectedSubjects);
+    setSubjectClassesMap(saved.subjectClassesMap);
+    setCustomSubjectInput(saved.customSubjectInput);
+    setCustomClassInputs(saved.customClassInputs);
+    setEmail(saved.email);
+    setPhone(saved.phone);
+    setGender(saved.gender);
+    setEmploymentStatus(saved.employmentStatus);
+    setStatus(saved.status);
+    setAddress(saved.address);
+    setPhoto(saved.photo);
+    setCreateAccount(saved.createAccount);
+    setLinkedAccountId(saved.linkedAccountId);
+    setAccountUsername(saved.accountUsername);
+    setAccountPassword('');
+    setShowAccountPassword(false);
+    setAccountRole(saved.accountRole);
+    setAccountRoleTouched(saved.accountRoleTouched);
+    setFormModalOpen(true);
+  }, [draftStorageKey, caps.canManageTeachers]);
+
+  useEffect(() => {
+    if (hydratedDraftKeyRef.current !== draftStorageKey) return;
+    if (!caps.canManageTeachers || !formModalOpen) {
+      clearTeacherFormDraft(draftStorageKey);
+      return;
+    }
+    writeTeacherFormDraft(draftStorageKey, {
+      editingId,
+      nip,
+      name,
+      position,
+      customPositionMode,
+      selectedSubjects,
+      subjectClassesMap,
+      customSubjectInput,
+      customClassInputs,
+      email,
+      phone,
+      gender,
+      employmentStatus,
+      status,
+      address,
+      photo,
+      createAccount,
+      linkedAccountId,
+      accountUsername,
+      accountRole,
+      accountRoleTouched,
+    });
+  }, [
+    draftStorageKey,
+    caps.canManageTeachers,
+    formModalOpen,
+    editingId,
+    nip,
+    name,
+    position,
+    customPositionMode,
+    selectedSubjects,
+    subjectClassesMap,
+    customSubjectInput,
+    customClassInputs,
+    email,
+    phone,
+    gender,
+    employmentStatus,
+    status,
+    address,
+    photo,
+    createAccount,
+    linkedAccountId,
+    accountUsername,
+    accountRole,
+    accountRoleTouched,
+  ]);
 
   const formSubjectOptions = useMemo(() => {
     const seen = new Set(subjectOptions.map((s) => s.toLowerCase()));
@@ -302,7 +642,7 @@ export function TeachersView({
     [formClassOptions, settings.specialClassMemberships]
   );
 
-  const resetForm = () => {
+  const resetForm = (defaultCreateAccount = true) => {
     setEditingId(null);
     setNip('');
     setName('');
@@ -323,6 +663,13 @@ export function TeachersView({
     setStatus('');
     setAddress('');
     setPhoto('');
+    setCreateAccount(defaultCreateAccount);
+    setLinkedAccountId(null);
+    setAccountUsername('');
+    setAccountPassword('');
+    setShowAccountPassword(false);
+    setAccountRole('Guru Mapel');
+    setAccountRoleTouched(false);
   };
 
   const handlePhotoUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -345,6 +692,9 @@ export function TeachersView({
     }
     setCustomPositionMode(false);
     setPosition(val);
+    if (!accountRoleTouched && !linkedAccount) {
+      setAccountRole(mapPositionToDefaultRole(val));
+    }
     if (val === 'Guru BK' && selectedSubjects.length === 0) {
       setSelectedSubjects(['Bimbingan Konseling']);
     } else if (NON_TEACHING_POSITIONS.has(val) && selectedSubjects.length === 0) {
@@ -537,7 +887,7 @@ export function TeachersView({
     [selectedSubjects]
   );
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!name.trim() || !gender || !position.trim() || !employmentStatus || !status) {
       onToast(
@@ -546,6 +896,112 @@ export function TeachersView({
       );
       return;
     }
+
+    const shouldSyncAccount = createAccount || Boolean(linkedAccount);
+    let accountPayload: TeacherAccountSyncInput | undefined;
+
+    if (shouldSyncAccount) {
+      const cleanUsername = accountUsername.trim().toLowerCase();
+      const rawEmailLower = normalizeEmailId(email);
+      const existingAccEmail = linkedAccount
+        ? normalizeEmailId(linkedAccount.email || linkedAccount.id)
+        : '';
+
+      if (!rawEmailLower && !cleanUsername && !existingAccEmail) {
+        onToast(
+          'error',
+          'Isi Username Login (atau Email) untuk membuat akun, atau hapus centang opsi buat akun.'
+        );
+        return;
+      }
+
+      if (cleanUsername && !/^[a-z0-9._-]{3,40}$/.test(cleanUsername)) {
+        onToast(
+          'error',
+          'Username harus 3–40 karakter (huruf kecil, angka, titik, garis bawah, atau tanda hubung).'
+        );
+        return;
+      }
+
+      const resolvedAccEmail =
+        existingAccEmail === DEFAULT_ADMIN_EMAIL
+          ? DEFAULT_ADMIN_EMAIL
+          : rawEmailLower ||
+            (existingAccEmail && !existingAccEmail.endsWith('@akun.portal')
+              ? existingAccEmail
+              : cleanUsername
+                ? `${cleanUsername}@akun.portal`
+                : existingAccEmail);
+
+      if (!resolvedAccEmail || !/^[^@]+@[^@]+\.[^@]+$/.test(resolvedAccEmail)) {
+        onToast('error', 'Alamat Email akun tidak valid.');
+        return;
+      }
+
+      if (accountPassword && accountPassword.length < 6) {
+        onToast('error', 'Password minimal 6 karakter.');
+        return;
+      }
+
+      if (!rawEmailLower && !linkedAccount?.hasPassword && !accountPassword) {
+        onToast(
+          'error',
+          'Password minimal 6 karakter wajib diisi jika akun dibuat tanpa Email Google.'
+        );
+        return;
+      }
+
+      if (cleanUsername && !linkedAccount?.hasPassword && !accountPassword) {
+        onToast(
+          'error',
+          'Isi password (min. 6 karakter) untuk mengaktifkan login dengan username.'
+        );
+        return;
+      }
+
+      const duplicateEmail = accounts.find(
+        (a) =>
+          normalizeEmailId(a.email || a.id) === resolvedAccEmail &&
+          a.id !== linkedAccount?.id
+      );
+      if (duplicateEmail) {
+        onToast(
+          'error',
+          `Email "${resolvedAccEmail}" sudah digunakan oleh akun lain (${duplicateEmail.name}).`
+        );
+        return;
+      }
+
+      if (cleanUsername) {
+        const duplicateUser = accounts.find(
+          (a) =>
+            (a.username || '').trim().toLowerCase() === cleanUsername &&
+            a.id !== linkedAccount?.id
+        );
+        if (duplicateUser) {
+          onToast(
+            'error',
+            `Username "${cleanUsername}" sudah digunakan oleh akun lain (${duplicateUser.name}).`
+          );
+          return;
+        }
+      }
+
+      accountPayload = {
+        enabled: true,
+        previousAccountId: linkedAccount?.id,
+        email: rawEmailLower,
+        username: cleanUsername,
+        password: accountPassword || undefined,
+        role: isProtectedBootstrapAccount ? 'Admin' : accountRole,
+        status: isProtectedBootstrapAccount
+          ? 'Aktif'
+          : status === 'Nonaktif'
+            ? 'Nonaktif'
+            : 'Aktif',
+      };
+    }
+
     const cleanPos = position.trim();
     const cleanedTeachingSubjects = teachingSelectedSubjects.map((s) => s.trim()).filter(Boolean);
     const fallbackLabel =
@@ -583,39 +1039,60 @@ export function TeachersView({
       0
     );
 
-    onUpsertTeacher({
-      id: editingId ?? `tch-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-      nip: nip.trim(),
-      name: name.trim(),
-      position: cleanPos,
-      subject: resolvedSubject,
-      subjects: finalSubjects,
-      subjectClasses: cleanedSubjectClasses,
-      email: email.trim(),
-      phone: phone.trim(),
-      gender,
-      employmentStatus,
-      status,
-      address: address.trim(),
-      photo: normalizePhotoInputUrl(photo),
-    });
+    setSubmitting(true);
+    try {
+      const result = await onUpsertTeacher(
+        {
+          id: editingId ?? `tch-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          nip: nip.trim(),
+          name: name.trim(),
+          position: cleanPos,
+          subject: resolvedSubject,
+          subjects: finalSubjects,
+          subjectClasses: cleanedSubjectClasses,
+          email: email.trim(),
+          phone: phone.trim(),
+          gender,
+          employmentStatus,
+          status,
+          address: address.trim(),
+          photo: normalizePhotoInputUrl(photo),
+        },
+        accountPayload
+      );
 
-    onToast(
-      'success',
-      editingId
-        ? totalAssignedClasses > 0
-          ? `Data guru diperbarui (${finalSubjects.length} mapel siap cetak).`
+      if (result && !result.ok) {
+        onToast('error', result.error || 'Gagal menyimpan data guru dan akun.');
+        return;
+      }
+
+      const usernameNote =
+        accountPayload?.username ? ` & akun @${accountPayload.username}` : accountPayload ? ' & akun login' : '';
+
+      onToast(
+        'success',
+        editingId
+          ? accountPayload
+            ? `Data guru${usernameNote} berhasil diperbarui & siap digunakan.`
+            : totalAssignedClasses > 0
+            ? `Data guru diperbarui (${finalSubjects.length} mapel siap cetak).`
+            : newSubjectsCount > 0
+            ? `Data guru diperbarui & ${newSubjectsCount} mapel disinkronkan ke Master Mapel.`
+            : 'Data guru berhasil diperbarui & tersinkronisasi.'
+          : accountPayload
+          ? `Data guru baru${usernameNote} berhasil ditambahkan & siap login.`
+          : totalAssignedClasses > 0
+          ? `Data guru ditambahkan (${finalSubjects.length} mapel & kelas diajar siap cetak).`
           : newSubjectsCount > 0
-          ? `Data guru diperbarui & ${newSubjectsCount} mapel disinkronkan ke Master Mapel.`
-          : 'Data guru berhasil diperbarui & tersinkronisasi.'
-        : totalAssignedClasses > 0
-        ? `Data guru ditambahkan (${finalSubjects.length} mapel & kelas diajar siap cetak).`
-        : newSubjectsCount > 0
-        ? `Data guru ditambahkan & ${newSubjectsCount} mapel disinkronkan ke Master Mapel.`
-        : 'Data guru baru berhasil ditambahkan.'
-    );
-    resetForm();
-    setFormModalOpen(false);
+          ? `Data guru ditambahkan & ${newSubjectsCount} mapel disinkronkan ke Master Mapel.`
+          : 'Data guru baru berhasil ditambahkan.'
+      );
+      clearTeacherFormDraft(draftStorageKey);
+      resetForm();
+      setFormModalOpen(false);
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   const handleEdit = (t: Teacher) => {
@@ -652,6 +1129,15 @@ export function TeachersView({
     setStatus(t.status);
     setAddress(t.address);
     setPhoto(t.photo);
+
+    const matchedAcc = findLinkedAccountForTeacher(accounts, t);
+    setLinkedAccountId(matchedAcc?.id ?? null);
+    setCreateAccount(Boolean(matchedAcc));
+    setAccountUsername(matchedAcc?.username || '');
+    setAccountPassword('');
+    setShowAccountPassword(false);
+    setAccountRole(matchedAcc?.role || mapPositionToDefaultRole(t.position || ''));
+    setAccountRoleTouched(Boolean(matchedAcc));
     setFormModalOpen(true);
   };
 
@@ -947,59 +1433,61 @@ export function TeachersView({
         </div>
       )}
 
-      {/* Compact Header Action Bar */}
-      <section className="bg-white border border-slate-200 rounded-xl px-5 py-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
-        <div className="flex items-center gap-2.5">
-          <UserCheck className="w-5 h-5 text-indigo-600 shrink-0" />
-          <div>
-            <h2 className="text-base font-bold text-slate-900">
-              Manajemen Data Guru ({teachers.length})
-            </h2>
-            <p className="text-xs text-slate-500 mt-0.5">
-              Direktori pendidik, wali kelas, dan guru BK untuk referensi jadwal serta data siswa
-            </p>
-          </div>
-        </div>
-        {caps.canManageTeachers && (
-          <div className="flex flex-wrap items-center gap-2">
-            {onSyncFromAccounts &&
-              (accounts.length > 0 || db.schedules.length > 0 || teachers.length > 0) && (
-                <button
-                  type="button"
-                  onClick={handleSyncFromAccounts}
-                  className="px-3.5 py-2 rounded-lg border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 text-xs sm:text-sm font-semibold transition-colors inline-flex items-center gap-1.5 whitespace-nowrap"
-                  title="Sinkronkan Data Guru dengan Manajemen Akun, Jadwal Mengajar, Master Mapel, dan Master Kelas"
-                >
-                  <RefreshCw className="w-4 h-4" />
-                  <span>Sinkronkan Data Guru</span>
-                </button>
-              )}
+      {/* Horizontal Sub-Menu & Action Bar */}
+      <nav
+        aria-label="Sub-menu Manajemen Data Guru"
+        className="bg-white border border-slate-200 rounded-xl p-1.5 flex flex-col sm:flex-row sm:flex-wrap sm:items-center sm:justify-between gap-2"
+      >
+        <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5 sm:pb-0">
+          <span className="px-3.5 py-2 min-h-[44px] sm:min-h-0 rounded-lg bg-indigo-600 text-white shadow-xs text-xs sm:text-sm font-semibold inline-flex items-center gap-2 whitespace-nowrap shrink-0">
+            <UserCheck className="w-4 h-4 shrink-0" />
+            <span>Daftar Guru Terdaftar</span>
+            <span className="px-1.5 py-0.5 rounded bg-white/20 text-white text-[11px] font-bold tabular-nums">
+              {teachers.length}
+            </span>
+          </span>
+          {caps.canManageTeachers &&
+            onSyncFromAccounts &&
+            (accounts.length > 0 || db.schedules.length > 0 || teachers.length > 0) && (
+              <button
+                type="button"
+                onClick={handleSyncFromAccounts}
+                className="app-pressable px-3.5 py-2 min-h-[44px] sm:min-h-0 rounded-lg text-slate-700 hover:bg-slate-100 text-xs sm:text-sm font-semibold transition-colors inline-flex items-center gap-2 whitespace-nowrap shrink-0"
+                title="Sinkronkan Data Guru dengan Manajemen Akun, Jadwal Mengajar, Master Mapel, dan Master Kelas"
+              >
+                <RefreshCw className="w-4 h-4 text-emerald-600 shrink-0" />
+                <span>Sinkronkan Data Guru</span>
+              </button>
+            )}
+          {caps.canManageTeachers && (
             <button
               type="button"
               onClick={() => setImportModalOpen(true)}
-              className="px-3.5 py-2 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs sm:text-sm font-semibold transition-colors inline-flex items-center gap-1.5 whitespace-nowrap"
+              className="app-pressable px-3.5 py-2 min-h-[44px] sm:min-h-0 rounded-lg text-slate-700 hover:bg-slate-100 text-xs sm:text-sm font-semibold transition-colors inline-flex items-center gap-2 whitespace-nowrap shrink-0"
             >
-              <Upload className="w-4 h-4 text-indigo-600" />
+              <Upload className="w-4 h-4 text-indigo-600 shrink-0" />
               <span>Impor Massal Data Guru</span>
             </button>
-            <button
-              type="button"
-              onClick={() => {
-                resetForm();
-                setFormModalOpen(true);
-              }}
-              className="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs sm:text-sm font-semibold transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shadow-xs"
-            >
-              <Plus className="w-4 h-4" />
-              <span>Tambah Data Guru</span>
-            </button>
-          </div>
+          )}
+        </div>
+        {caps.canManageTeachers && (
+          <button
+            type="button"
+            onClick={() => {
+              resetForm(true);
+              setFormModalOpen(true);
+            }}
+            className="app-pressable w-full sm:w-auto px-3.5 py-2 min-h-[44px] sm:min-h-0 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs sm:text-sm font-semibold transition-colors inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 shadow-xs"
+          >
+            <Plus className="w-4 h-4 shrink-0" />
+            <span>Tambah Data Guru</span>
+          </button>
         )}
-      </section>
+      </nav>
 
       {/* Tabel Data Guru */}
       <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
-        <div className="px-5 py-4 border-b border-slate-200 space-y-3">
+        <div className="px-4 sm:px-5 py-4 border-b border-slate-200 space-y-3">
           <div className="flex flex-col sm:flex-row sm:items-end sm:justify-between gap-3">
             <div>
               <h2 className="text-base font-bold text-slate-900">
@@ -1010,8 +1498,8 @@ export function TeachersView({
               </p>
             </div>
 
-            <div className="flex flex-wrap items-end gap-2.5">
-              <div>
+            <div className="grid grid-cols-1 min-[430px]:grid-cols-2 sm:flex sm:flex-wrap items-end gap-2.5 w-full sm:w-auto">
+              <div className="w-full sm:w-auto">
                 <label htmlFor="tch-filter-status" className="block text-[11px] font-semibold text-slate-600 mb-1">
                   Status Guru
                 </label>
@@ -1020,7 +1508,7 @@ export function TeachersView({
                   value={statusFilter}
                   onChange={(e) => setStatusFilter(e.target.value)}
                   aria-label="Filter status guru"
-                  className="px-3 py-2 text-xs sm:text-sm border border-slate-200 rounded-lg bg-white focus:outline-none focus:border-indigo-600"
+                  className="w-full sm:w-auto px-3 py-2 text-xs sm:text-sm border border-slate-200 rounded-lg bg-white focus:outline-none focus:border-indigo-600"
                 >
                   <option value="">--Pilih Status--</option>
                   <option value="ALL">Semua Status</option>
@@ -1030,7 +1518,7 @@ export function TeachersView({
                 </select>
               </div>
 
-              <div>
+              <div className="w-full sm:w-auto">
                 <label htmlFor="tch-filter-search" className="block text-[11px] font-semibold text-slate-600 mb-1">
                   Cari Guru
                 </label>
@@ -1042,7 +1530,7 @@ export function TeachersView({
                     value={searchQuery}
                     onChange={(e) => setSearchQuery(e.target.value)}
                     placeholder="Cari nama / NIP / mapel..."
-                    className="pl-9 pr-3 py-2 text-xs sm:text-sm border border-slate-200 rounded-lg focus:outline-none focus:border-indigo-600 w-48 sm:w-56"
+                    className="pl-9 pr-3 py-2 text-xs sm:text-sm border border-slate-200 rounded-lg focus:outline-none focus:border-indigo-600 w-full sm:w-56"
                   />
                 </div>
               </div>
@@ -1114,11 +1602,217 @@ export function TeachersView({
           </div>
         </div>
 
-        <div className="overflow-x-auto max-h-[420px] table-scroll">
+        {/* Mobile Card View Daftar Guru (< 768px) */}
+        <div className="md:hidden">
+          {filteredTeachers.length === 0 ? (
+            <div className="px-4 py-10 text-center text-sm text-slate-500">
+              <p>Belum ada data guru yang sesuai filter.</p>
+              {caps.canManageTeachers &&
+                teachers.length === 0 &&
+                onSyncFromAccounts &&
+                (accounts.length > 0 || db.schedules.length > 0) && (
+                  <button
+                    type="button"
+                    onClick={handleSyncFromAccounts}
+                    className="app-pressable min-h-[44px] mt-3 px-3.5 py-2 rounded-lg border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 text-xs font-semibold inline-flex items-center gap-1.5"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" />
+                    <span>Sinkronkan Data Guru ({accounts.length} Akun)</span>
+                  </button>
+                )}
+            </div>
+          ) : (
+            <div className="divide-y divide-slate-100">
+              <div className="px-4 py-2.5 bg-slate-50 flex items-center justify-between gap-2">
+                <label className="inline-flex items-center gap-2 text-xs font-semibold text-slate-700 cursor-pointer min-h-[36px]">
+                  <input
+                    type="checkbox"
+                    checked={
+                      filteredTeachers.length > 0 &&
+                      filteredTeachers.every((t) => selectedIds.has(t.id))
+                    }
+                    onChange={toggleSelectAll}
+                    aria-label="Pilih semua guru"
+                    className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-600 w-4 h-4"
+                  />
+                  <span>Pilih semua ({filteredTeachers.length} guru)</span>
+                </label>
+              </div>
+              {filteredTeachers.map((t, idx) => {
+                const checked = selectedIds.has(t.id);
+                const subjs = getTeacherSubjects(t);
+                const isSubjExpanded = expandedSubjectTeacherIds.has(t.id);
+                const visibleSubjs = isSubjExpanded ? subjs : subjs.slice(0, 2);
+                const hiddenSubjCount = Math.max(0, subjs.length - visibleSubjs.length);
+                return (
+                  <div
+                    key={t.id}
+                    className={`p-4 space-y-2.5 transition-colors ${checked ? 'bg-indigo-50/40' : ''}`}
+                  >
+                    <div className="flex items-start justify-between gap-2.5">
+                      <div className="flex items-start gap-2.5 min-w-0">
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() => toggleSelectRow(t.id)}
+                          aria-label={`Pilih ${t.name}`}
+                          className="mt-2 rounded border-slate-300 text-indigo-600 focus:ring-indigo-600 w-4 h-4 shrink-0"
+                        />
+                        <PersonAvatar
+                          src={t.photo}
+                          fallbackSrc={getTeacherDummyPhoto(t.gender, t.position)}
+                          alt={t.name}
+                          className="w-10 h-10 rounded-full object-cover object-top border border-slate-200 bg-slate-100 shrink-0"
+                        />
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            <span className="text-sm font-bold text-slate-900 leading-snug">
+                              {idx + 1}. {t.name}
+                            </span>
+                            <span className="text-[10px] font-bold text-slate-500 bg-slate-100 px-1.5 py-0.5 rounded shrink-0">
+                              {t.gender}
+                            </span>
+                          </div>
+                          <p className="font-mono-tabular text-[11px] text-slate-500 mt-0.5">
+                            {t.nip ? `NIP. ${t.nip}` : 'NIP. -'}
+                          </p>
+                          <p className="text-xs text-slate-700 font-medium mt-0.5">
+                            {t.position || '-'} · {t.employmentStatus}
+                          </p>
+                        </div>
+                      </div>
+                      <span
+                        className={`px-2 py-0.5 rounded text-[11px] font-bold shrink-0 ${
+                          t.status === 'Aktif'
+                            ? 'bg-emerald-50 text-emerald-700'
+                            : t.status === 'Cuti'
+                            ? 'bg-amber-50 text-amber-700'
+                            : 'bg-rose-50 text-rose-700'
+                        }`}
+                      >
+                        {t.status}
+                      </span>
+                    </div>
+
+                    <div className="pl-6 space-y-1 text-xs">
+                      {subjs.length === 0 ? (
+                        <span className="text-slate-600">{t.subject || '-'}</span>
+                      ) : (
+                        <div className="space-y-1">
+                          {visibleSubjs.map((subj) => {
+                            const clsList = getTeacherClassesForSubject(t, subj);
+                            const compacted = compactClassList(clsList);
+                            const formattedCompact = compacted
+                              ? compacted
+                                  .split(', ')
+                                  .map((tok) => {
+                                    const matchedOrig = clsList.find(
+                                      (c) => c.trim().toLowerCase() === tok.trim().toLowerCase()
+                                    );
+                                    return matchedOrig
+                                      ? formatSpecialClassTag(
+                                          matchedOrig,
+                                          settings.specialClassMemberships
+                                        )
+                                      : tok;
+                                  })
+                                  .join(', ')
+                              : '';
+                            return (
+                              <div key={subj} className="text-[11px] leading-snug">
+                                <span className="font-semibold text-slate-800">{subj}</span>
+                                {formattedCompact && (
+                                  <span className="text-indigo-700"> · {formattedCompact}</span>
+                                )}
+                              </div>
+                            );
+                          })}
+                          {hiddenSubjCount > 0 && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setExpandedSubjectTeacherIds((prev) => {
+                                  const next = new Set(prev);
+                                  next.add(t.id);
+                                  return next;
+                                })
+                              }
+                              className="text-[11px] font-semibold text-indigo-600 hover:underline py-0.5"
+                            >
+                              +{hiddenSubjCount} mapel lainnya
+                            </button>
+                          )}
+                          {isSubjExpanded && subjs.length > 2 && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setExpandedSubjectTeacherIds((prev) => {
+                                  const next = new Set(prev);
+                                  next.delete(t.id);
+                                  return next;
+                                })
+                              }
+                              className="text-[11px] font-semibold text-slate-500 hover:underline py-0.5"
+                            >
+                              Ringkas
+                            </button>
+                          )}
+                        </div>
+                      )}
+                      {(t.email || t.phone) && (
+                        <p className="text-[11px] text-slate-500 truncate pt-0.5">
+                          {t.email || '-'} {t.phone ? `· ${t.phone}` : ''}
+                        </p>
+                      )}
+                    </div>
+
+                    {(onOpenPrintForTeacher || caps.canManageTeachers) && (
+                      <div className="flex flex-wrap items-center gap-2 pt-1">
+                        {onOpenPrintForTeacher && (
+                          <button
+                            type="button"
+                            onClick={() => onOpenPrintForTeacher(t)}
+                            className="app-pressable flex-1 min-w-[90px] min-h-[44px] px-3 py-2 rounded-lg border border-indigo-200 bg-indigo-50 text-xs font-semibold text-indigo-700 hover:bg-indigo-100 inline-flex items-center justify-center gap-1.5"
+                          >
+                            <Printer className="w-3.5 h-3.5" />
+                            <span>Cetak</span>
+                          </button>
+                        )}
+                        {caps.canManageTeachers && (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => handleEdit(t)}
+                              className="app-pressable flex-1 min-w-[85px] min-h-[44px] px-3 py-2 rounded-lg border border-slate-200 text-xs font-semibold text-slate-700 hover:bg-slate-100 inline-flex items-center justify-center gap-1.5"
+                            >
+                              <Pencil className="w-3.5 h-3.5" />
+                              <span>Edit</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleDelete(t)}
+                              className="app-pressable min-h-[44px] px-3.5 py-2 rounded-lg border border-rose-200 text-xs font-semibold text-rose-700 bg-rose-50/60 hover:bg-rose-100 inline-flex items-center justify-center gap-1.5"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                              <span>Hapus</span>
+                            </button>
+                          </>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+
+        {/* Desktop & Tablet Table View (>= 768px) */}
+        <div className="hidden md:block overflow-x-auto max-h-[460px] table-scroll">
           <table className="w-full text-left border-collapse text-sm">
             <thead className="sticky top-0 z-10 bg-slate-100 text-slate-700 text-xs font-semibold border-b border-slate-200">
               <tr>
-                <th className="px-3 py-3 w-10 text-center">
+                <th className="px-2.5 py-2.5 w-9 text-center">
                   <input
                     type="checkbox"
                     checked={
@@ -1130,23 +1824,18 @@ export function TeachersView({
                     className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-600"
                   />
                 </th>
-                <th className="px-3 py-3 w-10 text-center">No</th>
-                <th className="px-3 py-3 whitespace-nowrap">Foto</th>
-                <th className="px-3 py-3 whitespace-nowrap">NIP</th>
-                <th className="px-3 py-3 min-w-[200px]">Nama Lengkap</th>
-                <th className="px-3 py-3 whitespace-nowrap">L/P</th>
-                <th className="px-3 py-3 whitespace-nowrap">Jabatan</th>
-                <th className="px-3 py-3 whitespace-nowrap">Mata Pelajaran</th>
-                <th className="px-3 py-3 whitespace-nowrap">Kepegawaian</th>
-                <th className="px-3 py-3 whitespace-nowrap">Status</th>
-                <th className="px-3 py-3 whitespace-nowrap">Email & No HP</th>
-                <th className="px-3 py-3 whitespace-nowrap text-right">Aksi</th>
+                <th className="px-2 py-2.5 w-9 text-center">No</th>
+                <th className="px-3 py-2.5 whitespace-nowrap">Guru &amp; NIP</th>
+                <th className="px-3 py-2.5 whitespace-nowrap">Jabatan &amp; Status</th>
+                <th className="px-3 py-2.5 whitespace-nowrap">Mata Pelajaran</th>
+                <th className="px-3 py-2.5 whitespace-nowrap">Kontak</th>
+                <th className="px-3 py-2.5 whitespace-nowrap text-right">Aksi</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100 text-slate-700">
               {filteredTeachers.length === 0 ? (
                 <tr>
-                  <td colSpan={12} className="px-4 py-10 text-center text-sm text-slate-500">
+                  <td colSpan={7} className="px-4 py-10 text-center text-sm text-slate-500">
                     <p>Belum ada data guru yang sesuai filter.</p>
                     {caps.canManageTeachers &&
                       teachers.length === 0 &&
@@ -1166,12 +1855,20 @@ export function TeachersView({
               ) : (
                 filteredTeachers.map((t, idx) => {
                   const checked = selectedIds.has(t.id);
+                  const subjs = getTeacherSubjects(t);
+                  const isSubjExpanded = expandedSubjectTeacherIds.has(t.id);
+                  const visibleSubjs = isSubjExpanded ? subjs : subjs.slice(0, 2);
+                  const hiddenSubjCount = Math.max(0, subjs.length - visibleSubjs.length);
+                  const fullAssignmentTooltip = formatTeacherAssignmentsSummary(
+                    t,
+                    settings.specialClassMemberships
+                  );
                   return (
                     <tr
                       key={t.id}
                       className={`hover:bg-slate-50/80 transition-colors ${checked ? 'bg-indigo-50/40' : ''}`}
                     >
-                      <td className="px-3 py-2.5 text-center">
+                      <td className="px-2.5 py-2 text-center align-top pt-2.5">
                         <input
                           type="checkbox"
                           checked={checked}
@@ -1180,85 +1877,153 @@ export function TeachersView({
                           className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-600"
                         />
                       </td>
-                      <td className="px-3 py-2.5 text-center text-xs text-slate-500 tabular-nums">
+                      <td className="px-2 py-2 text-center text-xs text-slate-500 tabular-nums align-top pt-2.5">
                         {idx + 1}
                       </td>
-                      <td className="px-3 py-2.5">
-                        <PersonAvatar
-                          src={t.photo}
-                          fallbackSrc={getTeacherDummyPhoto(t.gender, t.position)}
-                          alt={t.name}
-                          className="w-8 h-8 rounded-full object-cover object-top border border-slate-200 bg-slate-100"
-                        />
-                      </td>
-                      <td className="px-3 py-2.5 font-mono-tabular text-xs text-slate-600 whitespace-nowrap">
-                        {t.nip || '-'}
-                      </td>
-                      <td className="px-3 py-2.5 font-medium text-slate-900 whitespace-nowrap">
-                        {t.name}
-                      </td>
-                      <td className="px-3 py-2.5 text-xs font-semibold">{t.gender}</td>
-                      <td className="px-3 py-2.5 text-xs whitespace-nowrap">{t.position}</td>
-                      <td className="px-3 py-2.5 text-xs min-w-[190px]">
-                        {(() => {
-                          const subjs = getTeacherSubjects(t);
-                          if (subjs.length === 0) {
-                            return <span className="text-slate-600">{t.subject || '-'}</span>;
-                          }
-                          return (
-                            <div className="space-y-1">
-                              {subjs.map((subj) => {
-                                const clsList = getTeacherClassesForSubject(t, subj);
-                                return (
-                                  <div key={subj} className="flex flex-wrap items-center gap-1">
-                                    <span className="font-semibold text-slate-800">{subj}</span>
-                                    {clsList.length > 0 && (
-                                      <span className="text-[11px] text-indigo-700 bg-indigo-50 border border-indigo-200 rounded px-1.5 py-0.5">
-                                        {clsList
-                                          .map((cls) =>
-                                            isSpecialClass(cls, settings.specialClassMemberships)
-                                              ? `${cls} (Khusus)`
-                                              : cls
-                                          )
-                                          .join(', ')}
-                                      </span>
-                                    )}
-                                  </div>
-                                );
-                              })}
+                      <td className="px-3 py-2 align-top">
+                        <div className="flex items-center gap-2.5 min-w-[180px]">
+                          <PersonAvatar
+                            src={t.photo}
+                            fallbackSrc={getTeacherDummyPhoto(t.gender, t.position)}
+                            alt={t.name}
+                            className="w-8 h-8 rounded-full object-cover object-top border border-slate-200 bg-slate-100 shrink-0"
+                          />
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-1.5">
+                              <span className="font-semibold text-slate-900 text-xs sm:text-sm truncate max-w-[190px]" title={t.name}>
+                                {t.name}
+                              </span>
+                              <span className="text-[10px] font-bold text-slate-500 bg-slate-100 px-1 rounded shrink-0">
+                                {t.gender}
+                              </span>
                             </div>
+                            <div className="font-mono-tabular text-[11px] text-slate-500">
+                              {t.nip ? `NIP. ${t.nip}` : 'NIP. -'}
+                            </div>
+                          </div>
+                        </div>
+                      </td>
+                      <td className="px-3 py-2 text-xs align-top">
+                        <div className="font-medium text-slate-800 max-w-[165px] leading-snug">
+                          {t.position || '-'}
+                        </div>
+                        <div className="mt-0.5 flex items-center gap-1.5 text-[11px]">
+                          <span className="text-slate-500">{t.employmentStatus}</span>
+                          <span className="text-slate-300">·</span>
+                          <span
+                            className={`font-semibold ${
+                              t.status === 'Aktif'
+                                ? 'text-emerald-700'
+                                : t.status === 'Cuti'
+                                ? 'text-amber-700'
+                                : 'text-rose-700'
+                            }`}
+                          >
+                            {t.status}
+                          </span>
+                        </div>
+                      </td>
+                      <td className="px-3 py-2 text-xs align-top max-w-[260px]" title={fullAssignmentTooltip}>
+                        {subjs.length === 0 ? (
+                          <span className="text-slate-600">{t.subject || '-'}</span>
+                        ) : (
+                          <div className="space-y-0.5">
+                            {visibleSubjs.map((subj) => {
+                              const clsList = getTeacherClassesForSubject(t, subj);
+                              const compacted = compactClassList(clsList);
+                              const formattedCompact = compacted
+                                ? compacted
+                                    .split(', ')
+                                    .map((tok) => {
+                                      const matchedOrig = clsList.find(
+                                        (c) => c.trim().toLowerCase() === tok.trim().toLowerCase()
+                                      );
+                                      return matchedOrig
+                                        ? formatSpecialClassTag(
+                                            matchedOrig,
+                                            settings.specialClassMemberships
+                                          )
+                                        : tok;
+                                    })
+                                    .join(', ')
+                                : '';
+                              return (
+                                <div key={subj} className="leading-snug text-[11px]">
+                                  <span className="font-semibold text-slate-800">{subj}</span>
+                                  {formattedCompact && (
+                                    <span className="text-indigo-700"> · {formattedCompact}</span>
+                                  )}
+                                </div>
+                              );
+                            })}
+                            {hiddenSubjCount > 0 && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setExpandedSubjectTeacherIds((prev) => {
+                                    const next = new Set(prev);
+                                    next.add(t.id);
+                                    return next;
+                                  })
+                                }
+                                className="text-[10px] font-semibold text-indigo-600 hover:text-indigo-800 hover:underline"
+                              >
+                                +{hiddenSubjCount} mapel lainnya
+                              </button>
+                            )}
+                            {isSubjExpanded && subjs.length > 2 && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setExpandedSubjectTeacherIds((prev) => {
+                                    const next = new Set(prev);
+                                    next.delete(t.id);
+                                    return next;
+                                  })
+                                }
+                                className="text-[10px] font-semibold text-slate-500 hover:text-slate-700 hover:underline"
+                              >
+                                Ringkas
+                              </button>
+                            )}
+                          </div>
+                        )}
+                      </td>
+                      <td className="px-3 py-2 text-xs align-top max-w-[175px]">
+                        <p className="text-slate-700 truncate" title={t.email || '-'}>
+                          {t.email || '-'}
+                        </p>
+                        <p className="text-slate-500 font-mono-tabular text-[11px] truncate">
+                          {t.phone || '-'}
+                        </p>
+                        {(() => {
+                          const rowAccount = findLinkedAccountForTeacher(accounts, t);
+                          if (!rowAccount) return null;
+                          return rowAccount.username ? (
+                            <p
+                              className="text-[11px] font-mono-tabular font-semibold text-indigo-700 truncate mt-0.5"
+                              title={`Akun aktif: @${rowAccount.username} (${rowAccount.role})`}
+                            >
+                              @{rowAccount.username}
+                            </p>
+                          ) : (
+                            <p className="text-[11px] text-emerald-700 truncate mt-0.5">
+                              Akun {rowAccount.role}
+                            </p>
                           );
                         })()}
                       </td>
-                      <td className="px-3 py-2.5 text-xs whitespace-nowrap">{t.employmentStatus}</td>
-                      <td className="px-3 py-2.5 text-xs font-semibold whitespace-nowrap">
-                        <span
-                          className={
-                            t.status === 'Aktif'
-                              ? 'text-emerald-700'
-                              : t.status === 'Cuti'
-                              ? 'text-amber-700'
-                              : 'text-rose-700'
-                          }
-                        >
-                          {t.status}
-                        </span>
-                      </td>
-                      <td className="px-3 py-2.5 text-xs whitespace-nowrap">
-                        <p className="text-slate-700">{t.email || '-'}</p>
-                        <p className="text-slate-500 font-mono-tabular">{t.phone || '-'}</p>
-                      </td>
-                      <td className="px-3 py-2.5 whitespace-nowrap text-right">
-                        <div className="inline-flex items-center gap-1.5">
+                      <td className="px-2.5 py-2 whitespace-nowrap text-right align-top">
+                        <div className="inline-flex items-center gap-1">
                           {onOpenPrintForTeacher && (
                             <button
                               type="button"
                               onClick={() => onOpenPrintForTeacher(t)}
                               title="Buka Pusat Laporan Resmi siap cetak sesuai mapel & kelas guru ini"
-                              className="px-2.5 py-1.5 rounded-md border border-indigo-200 bg-indigo-50 text-xs font-semibold text-indigo-700 hover:bg-indigo-100 inline-flex items-center gap-1"
+                              className="px-2 py-1 rounded-md border border-indigo-200 bg-indigo-50 text-[11px] font-semibold text-indigo-700 hover:bg-indigo-100 inline-flex items-center gap-1"
                             >
-                              <Printer className="w-3.5 h-3.5" />
-                              Siap Cetak
+                              <Printer className="w-3 h-3" />
+                              Cetak
                             </button>
                           )}
                           {caps.canManageTeachers && (
@@ -1266,17 +2031,19 @@ export function TeachersView({
                               <button
                                 type="button"
                                 onClick={() => handleEdit(t)}
-                                className="px-2.5 py-1.5 rounded-md border border-slate-200 text-xs font-medium text-slate-700 hover:bg-slate-100 inline-flex items-center gap-1"
+                                title="Edit data guru"
+                                className="px-2 py-1 rounded-md border border-slate-200 text-[11px] font-medium text-slate-700 hover:bg-slate-100 inline-flex items-center gap-1"
                               >
-                                <Pencil className="w-3.5 h-3.5" />
+                                <Pencil className="w-3 h-3" />
                                 Edit
                               </button>
                               <button
                                 type="button"
                                 onClick={() => handleDelete(t)}
-                                className="px-2.5 py-1.5 rounded-md border border-rose-200 text-xs font-medium text-rose-700 bg-rose-50/60 hover:bg-rose-100 inline-flex items-center gap-1"
+                                title="Hapus data guru"
+                                className="px-2 py-1 rounded-md border border-rose-200 text-[11px] font-medium text-rose-700 bg-rose-50/60 hover:bg-rose-100 inline-flex items-center gap-1"
                               >
-                                <Trash2 className="w-3.5 h-3.5" />
+                                <Trash2 className="w-3 h-3" />
                                 Hapus
                               </button>
                             </>
@@ -1295,14 +2062,15 @@ export function TeachersView({
       <FormModal
         open={formModalOpen}
         title={editingId ? 'Edit Data Guru' : 'Tambah Data Guru'}
-        subtitle="Direktori pendidik, wali kelas, dan guru BK untuk referensi jadwal serta data siswa"
+        subtitle="Direktori pendidik, penugasan mapel/kelas, serta pembuatan akun login portal"
         maxWidthClass="max-w-4xl"
         onClose={() => {
+          clearTeacherFormDraft(draftStorageKey);
           setFormModalOpen(false);
           resetForm();
         }}
       >
-        <form onSubmit={handleSubmit} className="p-5 space-y-4">
+        <form onSubmit={handleSubmit} className="p-4 sm:p-5 space-y-4">
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
             <div>
               <label htmlFor="tch-nip" className="block text-xs font-semibold text-slate-700 mb-1.5">
@@ -1360,7 +2128,13 @@ export function TeachersView({
                     id="tch-pos"
                     type="text"
                     value={position}
-                    onChange={(e) => setPosition(e.target.value)}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setPosition(val);
+                      if (!accountRoleTouched && !linkedAccount) {
+                        setAccountRole(mapPositionToDefaultRole(val));
+                      }
+                    }}
                     placeholder="Ketik jabatan lainnya..."
                     autoFocus
                     className="flex-1 min-w-0 px-3 py-2 text-sm border border-indigo-300 rounded-lg focus:outline-none focus:border-indigo-600"
@@ -1520,7 +2294,7 @@ export function TeachersView({
                         setDraggedMasterSubjIdx(null);
                         setDragOverMasterSubjIdx(null);
                       }}
-                      className={`flex items-center gap-1.5 px-2.5 py-2 rounded-lg border text-xs transition-all select-none ${
+                      className={`flex items-center gap-1.5 px-2.5 py-2 min-h-[42px] sm:min-h-0 rounded-lg border text-xs transition-all select-none ${
                         isDragging
                           ? 'opacity-45 border-indigo-400 bg-indigo-50/70'
                           : isDragTarget
@@ -1556,7 +2330,7 @@ export function TeachersView({
               </div>
             )}
 
-            <div className="pt-2 border-t border-slate-200/80 flex items-center gap-2">
+            <div className="pt-2 border-t border-slate-200/80 flex flex-col sm:flex-row sm:items-center gap-2">
               <input
                 id="tch-subj"
                 type="text"
@@ -1569,12 +2343,12 @@ export function TeachersView({
                   }
                 }}
                 placeholder="+ Ketik nama mata pelajaran baru (otomatis tersimpan ke Master Mapel)..."
-                className="flex-1 min-w-0 px-3 py-1.5 text-xs border border-slate-200 bg-white rounded-lg focus:outline-none focus:border-indigo-600"
+                className="w-full sm:flex-1 min-w-0 px-3 py-2 sm:py-1.5 text-xs border border-slate-200 bg-white rounded-lg focus:outline-none focus:border-indigo-600"
               />
               <button
                 type="button"
                 onClick={handleAddCustomSubject}
-                className="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold shrink-0 inline-flex items-center gap-1"
+                className="app-pressable min-h-[44px] sm:min-h-0 px-3 py-2 sm:py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold shrink-0 inline-flex items-center justify-center gap-1"
               >
                 <Plus className="w-3.5 h-3.5" />
                 Tambah Mapel
@@ -1728,14 +2502,14 @@ export function TeachersView({
                       </div>
 
                       {formClassOptions.length > 0 ? (
-                        <div className="grid grid-cols-3 sm:grid-cols-6 lg:grid-cols-8 gap-1.5 max-h-36 overflow-y-auto pr-0.5">
+                        <div className="grid grid-cols-2 min-[430px]:grid-cols-3 sm:grid-cols-6 lg:grid-cols-8 gap-1.5 max-h-40 overflow-y-auto pr-0.5">
                           {formClassOptions.map((cls) => {
                             const checked = selectedCls.includes(cls);
                             const special = isSpecialClass(cls, settings.specialClassMemberships);
                             return (
                               <label
                                 key={`${subj}-${cls}`}
-                                className={`flex items-center gap-1.5 px-2 py-1.5 rounded-lg border text-xs cursor-pointer transition-colors select-none ${
+                                className={`flex items-center gap-1.5 px-2 py-2 sm:py-1.5 min-h-[40px] sm:min-h-0 rounded-lg border text-xs cursor-pointer transition-colors select-none ${
                                   checked
                                     ? 'bg-indigo-50 border-indigo-400 text-indigo-900 font-semibold'
                                     : 'bg-slate-50/70 border-slate-200 text-slate-700 hover:bg-slate-100'
@@ -1763,7 +2537,7 @@ export function TeachersView({
                         </p>
                       )}
 
-                      <div className="flex items-center gap-1.5 pt-1">
+                      <div className="flex flex-col sm:flex-row sm:items-center gap-1.5 pt-1">
                         <input
                           type="text"
                           value={customClassInputs[subj] || ''}
@@ -1777,12 +2551,12 @@ export function TeachersView({
                             }
                           }}
                           placeholder={`+ Tambah kelas lain untuk ${subj} (contoh: X-A, X-B)...`}
-                          className="flex-1 min-w-0 px-2.5 py-1.5 text-xs border border-slate-200 rounded-lg focus:outline-none focus:border-indigo-600"
+                          className="w-full sm:flex-1 min-w-0 px-2.5 py-2 sm:py-1.5 text-xs border border-slate-200 rounded-lg focus:outline-none focus:border-indigo-600"
                         />
                         <button
                           type="button"
                           onClick={() => handleAddCustomClassForSubject(subj)}
-                          className="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-xs font-semibold text-slate-700 shrink-0 inline-flex items-center gap-1"
+                          className="app-pressable min-h-[44px] sm:min-h-0 px-2.5 py-2 sm:py-1.5 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-xs font-semibold text-slate-700 shrink-0 inline-flex items-center justify-center gap-1"
                         >
                           <Check className="w-3.5 h-3.5 text-indigo-600" />
                           Tambah Kelas
@@ -1861,9 +2635,9 @@ export function TeachersView({
                       ? 'Foto file lokal terunggah (tempel link Drive untuk mengganti)'
                       : 'Tempel link Google Drive / URL foto...'
                   }
-                  className="flex-1 min-w-[200px] px-3 py-2 text-xs sm:text-sm border border-slate-200 rounded-lg focus:outline-none focus:border-indigo-600"
+                  className="w-full sm:flex-1 sm:min-w-[200px] px-3 py-2 text-xs sm:text-sm border border-slate-200 rounded-lg focus:outline-none focus:border-indigo-600"
                 />
-                <label className="cursor-pointer px-3 py-2 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-xs font-semibold text-slate-700 inline-flex items-center gap-1.5 whitespace-nowrap">
+                <label className="app-pressable min-h-[44px] sm:min-h-0 cursor-pointer px-3 py-2 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-xs font-semibold text-slate-700 inline-flex items-center gap-1.5 whitespace-nowrap">
                   <ImagePlus className="w-4 h-4 text-indigo-600" />
                   <span>{photo ? 'Ganti File' : 'Unggah Foto'}</span>
                   <input type="file" accept="image/*" className="hidden" onChange={handlePhotoUpload} />
@@ -1875,7 +2649,7 @@ export function TeachersView({
                       setPhoto('');
                       onToast('info', 'Foto guru dihapus dari pratinjau.');
                     }}
-                    className="px-2.5 py-2 rounded-lg border border-rose-200 text-xs text-rose-600 hover:bg-rose-50 whitespace-nowrap"
+                    className="app-pressable min-h-[44px] sm:min-h-0 px-2.5 py-2 rounded-lg border border-rose-200 text-xs text-rose-600 hover:bg-rose-50 whitespace-nowrap"
                   >
                     Hapus
                   </button>
@@ -1889,30 +2663,191 @@ export function TeachersView({
             </p>
           </div>
 
-          <div className="flex justify-end gap-2 pt-2 border-t border-slate-100">
+          {/* Akun Login Portal (Username & Password) */}
+          <div className="rounded-xl border border-indigo-200/90 bg-indigo-50/40 p-3.5 sm:p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <label className="inline-flex items-center gap-2 cursor-pointer select-none">
+                {linkedAccount ? (
+                  <KeyRound className="w-4 h-4 text-indigo-600 shrink-0" />
+                ) : (
+                  <input
+                    type="checkbox"
+                    checked={createAccount}
+                    onChange={(e) => setCreateAccount(e.target.checked)}
+                    className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-600"
+                  />
+                )}
+                <span className="text-xs font-bold text-slate-900">
+                  {linkedAccount
+                    ? 'Akun Login Portal Terhubung (Username & Password)'
+                    : editingId
+                    ? 'Buat Akun Login Portal untuk Guru Ini'
+                    : 'Sekaligus Buat Akun Login Portal (Username & Password)'}
+                </span>
+              </label>
+
+              {linkedAccount && (
+                <span
+                  className={`text-[11px] font-semibold ${
+                    linkedAccount.hasPassword ? 'text-emerald-700' : 'text-amber-700'
+                  }`}
+                >
+                  {linkedAccount.hasPassword
+                    ? 'Password Sudah Terpasang'
+                    : 'Belum Ada Password'}
+                </span>
+              )}
+            </div>
+
+            {(createAccount || Boolean(linkedAccount)) && (
+              <div className="space-y-3 pt-1">
+                <p className="text-[11px] text-slate-600">
+                  Isi <strong>Username &amp; Password</strong> agar guru langsung dapat masuk ke portal. Jika kolom Email di atas juga diisi, guru dapat login memakai Google maupun Username &amp; Password.
+                </p>
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
+                  <div>
+                    <div className="flex items-center justify-between gap-2 mb-1.5">
+                      <label htmlFor="tch-acc-username" className="block text-xs font-semibold text-slate-700">
+                        Username Login {!email.trim() && <span className="text-rose-600">*</span>}
+                      </label>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const suggested = suggestUsernameFromTeacher(name, email);
+                          if (!suggested) {
+                            onToast('info', 'Isi Nama Lengkap atau Email terlebih dahulu untuk saran username.');
+                            return;
+                          }
+                          setAccountUsername(suggested);
+                        }}
+                        className="text-[11px] font-semibold text-indigo-600 hover:text-indigo-800 hover:underline whitespace-nowrap"
+                      >
+                        Isi Otomatis
+                      </button>
+                    </div>
+                    <div className="relative">
+                      <User className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                      <input
+                        id="tch-acc-username"
+                        type="text"
+                        autoComplete="off"
+                        value={accountUsername}
+                        onChange={(e) => setAccountUsername(e.target.value)}
+                        placeholder="contoh: budi.santoso"
+                        className="w-full pl-8 pr-3 py-2 text-sm font-mono-tabular bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-indigo-600"
+                      />
+                    </div>
+                    <p className="mt-1 text-[11px] text-slate-500">
+                      3–40 karakter huruf kecil, angka, (.), (_), atau (-).
+                    </p>
+                  </div>
+
+                  <div>
+                    <label htmlFor="tch-acc-password" className="block text-xs font-semibold text-slate-700 mb-1.5">
+                      {linkedAccount?.hasPassword ? 'Password Baru (Opsional)' : 'Password Login'}{' '}
+                      {!linkedAccount?.hasPassword && accountUsername.trim() && (
+                        <span className="text-rose-600">*</span>
+                      )}
+                    </label>
+                    <div className="relative">
+                      <Lock className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                      <input
+                        id="tch-acc-password"
+                        type={showAccountPassword ? 'text' : 'password'}
+                        autoComplete="new-password"
+                        value={accountPassword}
+                        onChange={(e) => setAccountPassword(e.target.value)}
+                        placeholder={
+                          linkedAccount?.hasPassword
+                            ? 'Kosongkan jika tetap'
+                            : 'Minimal 6 karakter'
+                        }
+                        className="w-full pl-8 pr-9 py-2 text-sm bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-indigo-600"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowAccountPassword((prev) => !prev)}
+                        aria-label={showAccountPassword ? 'Sembunyikan password' : 'Tampilkan password'}
+                        className="absolute right-1 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 p-2 rounded-md"
+                      >
+                        {showAccountPassword ? (
+                          <EyeOff className="w-4 h-4" />
+                        ) : (
+                          <Eye className="w-4 h-4" />
+                        )}
+                      </button>
+                    </div>
+                    <p className="mt-1 text-[11px] text-slate-500">
+                      Di-hash aman di server (minimal 6 karakter).
+                    </p>
+                  </div>
+
+                  <div>
+                    <label htmlFor="tch-acc-role" className="block text-xs font-semibold text-slate-700 mb-1.5">
+                      Peran / Hak Akses Akun
+                    </label>
+                    <select
+                      id="tch-acc-role"
+                      value={isProtectedBootstrapAccount ? 'Admin' : accountRole}
+                      disabled={isProtectedBootstrapAccount}
+                      onChange={(e) => {
+                        setAccountRole(e.target.value as AccountRole);
+                        setAccountRoleTouched(true);
+                      }}
+                      className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg bg-white focus:outline-none focus:border-indigo-600 disabled:bg-slate-100 disabled:text-slate-500"
+                    >
+                      {ACCOUNT_ROLE_OPTIONS.map((r) => (
+                        <option key={r} value={r}>
+                          {r}
+                        </option>
+                      ))}
+                    </select>
+                    <p className="mt-1 text-[11px] text-slate-500">
+                      {isProtectedBootstrapAccount
+                        ? 'Akun Admin utama terkunci sebagai Admin.'
+                        : 'Otomatis menyesuaikan jabatan guru.'}
+                    </p>
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+
+          <div className="flex flex-col-reverse sm:flex-row sm:justify-end gap-2 pt-2 border-t border-slate-100">
             <button
               type="button"
+              disabled={submitting}
               onClick={() => {
+                clearTeacherFormDraft(draftStorageKey);
                 resetForm();
                 setFormModalOpen(false);
               }}
-              className="px-4 py-2 rounded-lg border border-slate-200 text-sm font-medium text-slate-700 hover:bg-slate-50"
+              className="app-pressable min-h-[44px] sm:min-h-0 px-4 py-2 rounded-lg border border-slate-200 text-sm font-medium text-slate-700 hover:bg-slate-50 w-full sm:w-auto justify-center disabled:opacity-60"
             >
               Batal
             </button>
             <button
               type="button"
-              onClick={resetForm}
-              className="px-4 py-2 rounded-lg border border-slate-200 text-sm font-medium text-slate-700 hover:bg-slate-50"
+              disabled={submitting}
+              onClick={() => resetForm(!editingId)}
+              className="app-pressable min-h-[44px] sm:min-h-0 px-4 py-2 rounded-lg border border-slate-200 text-sm font-medium text-slate-700 hover:bg-slate-50 w-full sm:w-auto justify-center disabled:opacity-60"
             >
               Reset
             </button>
             <button
               type="submit"
-              className="px-5 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-semibold transition-colors inline-flex items-center gap-2"
+              disabled={submitting}
+              className="app-pressable min-h-[44px] sm:min-h-0 px-5 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-semibold transition-colors inline-flex items-center justify-center gap-2 w-full sm:w-auto disabled:opacity-60"
             >
               <UserCheck className="w-4 h-4" />
-              {editingId ? 'Simpan Perubahan' : 'Tambahkan Guru'}
+              {submitting
+                ? 'Menyimpan...'
+                : editingId
+                ? 'Simpan Perubahan'
+                : createAccount
+                ? 'Simpan Guru & Buat Akun'
+                : 'Tambahkan Guru'}
             </button>
           </div>
         </form>
@@ -1925,12 +2860,12 @@ export function TeachersView({
         maxWidthClass="max-w-2xl"
         onClose={() => setImportModalOpen(false)}
       >
-        <div className="p-5 space-y-4">
+        <div className="p-4 sm:p-5 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <button
               type="button"
               onClick={handleDownloadTemplate}
-              className="px-3.5 py-2 rounded-lg border border-slate-200 hover:bg-slate-50 text-xs font-semibold text-slate-700"
+              className="app-pressable min-h-[44px] sm:min-h-0 px-3.5 py-2 rounded-lg border border-slate-200 hover:bg-slate-50 text-xs font-semibold text-slate-700"
             >
               Unduh Template Excel (.xlsx)
             </button>
@@ -1945,7 +2880,7 @@ export function TeachersView({
               />
               <label
                 htmlFor="teacher-file-upload"
-                className="cursor-pointer px-3.5 py-2 rounded-lg border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-xs font-semibold text-indigo-700 inline-flex items-center gap-1.5"
+                className="app-pressable min-h-[44px] sm:min-h-0 cursor-pointer px-3.5 py-2 rounded-lg border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-xs font-semibold text-indigo-700 inline-flex items-center gap-1.5"
               >
                 <Upload className="w-3.5 h-3.5" />
                 Unggah File Excel / CSV
@@ -1961,18 +2896,18 @@ export function TeachersView({
             className="w-full px-3 py-2 text-xs font-mono-tabular border border-slate-200 rounded-lg focus:outline-none focus:border-indigo-600"
           />
 
-          <div className="flex justify-end gap-2 pt-2 border-t border-slate-100">
+          <div className="flex flex-col-reverse sm:flex-row sm:justify-end gap-2 pt-2 border-t border-slate-100">
             <button
               type="button"
               onClick={() => setImportModalOpen(false)}
-              className="px-4 py-2 rounded-lg border border-slate-200 text-sm font-medium text-slate-700 hover:bg-slate-50"
+              className="app-pressable min-h-[44px] sm:min-h-0 px-4 py-2 rounded-lg border border-slate-200 text-sm font-medium text-slate-700 hover:bg-slate-50 w-full sm:w-auto justify-center"
             >
               Batal
             </button>
             <button
               type="button"
               onClick={handleImportPaste}
-              className="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-semibold inline-flex items-center gap-1.5"
+              className="app-pressable min-h-[44px] sm:min-h-0 px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-semibold inline-flex items-center justify-center gap-1.5 w-full sm:w-auto"
             >
               <Plus className="w-4 h-4" />
               Proses Impor

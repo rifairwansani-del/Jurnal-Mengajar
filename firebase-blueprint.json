@@ -136,6 +136,11 @@
         "academicYear": { "type": "string" },
         "semester": { "type": "string", "enum": ["Ganjil", "Genap"] },
         "attendance": { "type": "object" },
+        "status": {
+          "type": "string",
+          "enum": ["Terlaksana", "Direncanakan"],
+          "description": "Status pelaksanaan jurnal; dokumen lama tanpa field ini diperlakukan sebagai Terlaksana."
+        },
         "createdAt": { "type": "string" }
       },
       "required": ["id", "date", "jamKe", "className", "subject", "topic", "activity", "academicYear", "semester", "attendance", "createdAt"]
@@ -159,6 +164,77 @@
       },
       "required": ["id", "className", "subject", "examType", "studentId", "note", "marker", "academicYear", "semester", "updatedAt"]
     },
+    "GradeMatrixConfig": {
+      "title": "GradeMatrixConfig",
+      "description": "Per-teacher, per-class grade matrix column configuration for a subject and academic period.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "className": { "type": "string", "maxLength": 64 },
+        "subject": { "type": "string", "maxLength": 120 },
+        "ownerEmail": { "type": "string", "format": "email", "maxLength": 160 },
+        "ownerName": { "type": "string", "maxLength": 160 },
+        "examTypes": { "type": "array", "items": { "type": "string" } },
+        "academicYear": { "type": "string", "maxLength": 32 },
+        "semester": { "type": "string", "enum": ["Ganjil", "Genap"] },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "className", "subject", "ownerEmail", "ownerName", "examTypes", "academicYear", "semester", "updatedAt"]
+    },
+    "AcademicCalendarEvent": {
+      "title": "AcademicCalendarEvent",
+      "description": "School holiday, exam schedule, meeting, or academic event per period.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "title": { "type": "string", "maxLength": 160 },
+        "startDate": { "type": "string", "maxLength": 32 },
+        "endDate": { "type": "string", "maxLength": 32 },
+        "category": { "type": "string", "enum": ["libur_nasional", "libur_sekolah", "ujian", "rapat", "kegiatan"] },
+        "isHoliday": { "type": "boolean" },
+        "academicYear": { "type": "string", "maxLength": 32 },
+        "semester": { "type": "string", "enum": ["Ganjil", "Genap"] },
+        "description": { "type": "string", "maxLength": 400 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "title", "startDate", "endDate", "category", "isHoliday", "academicYear", "semester", "description", "updatedAt"]
+    },
+    "AuditLogEntry": {
+      "title": "AuditLogEntry",
+      "description": "Append-only operational activity log recording who changed data and when.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "timestamp": { "type": "string", "maxLength": 64 },
+        "actorEmail": { "type": "string", "format": "email", "maxLength": 160 },
+        "actorName": { "type": "string", "maxLength": 160 },
+        "actorRole": { "type": "string", "enum": ["Admin", "Guru Mapel", "Wali Kelas", "Guru BK", "Kepala Sekolah"] },
+        "action": { "type": "string", "enum": ["create", "update", "delete", "import", "sync", "period_transfer", "restore", "reset"] },
+        "entityType": { "type": "string", "enum": ["journal", "schedule", "grade", "student", "teacher", "account", "settings", "calendar", "period", "database"] },
+        "entityId": { "type": "string", "maxLength": 160 },
+        "summary": { "type": "string", "maxLength": 400 },
+        "academicYear": { "type": "string", "maxLength": 32 },
+        "semester": { "type": "string", "enum": ["Ganjil", "Genap"] }
+      },
+      "required": ["id", "timestamp", "actorEmail", "actorName", "actorRole", "action", "entityType", "entityId", "summary", "academicYear", "semester"]
+    },
+    "StaffScope": {
+      "title": "StaffScope",
+      "description": "Admin-managed teaching and homeroom/counseling class assignments keyed by lowercase staff email for server-side Firestore RBAC scoping.",
+      "type": "object",
+      "properties": {
+        "email": { "type": "string", "format": "email", "maxLength": 160 },
+        "teacherName": { "type": "string", "maxLength": 160 },
+        "role": { "type": "string", "enum": ["Admin", "Guru Mapel", "Wali Kelas", "Guru BK", "Kepala Sekolah"] },
+        "allowedSubjects": { "type": "array", "items": { "type": "string" } },
+        "allowedClasses": { "type": "array", "items": { "type": "string" } },
+        "homeroomClasses": { "type": "array", "items": { "type": "string" } },
+        "counselingClasses": { "type": "array", "items": { "type": "string" } },
+        "allowedPairs": { "type": "array", "items": { "type": "string" } },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["email", "teacherName", "role", "allowedSubjects", "allowedClasses", "homeroomClasses", "counselingClasses", "updatedAt"]
+    },
     "SystemSettings": {
       "title": "SystemSettings",
       "description": "Global school configuration, kop surat, signature positioning, report print preferences, and master lists.",
@@ -166,6 +242,7 @@
       "properties": {
         "academicYear": { "type": "string" },
         "semester": { "type": "string", "enum": ["Ganjil", "Genap"] },
+        "effectiveDayMode": { "type": "string", "enum": ["5-hari", "6-hari"] },
         "signatureLocation": { "type": "string" },
         "principalTitle": { "type": "string" },
         "principalName": { "type": "string" },
@@ -188,7 +265,9 @@
         "specialClassMemberships": { "type": "object", "description": "Mapping of special class names (e.g. TKA) to enrolled student IDs across regular classes." },
         "baselineAcademicYear": { "type": "string", "maxLength": 32 },
         "baselineSemester": { "type": "string", "enum": ["Ganjil", "Genap"] },
-        "periodConfigs": { "type": "object", "description": "Per-period master classes, subjects, exam types, and special class memberships keyed by AcademicYear__Semester." }
+        "periodConfigs": { "type": "object", "description": "Per-period master classes, subjects, exam types, and special class memberships keyed by AcademicYear__Semester." },
+        "lessonPeriodSlots": { "type": "array", "items": { "type": "object" }, "description": "Master jam pelajaran sekolah (JP 1..16, waktu mulai-selesai reguler & opsional Jumat)." },
+        "lessonBreakSlots": { "type": "array", "items": { "type": "object" }, "description": "Master jam istirahat sekolah (setelah JP ke-N, label, waktu reguler & opsional Jumat)." }
       },
       "required": [
         "academicYear",
@@ -228,6 +307,10 @@
       "schema": { "$ref": "#/entities/CredentialSync" },
       "description": "Admin-only salted scrypt password verifiers mirrored across Draft and Deploy."
     },
+    "/staff_scopes/{scopeId}": {
+      "schema": { "$ref": "#/entities/StaffScope" },
+      "description": "Admin-managed teaching/homeroom/BK scope assignments keyed by lowercase email."
+    },
     "/students/{studentId}": {
       "schema": { "$ref": "#/entities/Student" },
       "description": "Student master directory."
@@ -247,6 +330,18 @@
     "/grades/{gradeId}": {
       "schema": { "$ref": "#/entities/GradeEntry" },
       "description": "Exam scores and remedial markers."
+    },
+    "/grade_matrices/{matrixId}": {
+      "schema": { "$ref": "#/entities/GradeMatrixConfig" },
+      "description": "Per-teacher, per-class customized grade matrix column definitions."
+    },
+    "/academic_events/{eventId}": {
+      "schema": { "$ref": "#/entities/AcademicCalendarEvent" },
+      "description": "Academic calendar holidays, exams, meetings, and school events."
+    },
+    "/audit_logs/{logId}": {
+      "schema": { "$ref": "#/entities/AuditLogEntry" },
+      "description": "Append-only operational activity audit trail."
     },
     "/settings/{settingId}": {
       "schema": { "$ref": "#/entities/SystemSettings" },

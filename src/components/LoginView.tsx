@@ -109,7 +109,7 @@ export function LoginView({
   };
 
   return (
-    <div className="relative min-h-screen overflow-hidden bg-gradient-to-b from-[#cbb7f3] via-[#dbd0f7] to-[#e7defa] flex items-center justify-center p-4 sm:p-8">
+    <div className="relative min-h-[100dvh] overflow-x-clip bg-gradient-to-b from-[#cbb7f3] via-[#dbd0f7] to-[#e7defa] flex items-center justify-center px-3 py-5 sm:p-8 pt-safe pb-safe">
       {/* Soft Pastel Lavender Studio Room Atmosphere */}
       <div className="pointer-events-none absolute inset-0 overflow-hidden" aria-hidden="true">
         {/* Ambient Soft Light Washes */}
@@ -185,7 +185,7 @@ export function LoginView({
             aria-hidden="true"
           />
 
-          <div className="relative bg-[#fdfbf9] rounded-[2.4rem] px-6 py-7 sm:px-8 sm:py-8 border-[3px] border-white shadow-[0_28px_60px_-14px_rgba(91,59,165,0.28),0_8px_18px_-6px_rgba(91,59,165,0.16),inset_0_-8px_16px_rgba(147,125,204,0.12),inset_0_4px_12px_rgba(255,255,255,1)]">
+          <div className="relative bg-[#fdfbf9] rounded-[2rem] sm:rounded-[2.4rem] px-5 py-6 sm:px-8 sm:py-8 border-[3px] border-white shadow-[0_28px_60px_-14px_rgba(91,59,165,0.28),0_8px_18px_-6px_rgba(91,59,165,0.16),inset_0_-8px_16px_rgba(147,125,204,0.12),inset_0_4px_12px_rgba(255,255,255,1)]">
             {/* Top 3D Squircle Emblem + Heading */}
             <div className="text-center">
               <div className="inline-flex items-center justify-center mb-3.5">
@@ -224,7 +224,7 @@ export function LoginView({
 
             <div className="mt-6 space-y-4">
               {/* Compact Tactile Academic Year & Semester Selectors */}
-              <div className="grid grid-cols-2 gap-2.5">
+              <div className="grid grid-cols-1 min-[376px]:grid-cols-2 gap-2.5">
                 <div className="flex items-center gap-2 bg-[#f6f3fc] rounded-full p-1.5 pr-3 border border-[#ebe4fa] shadow-[inset_0_2px_4px_rgba(109,84,181,0.06)]">
                   <span className="w-8 h-8 rounded-full bg-white text-[#7e58dc] shadow-xs flex items-center justify-center shrink-0">
                     <Calendar className="w-3.5 h-3.5" />
@@ -237,7 +237,7 @@ export function LoginView({
                       setAcademicYear(e.target.value);
                       setPeriodChangedByUser(true);
                     }}
-                    className="w-full bg-transparent text-xs font-semibold text-[#31255a] focus:outline-none cursor-pointer tabular-nums"
+                    className="compact-select w-full min-h-[38px] bg-transparent text-sm sm:text-xs font-semibold text-[#31255a] focus:outline-none cursor-pointer tabular-nums"
                   >
                     <option value="">Tahun Ajaran</option>
                     {yearOptions.map((yr) => (
@@ -260,7 +260,7 @@ export function LoginView({
                       setSemester(e.target.value as SemesterType | '');
                       setPeriodChangedByUser(true);
                     }}
-                    className="w-full bg-transparent text-xs font-semibold text-[#31255a] focus:outline-none cursor-pointer"
+                    className="compact-select w-full min-h-[38px] bg-transparent text-sm sm:text-xs font-semibold text-[#31255a] focus:outline-none cursor-pointer"
                   >
                     <option value="">Semester</option>
                     <option value="Ganjil">Ganjil</option>
@@ -352,7 +352,7 @@ export function LoginView({
                       type="button"
                       onClick={() => setShowPassword((prev) => !prev)}
                       aria-label={showPassword ? 'Sembunyikan password' : 'Tampilkan password'}
-                      className="absolute right-3.5 top-1/2 -translate-y-1/2 text-[#8c7fb0] hover:text-[#5c4996] p-1 rounded-full transition-colors"
+                      className="absolute right-1.5 top-1/2 -translate-y-1/2 w-10 h-10 flex items-center justify-center text-[#8c7fb0] hover:text-[#5c4996] rounded-full transition-colors"
                     >
                       {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                     </button>
@@ -361,7 +361,7 @@ export function LoginView({
                   <button
                     type="submit"
                     disabled={authLoading || signingIn}
-                    className="w-full mt-1 py-3.5 px-6 rounded-full bg-gradient-to-b from-[#a782f7] to-[#8457e6] hover:from-[#9d74f5] hover:to-[#794be0] disabled:opacity-60 disabled:cursor-not-allowed text-white text-sm font-bold tracking-wide shadow-[0_12px_24px_-6px_rgba(132,87,230,0.48),inset_0_2px_4px_rgba(255,255,255,0.42)] active:translate-y-0.5 transition-all flex items-center justify-center gap-2 whitespace-nowrap shrink-0"
+                    className="app-pressable w-full min-h-[48px] mt-1 py-3.5 px-6 rounded-full bg-gradient-to-b from-[#a782f7] to-[#8457e6] hover:from-[#9d74f5] hover:to-[#794be0] disabled:opacity-60 disabled:cursor-not-allowed text-white text-sm font-bold tracking-wide shadow-[0_12px_24px_-6px_rgba(132,87,230,0.48),inset_0_2px_4px_rgba(255,255,255,0.42)] active:translate-y-0.5 transition-all flex items-center justify-center gap-2 whitespace-nowrap shrink-0"
                   >
                     {authLoading || signingIn ? (
                       <>
@@ -387,7 +387,7 @@ export function LoginView({
                     type="button"
                     disabled={authLoading || signingIn}
                     onClick={handleGoogleClick}
-                    className="w-full py-3.5 px-6 rounded-full bg-gradient-to-b from-[#a782f7] to-[#8457e6] hover:from-[#9d74f5] hover:to-[#794be0] disabled:opacity-60 disabled:cursor-not-allowed text-white text-sm font-bold tracking-wide shadow-[0_12px_24px_-6px_rgba(132,87,230,0.48),inset_0_2px_4px_rgba(255,255,255,0.42)] active:translate-y-0.5 transition-all flex items-center justify-center gap-2 whitespace-nowrap shrink-0"
+                    className="app-pressable w-full min-h-[48px] py-3.5 px-6 rounded-full bg-gradient-to-b from-[#a782f7] to-[#8457e6] hover:from-[#9d74f5] hover:to-[#794be0] disabled:opacity-60 disabled:cursor-not-allowed text-white text-sm font-bold tracking-wide shadow-[0_12px_24px_-6px_rgba(132,87,230,0.48),inset_0_2px_4px_rgba(255,255,255,0.42)] active:translate-y-0.5 transition-all flex items-center justify-center gap-2 whitespace-nowrap shrink-0"
                   >
                     {authLoading || signingIn ? (
                       <>
@@ -414,7 +414,7 @@ export function LoginView({
                       setLoginMode('google');
                       setErrorMsg('');
                     }}
-                    className="inline-flex items-center justify-center gap-1.5 text-xs font-semibold text-[#6e52c7] hover:text-[#4f34a6] hover:underline underline-offset-4 py-1 transition-colors whitespace-nowrap shrink-0"
+                    className="inline-flex items-center justify-center gap-1.5 min-h-[44px] px-3 text-xs font-semibold text-[#6e52c7] hover:text-[#4f34a6] hover:underline underline-offset-4 py-2 transition-colors whitespace-nowrap shrink-0"
                   >
                     <ShieldCheck className="w-3.5 h-3.5" />
                     <span>Masuk menggunakan Akun Sekolah</span>
@@ -426,7 +426,7 @@ export function LoginView({
                       setLoginMode('credentials');
                       setErrorMsg('');
                     }}
-                    className="inline-flex items-center justify-center gap-1.5 text-xs font-semibold text-[#6e52c7] hover:text-[#4f34a6] hover:underline underline-offset-4 py-1 transition-colors whitespace-nowrap shrink-0"
+                    className="inline-flex items-center justify-center gap-1.5 min-h-[44px] px-3 text-xs font-semibold text-[#6e52c7] hover:text-[#4f34a6] hover:underline underline-offset-4 py-2 transition-colors whitespace-nowrap shrink-0"
                   >
                     <KeyRound className="w-3.5 h-3.5" />
                     <span>Kembali ke Username &amp; Password</span>

@@ -85,6 +85,7 @@ const ALL_REPORT_TYPES: ReportSectionId[] = [
   'attendance',
   'attendance_monthly',
   'attendance_monitoring',
+  'grades_daily',
   'grades',
   'grades_remedial',
   'grades_leger',
@@ -192,6 +193,7 @@ export function getRoleCapabilities(
           'attendance',
           'attendance_monthly',
           'attendance_monitoring',
+          'grades_daily',
           'grades',
           'grades_remedial',
           'grades_leger',
@@ -264,6 +266,7 @@ export function getRoleCapabilities(
           'attendance',
           'attendance_monthly',
           'attendance_monitoring',
+          'grades_daily',
           'grades',
           'grades_remedial',
           'charts',
@@ -347,8 +350,8 @@ export function resolveUserRoleScope(db: PortalDatabase): UserRoleScope {
 
   const periodSchedules = schedules.filter(
     (s) =>
-      s.academicYear === session.academicYear &&
-      s.semester === session.semester &&
+      s.academicYear === targetYear &&
+      s.semester === targetSem &&
       userNamesLower.has((s.teacherName || '').trim().toLowerCase())
   );
 
@@ -506,7 +509,7 @@ export function resolveUserRoleScope(db: PortalDatabase): UserRoleScope {
         return false;
       }
       if (allowedClasses !== null && !allowedClasses.includes(cls)) return false;
-      return true;
+      return teachesClassAndSubject(cls, subj) || assignedClasses.length === 0;
     }
     if (caps.isWaliKelas) {
       return homeroomClasses.includes(cls);
@@ -539,14 +542,19 @@ export function resolveUserRoleScope(db: PortalDatabase): UserRoleScope {
   const isOwnSchedule = (sch: TeachingSchedule): boolean => {
     if (caps.isAdmin || caps.isPrincipal) return true;
     if (caps.isGuruMapel) {
-      if (userNamesLower.has((sch.teacherName || '').trim().toLowerCase())) return true;
-      if (
-        assignedSubjects.some((s) => s.toLowerCase() === sch.subject.trim().toLowerCase()) &&
-        (assignedClasses.length === 0 || assignedClasses.includes(sch.className))
-      ) {
-        return true;
-      }
-      return false;
+      if (assignedSubjects.length === 0) return false;
+      const subjLower = sch.subject.trim().toLowerCase();
+      const clsClean = sch.className.trim();
+      const schTeacherLower = (sch.teacherName || '').trim().toLowerCase();
+      const nameMatches =
+        !schTeacherLower ||
+        userNamesLower.size === 0 ||
+        userNamesLower.has(schTeacherLower);
+      if (!nameMatches) return false;
+      const inSubjects = assignedSubjects.some((s) => s.toLowerCase() === subjLower);
+      if (!inSubjects) return false;
+      if (allowedClasses !== null && !allowedClasses.includes(clsClean)) return false;
+      return teachesClassAndSubject(clsClean, sch.subject) || assignedClasses.length === 0;
     }
     if (caps.isWaliKelas) {
       return homeroomClasses.includes(sch.className);

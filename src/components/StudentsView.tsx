@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import * as XLSX from 'xlsx';
 import {
   ImagePlus,
@@ -23,7 +23,7 @@ import {
   compareClassNames,
   compareStudentsByClassAndAbsent,
   compressImageFileToDataUrl,
-  formatShortDateId,
+  formatLongDateId,
   getClassesForStudent,
   getSpecialClassMemberIds,
   getStudentDummyPhoto,
@@ -40,6 +40,33 @@ import { SpecialClassModal } from './SpecialClassModal';
 import { StudentDetailModal } from './StudentDetailModal';
 import { TableExportToolbar } from './TableExportToolbar';
 import { resolveUserRoleScope } from '../utils/rolePermissions';
+import {
+  buildFormDraftKey,
+  clearFormDraft,
+  readFormDraft,
+  writeFormDraft,
+} from '../utils/formDraftStorage';
+
+interface StudentFormDraft {
+  open: boolean;
+  editingId: string | null;
+  nis: string;
+  nisn: string;
+  name: string;
+  className: string;
+  absentNo: string;
+  birthPlace: string;
+  birthDate: string;
+  email: string;
+  photo: string;
+  address: string;
+  phone: string;
+  gender: 'L' | 'P' | '';
+  status: StudentStatus | '';
+  homeroomTeacher: string;
+  counselorTeacher: string;
+  entryYear: string;
+}
 
 interface StudentsViewProps {
   db: PortalDatabase;
@@ -173,6 +200,99 @@ export function StudentsView({
   const [specialModalOpen, setSpecialModalOpen] = useState(false);
   const [detailStudent, setDetailStudent] = useState<Student | null>(null);
 
+  const draftStorageKey = useMemo(
+    () =>
+      buildFormDraftKey(
+        'student',
+        db.session.email || db.session.accountId || db.session.userName,
+        db.session.academicYear,
+        db.session.semester
+      ),
+    [db.session.email, db.session.accountId, db.session.userName, db.session.academicYear, db.session.semester]
+  );
+
+  useEffect(() => {
+    if (!caps.canEditStudents) return;
+    const saved = readFormDraft<StudentFormDraft>(draftStorageKey);
+    if (!saved || !saved.open) return;
+    const savedEditingId = typeof saved.editingId === 'string' ? saved.editingId : null;
+    if (!caps.isAdmin && !savedEditingId) return;
+    setEditingId(savedEditingId);
+    if (typeof saved.nis === 'string') setNis(saved.nis);
+    if (typeof saved.nisn === 'string') setNisn(saved.nisn);
+    if (typeof saved.name === 'string') setName(saved.name);
+    if (typeof saved.className === 'string') setClassName(saved.className);
+    if (typeof saved.absentNo === 'string') setAbsentNo(saved.absentNo);
+    if (typeof saved.birthPlace === 'string') setBirthPlace(saved.birthPlace);
+    if (typeof saved.birthDate === 'string') setBirthDate(saved.birthDate);
+    if (typeof saved.email === 'string') setEmail(saved.email);
+    if (typeof saved.photo === 'string') setPhoto(saved.photo);
+    if (typeof saved.address === 'string') setAddress(saved.address);
+    if (typeof saved.phone === 'string') setPhone(saved.phone);
+    if (saved.gender === 'L' || saved.gender === 'P' || saved.gender === '') setGender(saved.gender);
+    if (
+      saved.status === 'Aktif' ||
+      saved.status === 'Pindah' ||
+      saved.status === 'Lulus' ||
+      saved.status === 'Nonaktif' ||
+      saved.status === ''
+    ) {
+      setStatus(saved.status);
+    }
+    if (typeof saved.homeroomTeacher === 'string') setHomeroomTeacher(saved.homeroomTeacher);
+    if (typeof saved.counselorTeacher === 'string') setCounselorTeacher(saved.counselorTeacher);
+    if (typeof saved.entryYear === 'string') setEntryYear(saved.entryYear);
+    setFormModalOpen(true);
+  }, [draftStorageKey, caps.canEditStudents, caps.isAdmin]);
+
+  useEffect(() => {
+    if (!formModalOpen) return;
+    writeFormDraft<StudentFormDraft>(
+      draftStorageKey,
+      {
+        open: true,
+        editingId,
+        nis,
+        nisn,
+        name,
+        className,
+        absentNo,
+        birthPlace,
+        birthDate,
+        email,
+        photo,
+        address,
+        phone,
+        gender,
+        status,
+        homeroomTeacher,
+        counselorTeacher,
+        entryYear,
+      },
+      (d) => ({ ...d, photo: d.photo.startsWith('data:') ? '' : d.photo })
+    );
+  }, [
+    formModalOpen,
+    draftStorageKey,
+    editingId,
+    nis,
+    nisn,
+    name,
+    className,
+    absentNo,
+    birthPlace,
+    birthDate,
+    email,
+    photo,
+    address,
+    phone,
+    gender,
+    status,
+    homeroomTeacher,
+    counselorTeacher,
+    entryYear,
+  ]);
+
   const resetForm = () => {
     setEditingId(null);
     setNis('');
@@ -207,17 +327,34 @@ export function StudentsView({
 
   const handleSubmitStudent = (e: React.FormEvent) => {
     e.preventDefault();
+    if (!caps.canEditStudents) {
+      onToast('error', 'Peran Anda tidak memiliki izin mengubah data siswa.');
+      return;
+    }
+    if (!caps.isAdmin && !editingId) {
+      onToast('error', 'Hanya Admin yang dapat menambahkan siswa baru.');
+      return;
+    }
+    const existing = editingId ? students.find((s) => s.id === editingId) : undefined;
+    if (!caps.isAdmin) {
+      if (!existing || !roleScope.canEditStudentRecord(existing)) {
+        onToast('error', 'Anda tidak memiliki izin mengedit siswa di luar lingkup binaan Anda.');
+        return;
+      }
+    }
     if (!nis.trim() || !name.trim() || !className.trim() || !gender || !status) {
       onToast('error', 'NIS, Nama Lengkap, Kelas, Jenis Kelamin, dan Status wajib diisi.');
       return;
     }
 
     onUpsertStudent({
+      ...(existing?.academicYear ? { academicYear: existing.academicYear } : {}),
+      ...(existing?.semester ? { semester: existing.semester } : {}),
       id: editingId ?? `st-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-      nis: nis.trim(),
-      nisn: nisn.trim(),
+      nis: !caps.isAdmin && existing ? existing.nis : nis.trim(),
+      nisn: !caps.isAdmin && existing ? existing.nisn || '' : nisn.trim(),
       name: name.trim(),
-      className: className.trim(),
+      className: !caps.isAdmin && existing ? existing.className : className.trim(),
       absentNo: absentNo.trim(),
       birthPlace: birthPlace.trim(),
       birthDate: birthDate.trim() ? normalizeDateToISO(birthDate.trim(), birthDate.trim()) : '',
@@ -227,11 +364,14 @@ export function StudentsView({
       phone: phone.trim(),
       gender,
       status,
-      homeroomTeacher: homeroomTeacher.trim(),
-      counselorTeacher: counselorTeacher.trim(),
+      homeroomTeacher:
+        !caps.isAdmin && existing ? existing.homeroomTeacher || '' : homeroomTeacher.trim(),
+      counselorTeacher:
+        !caps.isAdmin && existing ? existing.counselorTeacher || '' : counselorTeacher.trim(),
       entryYear: entryYear.trim(),
     });
     onToast('success', editingId ? 'Data siswa berhasil diperbarui.' : 'Siswa baru berhasil ditambahkan.');
+    clearFormDraft(draftStorageKey);
     resetForm();
     setFormModalOpen(false);
   };
@@ -400,6 +540,10 @@ export function StudentsView({
   };
 
   const handleBulkDelete = () => {
+    if (!caps.canDeleteStudents) {
+      onToast('error', 'Hanya Admin yang dapat menghapus data siswa.');
+      return;
+    }
     if (selectedIds.size === 0) return;
     const count = selectedIds.size;
     onConfirm({
@@ -571,6 +715,10 @@ export function StudentsView({
   };
 
   const handleImportPaste = () => {
+    if (!caps.isAdmin) {
+      onToast('error', 'Hanya Admin yang dapat mengimpor data siswa.');
+      return;
+    }
     const lines = pasteText
       .split(/\r?\n/)
       .map((l) => l.trim())
@@ -612,6 +760,10 @@ export function StudentsView({
   };
 
   const handleImportFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    if (!caps.isAdmin) {
+      onToast('error', 'Hanya Admin yang dapat mengimpor data siswa.');
+      return;
+    }
     const file = e.target.files?.[0];
     if (!file) return;
     try {
@@ -687,62 +839,63 @@ export function StudentsView({
         </div>
       )}
 
-      {/* Compact Header Action Bar */}
-      <section className="bg-white border border-slate-200 rounded-xl px-5 py-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
-        <div className="flex items-center gap-2.5">
-          <Users className="w-5 h-5 text-indigo-600 shrink-0" />
-          <div>
-            <h2 className="text-base font-bold text-slate-900">
-              Manajemen Data Siswa ({scopedStudents.length})
-            </h2>
-            <p className="text-xs text-slate-500 mt-0.5">
-              Klik nama siswa pada tabel untuk membuka detail informasi lengkap & riwayat belajar
-            </p>
-          </div>
-        </div>
-        {caps.isAdmin && (
-          <div className="flex flex-wrap items-center gap-2">
-            {caps.canManageSpecialClasses && onUpdateSettings && (
-              <button
-                type="button"
-                onClick={() => setSpecialModalOpen(true)}
-                className="px-3.5 py-2 rounded-lg border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-xs sm:text-sm font-semibold transition-colors inline-flex items-center gap-1.5 whitespace-nowrap"
-              >
-                <Layers className="w-4 h-4" />
-                <span>
-                  Kelas Khusus (TKA)
-                  {Object.keys(settings.specialClassMemberships || {}).length > 0
-                    ? ` (${Object.keys(settings.specialClassMemberships || {}).length})`
-                    : ''}
+      {/* Horizontal Sub-Menu & Action Bar */}
+      <nav
+        aria-label="Sub-menu Manajemen Data Siswa"
+        className="bg-white border border-slate-200 rounded-xl p-1.5 flex flex-col sm:flex-row sm:flex-wrap sm:items-center sm:justify-between gap-2"
+      >
+        <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5 sm:pb-0">
+          <span className="px-3.5 py-2 min-h-[44px] sm:min-h-0 rounded-lg bg-indigo-600 text-white shadow-xs text-xs sm:text-sm font-semibold inline-flex items-center gap-2 whitespace-nowrap shrink-0">
+            <Users className="w-4 h-4 shrink-0" />
+            <span>Daftar Siswa Terdaftar</span>
+            <span className="px-1.5 py-0.5 rounded bg-white/20 text-white text-[11px] font-bold tabular-nums">
+              {scopedStudents.length}
+            </span>
+          </span>
+          {caps.isAdmin && caps.canManageSpecialClasses && onUpdateSettings && (
+            <button
+              type="button"
+              onClick={() => setSpecialModalOpen(true)}
+              className="app-pressable px-3.5 py-2 min-h-[44px] sm:min-h-0 rounded-lg text-slate-700 hover:bg-slate-100 text-xs sm:text-sm font-semibold transition-colors inline-flex items-center gap-2 whitespace-nowrap shrink-0"
+            >
+              <Layers className="w-4 h-4 text-indigo-600 shrink-0" />
+              <span>Kelas Khusus (TKA)</span>
+              {Object.keys(settings.specialClassMemberships || {}).length > 0 && (
+                <span className="px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 text-[11px] font-bold tabular-nums">
+                  {Object.keys(settings.specialClassMemberships || {}).length}
                 </span>
-              </button>
-            )}
+              )}
+            </button>
+          )}
+          {caps.isAdmin && (
             <button
               type="button"
               onClick={() => setImportModalOpen(true)}
-              className="px-3.5 py-2 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs sm:text-sm font-semibold transition-colors inline-flex items-center gap-1.5 whitespace-nowrap"
+              className="app-pressable px-3.5 py-2 min-h-[44px] sm:min-h-0 rounded-lg text-slate-700 hover:bg-slate-100 text-xs sm:text-sm font-semibold transition-colors inline-flex items-center gap-2 whitespace-nowrap shrink-0"
             >
-              <Upload className="w-4 h-4 text-indigo-600" />
-              <span>Impor Massal & Template</span>
+              <Upload className="w-4 h-4 text-indigo-600 shrink-0" />
+              <span>Impor Massal &amp; Template</span>
             </button>
-            <button
-              type="button"
-              onClick={() => {
-                resetForm();
-                setFormModalOpen(true);
-              }}
-              className="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs sm:text-sm font-semibold transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shadow-xs"
-            >
-              <UserPlus className="w-4 h-4" />
-              <span>Tambah Siswa Baru</span>
-            </button>
-          </div>
+          )}
+        </div>
+        {caps.isAdmin && (
+          <button
+            type="button"
+            onClick={() => {
+              resetForm();
+              setFormModalOpen(true);
+            }}
+            className="app-pressable w-full sm:w-auto px-3.5 py-2 min-h-[44px] sm:min-h-0 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs sm:text-sm font-semibold transition-colors inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 shadow-xs"
+          >
+            <UserPlus className="w-4 h-4 shrink-0" />
+            <span>Tambah Siswa Baru</span>
+          </button>
         )}
-      </section>
+      </nav>
 
       {/* Tabel Data Siswa Lengkap (max-h-[420px], sticky header) */}
       <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
-        <div className="px-5 py-4 border-b border-slate-200 space-y-3">
+        <div className="px-4 sm:px-5 py-4 border-b border-slate-200 space-y-3">
           <div className="flex flex-col lg:flex-row lg:items-end lg:justify-between gap-3">
             <div>
               <h2 className="text-base font-bold text-slate-900">
@@ -753,8 +906,8 @@ export function StudentsView({
               </p>
             </div>
 
-            <div className="flex flex-wrap items-end gap-2.5">
-              <div>
+            <div className="grid grid-cols-1 min-[430px]:grid-cols-2 sm:flex sm:flex-wrap items-end gap-2.5 w-full lg:w-auto">
+              <div className="w-full sm:w-auto">
                 <label htmlFor="stu-filter-class" className="block text-[11px] font-semibold text-slate-600 mb-1">
                   Kelas
                 </label>
@@ -763,7 +916,7 @@ export function StudentsView({
                   value={classFilter}
                   onChange={(e) => setClassFilter(e.target.value)}
                   aria-label="Filter data siswa menurut kelas"
-                  className="px-3 py-2 text-xs sm:text-sm border border-slate-200 rounded-lg bg-white focus:outline-none focus:border-indigo-600"
+                  className="w-full sm:w-auto px-3 py-2 text-xs sm:text-sm border border-slate-200 rounded-lg bg-white focus:outline-none focus:border-indigo-600"
                 >
                   <option value="">--Pilih Kelas--</option>
                   <option value="ALL">Semua Kelas</option>
@@ -781,7 +934,7 @@ export function StudentsView({
                 </select>
               </div>
 
-              <div>
+              <div className="w-full sm:w-auto">
                 <label htmlFor="stu-filter-status" className="block text-[11px] font-semibold text-slate-600 mb-1">
                   Status Siswa
                 </label>
@@ -790,7 +943,7 @@ export function StudentsView({
                   value={statusFilter}
                   onChange={(e) => setStatusFilter(e.target.value)}
                   aria-label="Filter status siswa"
-                  className="px-3 py-2 text-xs sm:text-sm border border-slate-200 rounded-lg bg-white focus:outline-none focus:border-indigo-600"
+                  className="w-full sm:w-auto px-3 py-2 text-xs sm:text-sm border border-slate-200 rounded-lg bg-white focus:outline-none focus:border-indigo-600"
                 >
                   <option value="">--Pilih Status--</option>
                   <option value="ALL">Semua Status</option>
@@ -802,7 +955,7 @@ export function StudentsView({
                 </select>
               </div>
 
-              <div>
+              <div className="min-[430px]:col-span-2 sm:col-span-1 w-full sm:w-auto">
                 <label htmlFor="stu-filter-search" className="block text-[11px] font-semibold text-slate-600 mb-1">
                   Cari Siswa
                 </label>
@@ -814,7 +967,7 @@ export function StudentsView({
                     value={searchQuery}
                     onChange={(e) => setSearchQuery(e.target.value)}
                     placeholder="Cari NIS / NISN / Nama..."
-                    className="pl-9 pr-3 py-2 text-xs sm:text-sm border border-slate-200 rounded-lg focus:outline-none focus:border-indigo-600 w-48 sm:w-56"
+                    className="pl-9 pr-3 py-2 text-xs sm:text-sm border border-slate-200 rounded-lg focus:outline-none focus:border-indigo-600 w-full sm:w-56"
                   />
                 </div>
               </div>
@@ -878,7 +1031,145 @@ export function StudentsView({
           </div>
         </div>
 
-        <div className="overflow-x-auto max-h-[420px] table-scroll">
+        {/* Mobile Card View Daftar Siswa (< 768px) */}
+        <div className="md:hidden">
+          {filteredStudents.length === 0 ? (
+            <div className="px-4 py-10 text-center text-sm text-slate-500">
+              Belum ada data siswa yang sesuai filter. Tambahkan siswa baru atau impor dari Excel.
+            </div>
+          ) : (
+            <div className="divide-y divide-slate-100">
+              <div className="px-4 py-2.5 bg-slate-50 flex items-center justify-between gap-2">
+                <label className="inline-flex items-center gap-2 text-xs font-semibold text-slate-700 cursor-pointer min-h-[36px]">
+                  <input
+                    type="checkbox"
+                    checked={
+                      filteredStudents.length > 0 &&
+                      filteredStudents.every((s) => selectedIds.has(s.id))
+                    }
+                    onChange={toggleSelectAll}
+                    aria-label="Pilih semua siswa"
+                    className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-600 w-4 h-4"
+                  />
+                  <span>Pilih semua ({filteredStudents.length} siswa)</span>
+                </label>
+              </div>
+              {filteredStudents.map((st, idx) => {
+                const checked = selectedIds.has(st.id);
+                const specialClasses = getClassesForStudent(st, settings.specialClassMemberships).filter(
+                  (c) => c !== st.className
+                );
+                const canEdit = caps.canEditStudents && roleScope.canEditStudentRecord(st);
+                return (
+                  <div
+                    key={st.id}
+                    className={`p-4 space-y-2.5 transition-colors ${checked ? 'bg-indigo-50/40' : ''}`}
+                  >
+                    <div className="flex items-start justify-between gap-2.5">
+                      <div className="flex items-start gap-2.5 min-w-0">
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() => toggleSelectRow(st.id)}
+                          aria-label={`Pilih ${st.name}`}
+                          className="mt-2 rounded border-slate-300 text-indigo-600 focus:ring-indigo-600 w-4 h-4 shrink-0"
+                        />
+                        <PersonAvatar
+                          src={st.photo}
+                          fallbackSrc={getStudentDummyPhoto(st.gender)}
+                          alt={st.name}
+                          className="w-10 h-10 rounded-full object-cover object-top border border-slate-200 bg-slate-100 shrink-0"
+                        />
+                        <div className="min-w-0">
+                          <button
+                            type="button"
+                            onClick={() => setDetailStudent(st)}
+                            className="text-left text-sm font-bold text-slate-900 hover:text-indigo-600 hover:underline leading-snug"
+                          >
+                            {idx + 1}. {st.name}
+                          </button>
+                          <p className="text-[11px] font-mono-tabular text-slate-500 mt-0.5">
+                            NIS: {st.nis}{st.nisn ? ` · NISN: ${st.nisn}` : ''}
+                          </p>
+                          <div className="flex flex-wrap items-center gap-1.5 mt-1.5">
+                            <span className="px-2 py-0.5 rounded bg-indigo-50 text-indigo-700 text-[11px] font-bold">
+                              {st.className}
+                            </span>
+                            {specialClasses.map((sp) => (
+                              <span
+                                key={sp}
+                                className="px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-800 text-[10px] font-semibold"
+                              >
+                                + {sp}
+                              </span>
+                            ))}
+                            <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 text-[10px] font-semibold">
+                              {st.gender} · Absen {st.absentNo || '-'}
+                            </span>
+                          </div>
+                        </div>
+                      </div>
+
+                      <span
+                        className={`px-2 py-0.5 rounded text-[11px] font-bold shrink-0 ${
+                          (st.status || 'Aktif') === 'Aktif'
+                            ? 'bg-emerald-50 text-emerald-700'
+                            : st.status === 'Lulus'
+                            ? 'bg-indigo-50 text-indigo-700'
+                            : st.status === 'Pindah'
+                            ? 'bg-amber-50 text-amber-700'
+                            : 'bg-rose-50 text-rose-700'
+                        }`}
+                      >
+                        {st.status || 'Aktif'}
+                      </span>
+                    </div>
+
+                    <div className="text-[11px] text-slate-500 pl-6 space-y-0.5">
+                      {(st.homeroomTeacher || st.counselorTeacher) && (
+                        <p className="truncate">
+                          Wali: <strong className="text-slate-700">{st.homeroomTeacher || '-'}</strong>
+                          {st.counselorTeacher ? ` · BK: ${st.counselorTeacher}` : ''}
+                        </p>
+                      )}
+                      {st.phone && (
+                        <p className="font-mono-tabular truncate">HP: {st.phone}</p>
+                      )}
+                    </div>
+
+                    {(canEdit || caps.canDeleteStudents) && (
+                      <div className="flex flex-wrap items-center gap-2 pt-1">
+                        {canEdit && (
+                          <button
+                            type="button"
+                            onClick={() => handleEditClick(st)}
+                            className="app-pressable flex-1 min-w-[95px] min-h-[44px] px-3 py-2 rounded-lg border border-slate-200 text-xs font-semibold text-slate-700 hover:bg-slate-100 inline-flex items-center justify-center gap-1.5"
+                          >
+                            <Pencil className="w-3.5 h-3.5" />
+                            <span>Edit</span>
+                          </button>
+                        )}
+                        {caps.canDeleteStudents && (
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteClick(st)}
+                            className="app-pressable min-h-[44px] px-3.5 py-2 rounded-lg border border-rose-200 text-xs font-semibold text-rose-700 bg-rose-50/60 hover:bg-rose-100 inline-flex items-center justify-center gap-1.5"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                            <span>Hapus</span>
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+
+        {/* Desktop & Tablet Table View (>= 768px) */}
+        <div className="hidden md:block overflow-x-auto max-h-[420px] table-scroll">
           <table className="w-full text-left border-collapse text-xs sm:text-sm">
             <thead className="sticky top-0 z-20 bg-slate-100 text-slate-700 text-xs font-semibold border-b border-slate-200">
               <tr>
@@ -985,7 +1276,7 @@ export function StudentsView({
                     </td>
                     <td className="px-3 py-2.5 text-xs whitespace-nowrap">{st.birthPlace || '-'}</td>
                     <td className="px-3 py-2.5 text-xs font-mono-tabular whitespace-nowrap">
-                      {st.birthDate ? formatShortDateId(st.birthDate) : '-'}
+                      {st.birthDate ? formatLongDateId(st.birthDate) : '-'}
                     </td>
                     <td className="px-3 py-2.5 text-xs whitespace-nowrap">{st.email || '-'}</td>
                     <td className="px-3 py-2.5 text-xs">{st.address || '-'}</td>
@@ -1058,11 +1349,12 @@ export function StudentsView({
         subtitle="Lengkapi identitas NIS, NISN, biodata kelahiran, kontak, wali kelas, guru BK, dan foto siswa"
         maxWidthClass="max-w-5xl"
         onClose={() => {
+          clearFormDraft(draftStorageKey);
           setFormModalOpen(false);
           resetForm();
         }}
       >
-        <form onSubmit={handleSubmitStudent} className="p-5 space-y-5">
+        <form onSubmit={handleSubmitStudent} className="p-4 sm:p-5 space-y-5">
           {/* Row 1: NIS, NISN, Nama, Kelas */}
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
             <div>
@@ -1087,10 +1379,11 @@ export function StudentsView({
               <input
                 id="st-nisn"
                 type="text"
+                disabled={!caps.isAdmin}
                 value={nisn}
                 onChange={(e) => setNisn(e.target.value)}
                 placeholder="0091234501"
-                className="w-full px-3 py-2 text-sm font-mono-tabular border border-slate-200 rounded-lg focus:outline-none focus:border-indigo-600"
+                className="w-full px-3 py-2 text-sm font-mono-tabular border border-slate-200 rounded-lg focus:outline-none focus:border-indigo-600 disabled:bg-slate-100 disabled:text-slate-500"
               />
             </div>
 
@@ -1333,9 +1626,9 @@ export function StudentsView({
                         ? 'Foto file lokal terunggah (tempel link Drive untuk mengganti)'
                         : 'Tempel link Google Drive / URL foto...'
                     }
-                    className="flex-1 min-w-[180px] px-3 py-2 text-xs sm:text-sm border border-slate-200 rounded-lg focus:outline-none focus:border-indigo-600"
+                    className="w-full sm:flex-1 sm:min-w-[180px] px-3 py-2 text-xs sm:text-sm border border-slate-200 rounded-lg focus:outline-none focus:border-indigo-600"
                   />
-                  <label className="cursor-pointer px-3 py-2 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-xs font-semibold text-slate-700 inline-flex items-center gap-1.5 whitespace-nowrap">
+                  <label className="app-pressable min-h-[44px] sm:min-h-0 cursor-pointer px-3 py-2 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-xs font-semibold text-slate-700 inline-flex items-center gap-1.5 whitespace-nowrap">
                     <ImagePlus className="w-4 h-4 text-indigo-600" />
                     <span>{photo ? 'Ganti File' : 'Unggah'}</span>
                     <input type="file" accept="image/*" className="hidden" onChange={handlePhotoUpload} />
@@ -1347,7 +1640,7 @@ export function StudentsView({
                         setPhoto('');
                         onToast('info', 'Foto siswa dihapus dari pratinjau.');
                       }}
-                      className="px-2.5 py-2 rounded-lg border border-rose-200 text-xs text-rose-600 hover:bg-rose-50 whitespace-nowrap"
+                      className="app-pressable min-h-[44px] sm:min-h-0 px-2.5 py-2 rounded-lg border border-rose-200 text-xs text-rose-600 hover:bg-rose-50 whitespace-nowrap"
                     >
                       Hapus
                     </button>
@@ -1362,14 +1655,15 @@ export function StudentsView({
             </div>
           </div>
 
-          <div className="flex justify-end gap-2 pt-2 border-t border-slate-100">
+          <div className="flex flex-col-reverse sm:flex-row sm:justify-end gap-2 pt-2 border-t border-slate-100">
             <button
               type="button"
               onClick={() => {
+                clearFormDraft(draftStorageKey);
                 resetForm();
                 setFormModalOpen(false);
               }}
-              className="px-4 py-2 rounded-lg border border-slate-200 text-sm font-medium text-slate-700 hover:bg-slate-50"
+              className="app-pressable min-h-[44px] sm:min-h-0 px-4 py-2 rounded-lg border border-slate-200 text-sm font-medium text-slate-700 hover:bg-slate-50 w-full sm:w-auto justify-center"
             >
               Batal
             </button>
@@ -1377,14 +1671,14 @@ export function StudentsView({
               <button
                 type="button"
                 onClick={resetForm}
-                className="px-4 py-2 rounded-lg border border-slate-200 text-sm font-medium text-slate-700 hover:bg-slate-50"
+                className="app-pressable min-h-[44px] sm:min-h-0 px-4 py-2 rounded-lg border border-slate-200 text-sm font-medium text-slate-700 hover:bg-slate-50 w-full sm:w-auto justify-center"
               >
                 Reset Form
               </button>
             )}
             <button
               type="submit"
-              className="px-5 py-2.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-semibold transition-colors inline-flex items-center gap-2"
+              className="app-pressable min-h-[44px] sm:min-h-0 px-5 py-2.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-semibold transition-colors inline-flex items-center justify-center gap-2 w-full sm:w-auto"
             >
               <UserPlus className="w-4 h-4" />
               {editingId ? 'Simpan Perubahan Siswa' : 'Tambahkan Siswa'}
@@ -1400,12 +1694,12 @@ export function StudentsView({
         maxWidthClass="max-w-2xl"
         onClose={() => setImportModalOpen(false)}
       >
-        <div className="p-5 space-y-4">
+        <div className="p-4 sm:p-5 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <button
               type="button"
               onClick={handleDownloadTemplate}
-              className="px-3.5 py-2 rounded-lg border border-slate-200 hover:bg-slate-50 text-xs font-semibold text-slate-700"
+              className="app-pressable min-h-[44px] sm:min-h-0 px-3.5 py-2 rounded-lg border border-slate-200 hover:bg-slate-50 text-xs font-semibold text-slate-700"
             >
               Unduh Template 16 Kolom (.xlsx)
             </button>
@@ -1420,7 +1714,7 @@ export function StudentsView({
               />
               <label
                 htmlFor="student-file-upload"
-                className="cursor-pointer px-3.5 py-2 rounded-lg border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-xs font-semibold text-indigo-700 inline-flex items-center gap-2 transition-colors whitespace-nowrap"
+                className="app-pressable min-h-[44px] sm:min-h-0 cursor-pointer px-3.5 py-2 rounded-lg border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-xs font-semibold text-indigo-700 inline-flex items-center gap-2 transition-colors whitespace-nowrap"
               >
                 <Upload className="w-3.5 h-3.5" />
                 Unggah File CSV / Excel
@@ -1437,18 +1731,18 @@ export function StudentsView({
             className="w-full px-3 py-2 text-xs font-mono-tabular border border-slate-200 rounded-lg focus:outline-none focus:border-indigo-600"
           />
 
-          <div className="flex justify-end gap-2 pt-2 border-t border-slate-100">
+          <div className="flex flex-col-reverse sm:flex-row sm:justify-end gap-2 pt-2 border-t border-slate-100">
             <button
               type="button"
               onClick={() => setImportModalOpen(false)}
-              className="px-4 py-2 rounded-lg border border-slate-200 text-sm font-medium text-slate-700 hover:bg-slate-50"
+              className="app-pressable min-h-[44px] sm:min-h-0 px-4 py-2 rounded-lg border border-slate-200 text-sm font-medium text-slate-700 hover:bg-slate-50 w-full sm:w-auto justify-center"
             >
               Batal
             </button>
             <button
               type="button"
               onClick={handleImportPaste}
-              className="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-semibold transition-colors inline-flex items-center gap-1.5 whitespace-nowrap"
+              className="app-pressable min-h-[44px] sm:min-h-0 px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-semibold transition-colors inline-flex items-center justify-center gap-1.5 whitespace-nowrap w-full sm:w-auto"
             >
               <Plus className="w-4 h-4" />
               Proses Impor Teks

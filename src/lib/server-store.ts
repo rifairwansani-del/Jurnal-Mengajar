@@ -63,6 +63,9 @@ export interface PortalSnapshotData {
   accounts: UserAccount[];
   journals: PortalDatabase['journals'];
   grades: PortalDatabase['grades'];
+  gradeMatrices?: PortalDatabase['gradeMatrices'];
+  academicEvents?: PortalDatabase['academicEvents'];
+  auditLogs?: PortalDatabase['auditLogs'];
   settings: PortalDatabase['settings'];
 }
 
@@ -716,12 +719,254 @@ export function getSanitizedPortalSnapshot(): SnapshotEnvelope {
   };
 }
 
+const NON_TEACHING_SUBJECT_LABELS = new Set([
+  '-',
+  'umum / non-mapel',
+  'umum/non-mapel',
+  'bimbingan dan konseling',
+  'bimbingan konseling',
+  'bk',
+  'non-mapel',
+  'non mapel',
+]);
+
+function isNonTeachingLabel(val: string): boolean {
+  const clean = (val || '').trim().toLowerCase();
+  return !clean || NON_TEACHING_SUBJECT_LABELS.has(clean);
+}
+
+function getTeacherSubjectsServer(teacher: PortalDatabase['teachers'][number]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  const push = (val: string) => {
+    const clean = (val || '').trim();
+    const lower = clean.toLowerCase();
+    if (!clean || isNonTeachingLabel(lower) || seen.has(lower)) return;
+    seen.add(lower);
+    out.push(clean);
+  };
+  if (Array.isArray(teacher.subjects)) {
+    teacher.subjects.forEach(push);
+  }
+  if (teacher.subjectClasses && typeof teacher.subjectClasses === 'object') {
+    Object.keys(teacher.subjectClasses).forEach(push);
+  }
+  if (out.length === 0 && typeof teacher.subject === 'string') {
+    teacher.subject.split(/[,;]+/).forEach(push);
+  }
+  return out;
+}
+
+function getAllTeacherClassesServer(teacher: PortalDatabase['teachers'][number]): string[] {
+  const seen = new Set<string>();
+  if (teacher.subjectClasses && typeof teacher.subjectClasses === 'object') {
+    Object.values(teacher.subjectClasses).forEach((arr) => {
+      if (!Array.isArray(arr)) return;
+      arr.forEach((c) => {
+        const clean = String(c || '').trim();
+        if (clean) seen.add(clean);
+      });
+    });
+  }
+  return Array.from(seen);
+}
+
+function getTeacherClassesForSubjectServer(
+  teacher: PortalDatabase['teachers'][number],
+  subject: string
+): string[] {
+  const map = teacher.subjectClasses;
+  if (!map || typeof map !== 'object') return [];
+  const cleanSubj = (subject || '').trim().toLowerCase();
+  const matchedKey = Object.keys(map).find((k) => k.trim().toLowerCase() === cleanSubj);
+  const rawList = matchedKey ? map[matchedKey] : undefined;
+  if (!Array.isArray(rawList)) return [];
+  return Array.from(new Set(rawList.map((c) => String(c || '').trim()).filter(Boolean)));
+}
+
+function resolveServerCallerScope(
+  refDb: PortalSnapshotData,
+  caller: {
+    accountId?: string;
+    email?: string;
+    name?: string;
+    role: AccountRole;
+  }
+) {
+  const emailLower = normalizeAccountId(caller.email || caller.accountId || '');
+  const accounts = Array.isArray(refDb.accounts) ? refDb.accounts : [];
+  const matchedAccount = accounts.find(
+    (a) =>
+      (caller.accountId && normalizeAccountId(a.id) === normalizeAccountId(caller.accountId)) ||
+      (emailLower && normalizeAccountId(a.email) === emailLower)
+  );
+
+  const teachers = Array.isArray(refDb.teachers) ? refDb.teachers : [];
+  const students = Array.isArray(refDb.students) ? refDb.students : [];
+  const schedules = Array.isArray(refDb.schedules) ? refDb.schedules : [];
+  const activeYear = (refDb.settings?.academicYear || '').trim();
+  const activeSem = refDb.settings?.semester === 'Genap' ? 'Genap' : 'Ganjil';
+
+  const nameCandidates = new Set(
+    [caller.name, matchedAccount?.name]
+      .map((n) => (n || '').trim().toLowerCase())
+      .filter(Boolean)
+  );
+  const accNipLower = (matchedAccount?.nip || '').trim().toLowerCase();
+
+  const periodTeachers = activeYear
+    ? teachers.filter(
+        (t) => !t.academicYear || (t.academicYear === activeYear && (t.semester || 'Ganjil') === activeSem)
+      )
+    : teachers;
+
+  const findTeacher = (pool: PortalDatabase['teachers']) =>
+    (emailLower ? pool.find((t) => normalizeAccountId(t.email || '') === emailLower) : undefined) ||
+    (accNipLower ? pool.find((t) => (t.nip || '').trim().toLowerCase() === accNipLower) : undefined) ||
+    (nameCandidates.size > 0
+      ? pool.find((t) => nameCandidates.has((t.name || '').trim().toLowerCase()))
+      : undefined) ||
+    null;
+
+  const matchedTeacher = findTeacher(periodTeachers) || findTeacher(teachers);
+  if (matchedTeacher?.name) {
+    nameCandidates.add(matchedTeacher.name.trim().toLowerCase());
+  }
+
+  const assignedSubjSet = new Set<string>();
+  const assignedClassSet = new Set<string>();
+  const pairSet = new Set<string>();
+
+  if (matchedTeacher) {
+    getTeacherSubjectsServer(matchedTeacher).forEach((subj) => {
+      const subjLower = subj.trim().toLowerCase();
+      if (isNonTeachingLabel(subjLower)) return;
+      assignedSubjSet.add(subjLower);
+      const clsList = getTeacherClassesForSubjectServer(matchedTeacher, subj);
+      if (clsList.length > 0) {
+        clsList.forEach((cls) => {
+          assignedClassSet.add(cls);
+          pairSet.add(`${subjLower}::${cls}`);
+        });
+      } else {
+        pairSet.add(`${subjLower}::*`);
+      }
+    });
+  }
+
+  schedules.forEach((sc) => {
+    if (
+      (!activeYear || (sc.academicYear === activeYear && sc.semester === activeSem)) &&
+      nameCandidates.has((sc.teacherName || '').trim().toLowerCase())
+    ) {
+      const subjLower = (sc.subject || '').trim().toLowerCase();
+      const cls = (sc.className || '').trim();
+      if (!isNonTeachingLabel(subjLower)) {
+        assignedSubjSet.add(subjLower);
+        if (cls) {
+          assignedClassSet.add(cls);
+          pairSet.add(`${subjLower}::${cls}`);
+        }
+      }
+    }
+  });
+
+  const homeroomClasses = new Set<string>();
+  const counselingClasses = new Set<string>();
+  const counselingStudentIds = new Set<string>();
+  students.forEach((st) => {
+    const cls = (st.className || '').trim();
+    if (nameCandidates.has((st.homeroomTeacher || '').trim().toLowerCase()) && cls) {
+      homeroomClasses.add(cls);
+    }
+    if (nameCandidates.has((st.counselorTeacher || '').trim().toLowerCase())) {
+      counselingStudentIds.add(st.id);
+      if (cls) counselingClasses.add(cls);
+    }
+  });
+  if (caller.role === 'Guru BK' && matchedTeacher) {
+    getAllTeacherClassesServer(matchedTeacher).forEach((cls) => {
+      if (cls) counselingClasses.add(cls);
+    });
+  }
+
+  const teachesPair = (cls: string, subj: string): boolean => {
+    const cleanSubj = (subj || '').trim().toLowerCase();
+    const cleanCls = (cls || '').trim();
+    if (!cleanSubj || !assignedSubjSet.has(cleanSubj)) return false;
+    return pairSet.has(`${cleanSubj}::${cleanCls}`) || pairSet.has(`${cleanSubj}::*`);
+  };
+
+  const canWriteJournal = (j: PortalDatabase['journals'][number]): boolean => {
+    const cls = (j.className || '').trim();
+    const subj = (j.subject || '').trim();
+    if (caller.role === 'Guru Mapel') {
+      return teachesPair(cls, subj) || (assignedSubjSet.has(subj.toLowerCase()) && assignedClassSet.size === 0);
+    }
+    if (caller.role === 'Wali Kelas') return homeroomClasses.has(cls);
+    if (caller.role === 'Guru BK') return counselingClasses.has(cls);
+    return false;
+  };
+
+  const canWriteGrade = (g: PortalDatabase['grades'][number]): boolean => {
+    const cls = (g.className || '').trim();
+    const subj = (g.subject || '').trim();
+    if (caller.role === 'Guru Mapel') {
+      return teachesPair(cls, subj) || (assignedSubjSet.has(subj.toLowerCase()) && assignedClassSet.size === 0);
+    }
+    if (caller.role === 'Wali Kelas') {
+      return homeroomClasses.has(cls) && teachesPair(cls, subj);
+    }
+    return false;
+  };
+
+  const isOwnSchedule = (sch: PortalDatabase['schedules'][number]): boolean => {
+    if (caller.role !== 'Guru Mapel') return false;
+    const cls = (sch.className || '').trim();
+    const subj = (sch.subject || '').trim();
+    const schTeacherLower = (sch.teacherName || '').trim().toLowerCase();
+    const nameMatches = !schTeacherLower || nameCandidates.size === 0 || nameCandidates.has(schTeacherLower);
+    if (!nameMatches) return false;
+    return teachesPair(cls, subj) || (assignedSubjSet.has(subj.toLowerCase()) && assignedClassSet.size === 0);
+  };
+
+  const canEditStudent = (st: PortalDatabase['students'][number]): boolean => {
+    const cls = (st.className || '').trim();
+    if (caller.role === 'Wali Kelas') {
+      return homeroomClasses.has(cls) || nameCandidates.has((st.homeroomTeacher || '').trim().toLowerCase());
+    }
+    if (caller.role === 'Guru BK') {
+      return (
+        counselingStudentIds.has(st.id) ||
+        counselingClasses.has(cls) ||
+        nameCandidates.has((st.counselorTeacher || '').trim().toLowerCase())
+      );
+    }
+    return false;
+  };
+
+  return { canWriteJournal, canWriteGrade, isOwnSchedule, canEditStudent };
+}
+
+function mergeScopedCollection<T>(
+  prevItems: T[],
+  incomingItems: T[],
+  inCallerScope: (item: T) => boolean
+): T[] {
+  const outsidePrev = prevItems.filter((item) => !inCallerScope(item));
+  const insideIncoming = incomingItems.filter((item) => inCallerScope(item));
+  return [...insideIncoming, ...outsidePrev];
+}
+
 export function savePortalSnapshot(
   incoming: PortalSnapshotData,
   options: {
     authType: 'google' | 'credentials';
     isAdmin: boolean;
     role?: AccountRole;
+    accountId?: string;
+    email?: string;
+    name?: string;
     markFirestoreSynced?: boolean;
   }
 ): SnapshotEnvelope {
@@ -749,35 +994,115 @@ export function savePortalSnapshot(
       ? prevDb.accounts
       : sanitizedIncomingAccounts;
 
-  const canWriteStudents =
-    options.isAdmin || callerRole === 'Wali Kelas' || callerRole === 'Guru BK';
-  const canWriteSchedules = options.isAdmin || callerRole === 'Guru Mapel';
-  const canWriteGrades =
-    options.isAdmin || callerRole === 'Guru Mapel' || callerRole === 'Wali Kelas';
+  const auditLogMap = new Map<string, PortalDatabase['auditLogs'][number]>();
+  (prevDb?.auditLogs ?? []).forEach((log) => {
+    if (log && log.id) auditLogMap.set(log.id, log);
+  });
+  (Array.isArray(incoming.auditLogs) ? incoming.auditLogs : []).forEach((log) => {
+    if (log && log.id) auditLogMap.set(log.id, log);
+  });
+  const mergedAuditLogs = Array.from(auditLogMap.values())
+    .sort((a, b) => String(b.timestamp || '').localeCompare(String(a.timestamp || '')))
+    .slice(0, 400);
+
+  const rawIncStudents = Array.isArray(incoming.students) ? incoming.students : [];
+  const rawIncTeachers = Array.isArray(incoming.teachers) ? incoming.teachers : [];
+  const rawIncSchedules = Array.isArray(incoming.schedules) ? incoming.schedules : [];
+  const rawIncJournals = Array.isArray(incoming.journals) ? incoming.journals : [];
+  const rawIncGrades = Array.isArray(incoming.grades) ? incoming.grades : [];
+  const rawIncGradeMatrices = Array.isArray(incoming.gradeMatrices) ? incoming.gradeMatrices : [];
+
+  let nextStudents = rawIncStudents;
+  let nextSchedules = rawIncSchedules;
+  let nextJournals = rawIncJournals;
+  let nextGrades = rawIncGrades;
+  let nextGradeMatrices = rawIncGradeMatrices;
+
+  if (!options.isAdmin && prevDb) {
+    const scope = resolveServerCallerScope(prevDb, {
+      accountId: options.accountId,
+      email: options.email,
+      name: options.name,
+      role: callerRole,
+    });
+
+    if (callerRole === 'Wali Kelas' || callerRole === 'Guru BK') {
+      const incStudentMap = new Map(rawIncStudents.map((s) => [s.id, s]));
+      nextStudents = (prevDb.students || []).map((prevSt) => {
+        if (!scope.canEditStudent(prevSt)) return prevSt;
+        const incSt = incStudentMap.get(prevSt.id);
+        if (!incSt) return prevSt;
+        return {
+          ...incSt,
+          id: prevSt.id,
+          nis: prevSt.nis,
+          nisn: prevSt.nisn,
+          className: prevSt.className,
+          homeroomTeacher: prevSt.homeroomTeacher,
+          counselorTeacher: prevSt.counselorTeacher,
+          academicYear: prevSt.academicYear,
+          semester: prevSt.semester,
+        };
+      });
+    } else {
+      nextStudents = prevDb.students ?? [];
+    }
+
+    nextSchedules =
+      callerRole === 'Guru Mapel'
+        ? mergeScopedCollection(prevDb.schedules || [], rawIncSchedules, scope.isOwnSchedule)
+        : prevDb.schedules ?? [];
+
+    nextJournals = mergeScopedCollection(
+      prevDb.journals || [],
+      rawIncJournals,
+      scope.canWriteJournal
+    );
+
+    nextGrades =
+      callerRole === 'Guru Mapel' || callerRole === 'Wali Kelas'
+        ? mergeScopedCollection(prevDb.grades || [], rawIncGrades, scope.canWriteGrade)
+        : prevDb.grades ?? [];
+
+    const callerEmailNorm = normalizeAccountId(options.email || options.accountId || '');
+    nextGradeMatrices =
+      callerRole === 'Guru Mapel' || callerRole === 'Wali Kelas'
+        ? mergeScopedCollection(
+            prevDb.gradeMatrices || [],
+            rawIncGradeMatrices,
+            (m) =>
+              scope.canWriteGrade({
+                id: '',
+                className: m.className,
+                subject: m.subject,
+                examType: '',
+                studentId: '',
+                score: null,
+                note: '',
+                marker: 'neutral',
+                academicYear: m.academicYear,
+                semester: m.semester,
+                updatedAt: m.updatedAt,
+              }) &&
+              (!callerEmailNorm || normalizeAccountId(m.ownerEmail || '') === callerEmailNorm)
+          )
+        : prevDb.gradeMatrices ?? [];
+  }
 
   const nextDb: PortalSnapshotData = {
-    students: canWriteStudents
-      ? Array.isArray(incoming.students)
-        ? incoming.students
-        : []
-      : prevDb?.students ?? [],
-    teachers: options.isAdmin
-      ? Array.isArray(incoming.teachers)
-        ? incoming.teachers
-        : []
-      : prevDb?.teachers ?? [],
-    schedules: canWriteSchedules
-      ? Array.isArray(incoming.schedules)
-        ? incoming.schedules
-        : []
-      : prevDb?.schedules ?? [],
+    students: nextStudents,
+    teachers: options.isAdmin ? rawIncTeachers : prevDb?.teachers ?? [],
+    schedules: nextSchedules,
     accounts: nextAccounts,
-    journals: Array.isArray(incoming.journals) ? incoming.journals : [],
-    grades: canWriteGrades
-      ? Array.isArray(incoming.grades)
-        ? incoming.grades
+    journals: nextJournals,
+    grades: nextGrades,
+    gradeMatrices: nextGradeMatrices,
+    academicEvents: options.isAdmin
+      ? Array.isArray(incoming.academicEvents)
+        ? incoming.academicEvents
         : []
-      : prevDb?.grades ?? [],
+      : prevDb?.academicEvents ?? [],
+    auditLogs: mergedAuditLogs,
     settings: options.isAdmin ? incoming.settings : prevDb?.settings ?? incoming.settings,
   };
 

@@ -147,7 +147,7 @@ export function SelfProfileModal({
             <label className="block text-xs font-semibold text-slate-700 mb-1.5">
               Tanda Tangan Digital (TTD)
             </label>
-            <div className="flex items-center gap-3 p-3 border border-slate-200 rounded-lg bg-slate-50">
+            <div className="flex flex-col sm:flex-row sm:items-center gap-3 p-3 border border-slate-200 rounded-lg bg-slate-50">
               {signatureImage ? (
                 <img
                   src={signatureImage}
@@ -163,7 +163,7 @@ export function SelfProfileModal({
                 <button
                   type="button"
                   onClick={() => setSigModalOpen(true)}
-                  className="px-3 py-1.5 rounded-lg bg-white border border-slate-200 hover:bg-slate-100 text-xs font-semibold text-slate-700 inline-flex items-center gap-1.5"
+                  className="app-pressable min-h-[44px] sm:min-h-0 px-3 py-2 sm:py-1.5 rounded-lg bg-white border border-slate-200 hover:bg-slate-100 text-xs font-semibold text-slate-700 inline-flex items-center gap-1.5"
                 >
                   <PenLine className="w-3.5 h-3.5" />
                   {signatureImage ? 'Ubah TTD' : 'Buat / Unggah TTD'}
@@ -172,7 +172,7 @@ export function SelfProfileModal({
                   <button
                     type="button"
                     onClick={() => setSignatureImage('')}
-                    className="px-2.5 py-1.5 rounded-lg border border-rose-200 text-rose-600 hover:bg-rose-50 text-xs font-semibold inline-flex items-center gap-1"
+                    className="app-pressable min-h-[44px] sm:min-h-0 px-3 sm:px-2.5 py-2 sm:py-1.5 rounded-lg border border-rose-200 text-rose-600 hover:bg-rose-50 text-xs font-semibold inline-flex items-center gap-1"
                   >
                     <Trash2 className="w-3.5 h-3.5" />
                     Hapus
@@ -187,7 +187,7 @@ export function SelfProfileModal({
               <label className="block text-xs font-semibold text-slate-700 mb-1.5">
                 Stempel Sekolah (Khusus Kepala Sekolah)
               </label>
-              <div className="flex items-center gap-3 p-3 border border-slate-200 rounded-lg bg-slate-50">
+              <div className="flex flex-col sm:flex-row sm:items-center gap-3 p-3 border border-slate-200 rounded-lg bg-slate-50">
                 {schoolStampImage ? (
                   <img
                     src={schoolStampImage}
@@ -200,7 +200,7 @@ export function SelfProfileModal({
                   </div>
                 )}
                 <div className="flex flex-wrap gap-2">
-                  <label className="px-3 py-1.5 rounded-lg bg-white border border-slate-200 hover:bg-slate-100 text-xs font-semibold text-slate-700 inline-flex items-center gap-1.5 cursor-pointer">
+                  <label className="app-pressable min-h-[44px] sm:min-h-0 px-3 py-2 sm:py-1.5 rounded-lg bg-white border border-slate-200 hover:bg-slate-100 text-xs font-semibold text-slate-700 inline-flex items-center gap-1.5 cursor-pointer">
                     <Upload className="w-3.5 h-3.5" />
                     Unggah PNG Stempel
                     <input type="file" accept="image/*" className="hidden" onChange={handleUploadStamp} />
@@ -209,7 +209,7 @@ export function SelfProfileModal({
                     <button
                       type="button"
                       onClick={() => setSchoolStampImage('')}
-                      className="px-2.5 py-1.5 rounded-lg border border-rose-200 text-rose-600 hover:bg-rose-50 text-xs font-semibold inline-flex items-center gap-1"
+                      className="app-pressable min-h-[44px] sm:min-h-0 px-3 sm:px-2.5 py-2 sm:py-1.5 rounded-lg border border-rose-200 text-rose-600 hover:bg-rose-50 text-xs font-semibold inline-flex items-center gap-1"
                     >
                       <Trash2 className="w-3.5 h-3.5" />
                       Hapus
@@ -233,12 +233,12 @@ export function SelfProfileModal({
                   value={newPassword}
                   onChange={(e) => setNewPassword(e.target.value)}
                   placeholder="Kosongkan jika tidak ingin mengganti password"
-                  className="w-full pl-9 pr-10 py-2 text-sm border border-slate-200 rounded-lg focus:outline-none focus:border-indigo-600"
+                  className="w-full pl-9 pr-11 py-2 text-sm border border-slate-200 rounded-lg focus:outline-none focus:border-indigo-600"
                 />
                 <button
                   type="button"
                   onClick={() => setShowPassword((v) => !v)}
-                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600"
+                  className="absolute right-1 top-1/2 -translate-y-1/2 w-10 h-10 flex items-center justify-center text-slate-400 hover:text-slate-600"
                   aria-label="Lihat password"
                 >
                   {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
@@ -247,18 +247,18 @@ export function SelfProfileModal({
             </div>
           )}
 
-          <div className="flex justify-end gap-2 pt-2 border-t border-slate-100">
+          <div className="flex flex-col-reverse sm:flex-row justify-end gap-2 pt-2 border-t border-slate-100">
             <button
               type="button"
               onClick={onClose}
-              className="px-4 py-2 rounded-lg border border-slate-200 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+              className="app-pressable min-h-[44px] sm:min-h-0 px-4 py-2 rounded-lg border border-slate-200 text-xs font-semibold text-slate-700 hover:bg-slate-50"
             >
               Tutup
             </button>
             <button
               type="submit"
               disabled={saving}
-              className="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white text-xs font-semibold"
+              className="app-pressable min-h-[44px] sm:min-h-0 px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white text-xs font-semibold"
             >
               {saving ? 'Menyimpan...' : 'Simpan Profil'}
             </button>

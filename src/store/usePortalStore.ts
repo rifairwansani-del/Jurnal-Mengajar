@@ -8,10 +8,14 @@ import {
   getDocFromServer,
   getDocs,
   getDocsFromServer,
+  limit,
   onSnapshot,
+  orderBy,
+  query,
   serverTimestamp,
   setDoc,
   updateDoc,
+  where,
   writeBatch,
   type Unsubscribe,
 } from 'firebase/firestore';
@@ -24,9 +28,19 @@ import {
   testConnection,
 } from '../lib/firebase';
 import {
+  AcademicCalendarCategory,
+  AcademicCalendarEvent,
   AccountRole,
+  AttendanceImportBatchResult,
+  AttendanceImportSessionInput,
+  AttendanceRecord,
+  AuditLogAction,
+  AuditLogEntity,
+  AuditLogEntry,
   GradeEntry,
+  GradeMatrixConfig,
   JournalEntry,
+  MoveJournalsClassResult,
   PeriodMasterConfig,
   PeriodPullOptions,
   PeriodPullResult,
@@ -36,30 +50,40 @@ import {
   ReportSectionId,
   SemesterType,
   SignaturePositionSettings,
+  StaffScopeRecord,
   Student,
   SystemSettings,
   Teacher,
+  TeacherAccountSyncInput,
   TeachingSchedule,
   UserAccount,
 } from '../types';
 import {
   assignClassToTeacherSubject,
   compareClassNames,
+  compareStudentsByClassAndAbsent,
   createDefaultSettings,
   createEmptyDatabase,
   DEFAULT_ADMIN_EMAIL,
   DEFAULT_EXAM_TYPES,
   doesRecordBelongToPeriod,
   getAllTeacherClasses,
+  getStudentsForClass,
   getStudentsForPeriod,
+  getTeacherClassesForSubject,
   getTeachersForPeriod,
   getTeacherSubjects,
+  isDailyGradeExamType,
   isNonTeachingSubjectLabel,
+  makeGradeId,
+  makeGradeMatrixId,
   makePeriodKey,
   makePeriodScopedId,
   normalizeDateToISO,
   normalizeEmailId,
   normalizeKopSurat,
+  normalizeLessonBreakSlots,
+  normalizeLessonPeriodSlots,
   normalizePhotoInputUrl,
   normalizeSpecialClassMemberships,
   normalizeTeacherSubjectClasses,
@@ -68,13 +92,14 @@ import {
   resolvePeriodMasterConfig,
   toFirestoreSafeId,
 } from '../utils/portalHelpers';
-import { getRoleCapabilities, isSessionAdmin } from '../utils/rolePermissions';
+import { getRoleCapabilities, isSessionAdmin, resolveUserRoleScope } from '../utils/rolePermissions';
 
 const VALID_REPORT_SECTION_IDS: ReportSectionId[] = [
   'journal',
   'attendance',
   'attendance_monthly',
   'attendance_monitoring',
+  'grades_daily',
   'grades',
   'grades_remedial',
   'grades_leger',
@@ -187,7 +212,11 @@ function normalizeSignaturePosition(
   fallback: SignaturePositionSettings
 ): SignaturePositionSettings {
   const legacySig = raw?.signatureSize;
-  return {
+  const clampOpt = (val: unknown, min: number, max: number): number | undefined => {
+    const n = Number(val);
+    return Number.isFinite(n) && n > 0 ? Math.max(min, Math.min(max, Math.round(n))) : undefined;
+  };
+  const out: SignaturePositionSettings = {
     ...fallback,
     ...(raw || {}),
     principalSignatureSize:
@@ -203,6 +232,22 @@ function normalizeSignaturePosition(
     stampOffsetY: raw?.stampOffsetY ?? fallback.stampOffsetY,
     stampTarget: 'kepsek',
   };
+  const pSigW = clampOpt(raw?.principalSignatureWidth, 20, 480);
+  const tSigW = clampOpt(raw?.teacherSignatureWidth, 20, 480);
+  const stW = clampOpt(raw?.stampWidth, 20, 360);
+  const pBlkW = clampOpt(raw?.principalBlockWidth, 150, 420);
+  const tBlkW = clampOpt(raw?.teacherBlockWidth, 150, 420);
+  if (pSigW !== undefined) out.principalSignatureWidth = pSigW;
+  else delete out.principalSignatureWidth;
+  if (tSigW !== undefined) out.teacherSignatureWidth = tSigW;
+  else delete out.teacherSignatureWidth;
+  if (stW !== undefined) out.stampWidth = stW;
+  else delete out.stampWidth;
+  if (pBlkW !== undefined) out.principalBlockWidth = pBlkW;
+  else delete out.principalBlockWidth;
+  if (tBlkW !== undefined) out.teacherBlockWidth = tBlkW;
+  else delete out.teacherBlockWidth;
+  return out;
 }
 
 function normalizePeriodConfigs(
@@ -335,6 +380,12 @@ function normalizeSettings(raw: Partial<SystemSettings> | undefined): SystemSett
     ...cleanRaw,
     academicYear: resolvedYear,
     semester: resolvedSemester,
+    effectiveDayMode:
+      cleanRaw.effectiveDayMode === '6-hari'
+        ? '6-hari'
+        : cleanRaw.effectiveDayMode === '5-hari'
+        ? '5-hari'
+        : fallback.effectiveDayMode || '5-hari',
     baselineAcademicYear: baselineYear,
     baselineSemester: baselineSem,
     signatureLocation: clampStr(cleanRaw.signatureLocation ?? fallback.signatureLocation, 120),
@@ -375,6 +426,8 @@ function normalizeSettings(raw: Partial<SystemSettings> | undefined): SystemSett
       cleanRaw.specialClassMemberships ?? fallback.specialClassMemberships
     ),
     periodConfigs: normalizedPeriodConfigs,
+    lessonPeriodSlots: normalizeLessonPeriodSlots(cleanRaw.lessonPeriodSlots),
+    lessonBreakSlots: normalizeLessonBreakSlots(cleanRaw.lessonBreakSlots),
   };
 }
 
@@ -801,6 +854,7 @@ function normalizeJournal(
     academicYear: cleanYear,
     semester: raw.semester === 'Genap' ? 'Genap' : 'Ganjil',
     attendance: raw.attendance && typeof raw.attendance === 'object' ? raw.attendance : {},
+    status: raw.status === 'Direncanakan' ? 'Direncanakan' : 'Terlaksana',
     createdAt: clampStr(raw.createdAt, 64) || new Date().toISOString(),
   };
 }
@@ -827,6 +881,67 @@ function normalizeGrade(
     marker: validMarkers.includes(raw.marker || '') ? (raw.marker as GradeEntry['marker']) : 'neutral',
     academicYear: cleanYear,
     semester: raw.semester === 'Genap' ? 'Genap' : 'Ganjil',
+    updatedAt: clampStr(raw.updatedAt, 64) || new Date().toISOString(),
+  };
+}
+
+function normalizeGradeMatrix(
+  raw: Partial<GradeMatrixConfig>,
+  fallbackIdx = 0,
+  fallbackAcademicYear = '',
+  fallbackOwnerEmail = '',
+  fallbackOwnerName = ''
+): GradeMatrixConfig {
+  const rawEmail = normalizeEmailId(raw.ownerEmail || fallbackOwnerEmail || '');
+  const cleanOwnerEmail =
+    (rawEmail && rawEmail.includes('@') && rawEmail.includes('.') ? clampStr(rawEmail, 160) : '') ||
+    DEFAULT_ADMIN_EMAIL;
+  const cleanOwnerName =
+    clampStr((raw.ownerName || fallbackOwnerName || cleanOwnerEmail).trim(), 160) ||
+    cleanOwnerEmail;
+  const cleanYear =
+    clampStr((raw.academicYear || '').trim(), 32) || clampStr(fallbackAcademicYear.trim(), 32);
+  const cleanSem: SemesterType = raw.semester === 'Genap' ? 'Genap' : 'Ganjil';
+  const cleanCls = clampStr((raw.className || '').trim(), 64) || 'Umum';
+  const cleanSubj = clampStr((raw.subject || '').trim(), 120) || 'Mapel';
+
+  const seenCols = new Set<string>();
+  const cleanExamTypes: string[] = [];
+  if (Array.isArray(raw.examTypes)) {
+    raw.examTypes.forEach((col) => {
+      const cleaned = clampStr(String(col || '').trim(), 64);
+      const lower = cleaned.toLowerCase();
+      if (cleaned && !seenCols.has(lower) && cleanExamTypes.length < 40) {
+        seenCols.add(lower);
+        cleanExamTypes.push(cleaned);
+      }
+    });
+  }
+  if (cleanExamTypes.length === 0) {
+    cleanExamTypes.push(...DEFAULT_EXAM_TYPES);
+  }
+
+  const deterministicId = makeGradeMatrixId(
+    cleanYear,
+    cleanSem,
+    cleanCls,
+    cleanSubj,
+    cleanOwnerEmail
+  );
+  const safeId = clampStr(
+    toFirestoreSafeId(raw.id || deterministicId || `mtx-${Date.now()}-${fallbackIdx}`),
+    160
+  );
+
+  return {
+    id: safeId || deterministicId,
+    className: cleanCls,
+    subject: cleanSubj,
+    ownerEmail: cleanOwnerEmail,
+    ownerName: cleanOwnerName,
+    examTypes: cleanExamTypes,
+    academicYear: cleanYear,
+    semester: cleanSem,
     updatedAt: clampStr(raw.updatedAt, 64) || new Date().toISOString(),
   };
 }
@@ -860,6 +975,270 @@ function normalizeAccount(
         ? clampStr(raw.schoolStampImage || fallbackStamp, 350000)
         : '',
   };
+}
+
+const VALID_CALENDAR_CATEGORIES: AcademicCalendarCategory[] = [
+  'libur_nasional',
+  'libur_sekolah',
+  'ujian',
+  'rapat',
+  'kegiatan',
+];
+
+function normalizeAcademicEvent(
+  raw: Partial<AcademicCalendarEvent>,
+  fallbackIdx = 0,
+  fallbackAcademicYear = '',
+  fallbackSemester: SemesterType = 'Ganjil'
+): AcademicCalendarEvent {
+  const safeId = clampStr(toFirestoreSafeId(raw.id || `cal-${Date.now()}-${fallbackIdx}`), 160);
+  const category: AcademicCalendarCategory = VALID_CALENDAR_CATEGORIES.includes(
+    raw.category as AcademicCalendarCategory
+  )
+    ? (raw.category as AcademicCalendarCategory)
+    : 'kegiatan';
+  const fallbackIso = new Date().toISOString().slice(0, 10);
+  const startDate = clampStr(normalizeDateToISO(raw.startDate, fallbackIso), 32) || fallbackIso;
+  const rawEnd = clampStr(normalizeDateToISO(raw.endDate || startDate, startDate), 32) || startDate;
+  const endDate = rawEnd < startDate ? startDate : rawEnd;
+  const cleanYear = clampStr((raw.academicYear || '').trim(), 32) || clampStr(fallbackAcademicYear.trim(), 32);
+  const semester: SemesterType =
+    raw.semester === 'Genap' ? 'Genap' : raw.semester === 'Ganjil' ? 'Ganjil' : fallbackSemester;
+  return {
+    id: safeId || `cal-${Date.now()}-${fallbackIdx}`,
+    title: clampStr(raw.title, 160) || 'Agenda Sekolah',
+    startDate,
+    endDate,
+    category,
+    isHoliday: typeof raw.isHoliday === 'boolean' ? raw.isHoliday : category === 'libur_nasional' || category === 'libur_sekolah',
+    academicYear: cleanYear,
+    semester,
+    description: clampStr(raw.description, 400),
+    updatedAt: clampStr(raw.updatedAt, 64) || new Date().toISOString(),
+  };
+}
+
+const VALID_AUDIT_ACTIONS: AuditLogAction[] = [
+  'create',
+  'update',
+  'delete',
+  'import',
+  'sync',
+  'period_transfer',
+  'restore',
+  'reset',
+];
+
+const VALID_AUDIT_ENTITIES: AuditLogEntity[] = [
+  'journal',
+  'schedule',
+  'grade',
+  'student',
+  'teacher',
+  'account',
+  'settings',
+  'calendar',
+  'period',
+  'database',
+];
+
+function normalizeAuditLog(raw: Partial<AuditLogEntry>, fallbackIdx = 0): AuditLogEntry {
+  const safeId = clampStr(toFirestoreSafeId(raw.id || `aud-${Date.now()}-${fallbackIdx}`), 160);
+  const validRoles: AccountRole[] = ['Admin', 'Guru Mapel', 'Wali Kelas', 'Guru BK', 'Kepala Sekolah'];
+  const actorRole: AccountRole = validRoles.includes(raw.actorRole as AccountRole)
+    ? (raw.actorRole as AccountRole)
+    : 'Guru Mapel';
+  const action: AuditLogAction = VALID_AUDIT_ACTIONS.includes(raw.action as AuditLogAction)
+    ? (raw.action as AuditLogAction)
+    : 'update';
+  const entityType: AuditLogEntity = VALID_AUDIT_ENTITIES.includes(raw.entityType as AuditLogEntity)
+    ? (raw.entityType as AuditLogEntity)
+    : 'database';
+  return {
+    id: safeId || `aud-${Date.now()}-${fallbackIdx}`,
+    timestamp: clampStr(raw.timestamp, 64) || new Date().toISOString(),
+    actorEmail: clampStr(normalizeEmailId(raw.actorEmail || 'system@local'), 160) || 'system@local',
+    actorName: clampStr(raw.actorName, 160) || 'Pengguna',
+    actorRole,
+    action,
+    entityType,
+    entityId: clampStr(raw.entityId, 160) || '-',
+    summary: clampStr(raw.summary, 400) || '-',
+    academicYear: clampStr(raw.academicYear, 32),
+    semester: raw.semester === 'Genap' ? 'Genap' : 'Ganjil',
+  };
+}
+
+function buildAuditLogEntry(
+  targetDb: PortalDatabase,
+  params: {
+    action: AuditLogAction;
+    entityType: AuditLogEntity;
+    entityId: string;
+    summary: string;
+    academicYear?: string;
+    semester?: SemesterType;
+  }
+): AuditLogEntry {
+  const fallbackEmail = targetDb.session.email || targetDb.session.accountId || 'system@local';
+  const actorEmail = clampStr(normalizeEmailId(fallbackEmail), 160) || 'system@local';
+  const actorName = clampStr(targetDb.session.userName || targetDb.settings.teacherName || actorEmail, 160);
+  const actorRole: AccountRole =
+    actorEmail === DEFAULT_ADMIN_EMAIL
+      ? 'Admin'
+      : targetDb.session.userRole || 'Guru Mapel';
+  return {
+    id: `aud-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+    timestamp: new Date().toISOString(),
+    actorEmail,
+    actorName,
+    actorRole,
+    action: params.action,
+    entityType: params.entityType,
+    entityId: clampStr(toFirestoreSafeId(params.entityId || '-'), 160) || '-',
+    summary: clampStr(params.summary, 400) || '-',
+    academicYear: clampStr(params.academicYear || targetDb.session.academicYear || targetDb.settings.academicYear, 32),
+    semester: params.semester || targetDb.session.semester || targetDb.settings.semester || 'Ganjil',
+  };
+}
+
+function appendAuditLogToDb(
+  targetDb: PortalDatabase,
+  entry: AuditLogEntry
+): PortalDatabase {
+  return {
+    ...targetDb,
+    auditLogs: [entry, ...(targetDb.auditLogs || [])].slice(0, 300),
+  };
+}
+
+function buildStaffScopeRecords(sourceDb: PortalDatabase): StaffScopeRecord[] {
+  const activeYear = (sourceDb.settings.academicYear || sourceDb.session.academicYear || '').trim();
+  const activeSem: SemesterType = sourceDb.settings.semester === 'Genap' ? 'Genap' : 'Ganjil';
+  const periodTeachers = getTeachersForPeriod(sourceDb.teachers, sourceDb.settings, activeYear, activeSem);
+  const periodStudents = getStudentsForPeriod(sourceDb.students, sourceDb.settings, activeYear, activeSem);
+  const nowIso = new Date().toISOString();
+  const records: StaffScopeRecord[] = [];
+  const seenEmails = new Set<string>();
+
+  sourceDb.accounts.forEach((acc) => {
+    const emailLower = normalizeEmailId(acc.email || acc.id);
+    if (!emailLower || !emailLower.includes('@') || seenEmails.has(emailLower)) return;
+    seenEmails.add(emailLower);
+
+    let tIdx = findMatchingTeacherIndex(periodTeachers, acc);
+    let matchedTeacher: Teacher | null = tIdx >= 0 ? periodTeachers[tIdx] : null;
+    if (!matchedTeacher) {
+      tIdx = findMatchingTeacherIndex(sourceDb.teachers, acc);
+      matchedTeacher = tIdx >= 0 ? sourceDb.teachers[tIdx] : null;
+    }
+
+    const nameSet = new Set(
+      [acc.name, matchedTeacher?.name]
+        .map((n) => (n || '').trim().toLowerCase())
+        .filter(Boolean)
+    );
+
+    const subjectSet = new Set<string>();
+    const addSubj = (val: string) => {
+      const clean = (val || '').trim().toLowerCase();
+      if (!clean || isNonTeachingSubjectLabel(clean) || subjectSet.size >= 40) return;
+      subjectSet.add(clampStr(clean, 120));
+    };
+    if (matchedTeacher) {
+      getTeacherSubjects(matchedTeacher).forEach(addSubj);
+    }
+
+    const classSet = new Set<string>();
+    const addCls = (val: string) => {
+      const clean = (val || '').trim();
+      if (!clean || classSet.size >= 80) return;
+      classSet.add(clampStr(clean, 64));
+    };
+    if (matchedTeacher) {
+      getAllTeacherClasses(matchedTeacher).forEach(addCls);
+    }
+
+    const pairSet = new Set<string>();
+    const addPair = (subj: string, cls: string) => {
+      const cleanSubj = clampStr((subj || '').trim().toLowerCase(), 120);
+      const cleanCls = clampStr((cls || '').trim(), 64);
+      if (!cleanSubj || isNonTeachingSubjectLabel(cleanSubj) || !cleanCls) return;
+      if (pairSet.size >= 250) return;
+      pairSet.add(clampStr(`${cleanSubj}::${cleanCls}`, 200));
+    };
+
+    if (matchedTeacher) {
+      getTeacherSubjects(matchedTeacher).forEach((subj) => {
+        addSubj(subj);
+        const subjLower = (subj || '').trim().toLowerCase();
+        if (!subjLower || isNonTeachingSubjectLabel(subjLower)) return;
+        const explicitClasses = getTeacherClassesForSubject(matchedTeacher, subj);
+        if (explicitClasses.length > 0) {
+          explicitClasses.forEach((cls) => addPair(subjLower, cls));
+        } else {
+          const schedForSubj = sourceDb.schedules.filter(
+            (sc) =>
+              sc.academicYear === activeYear &&
+              sc.semester === activeSem &&
+              nameSet.has((sc.teacherName || '').trim().toLowerCase()) &&
+              (sc.subject || '').trim().toLowerCase() === subjLower &&
+              Boolean(sc.className.trim())
+          );
+          if (schedForSubj.length > 0) {
+            schedForSubj.forEach((sc) => addPair(subjLower, sc.className));
+          } else {
+            addPair(subjLower, '*');
+          }
+        }
+      });
+    }
+
+    sourceDb.schedules.forEach((sc) => {
+      if (
+        sc.academicYear === activeYear &&
+        sc.semester === activeSem &&
+        nameSet.has((sc.teacherName || '').trim().toLowerCase())
+      ) {
+        addSubj(sc.subject);
+        addCls(sc.className);
+        addPair(sc.subject, sc.className);
+      }
+    });
+
+    const homeroomSet = new Set<string>();
+    const counselingSet = new Set<string>();
+    periodStudents.forEach((st) => {
+      const cls = (st.className || '').trim();
+      if (!cls) return;
+      if (nameSet.has((st.homeroomTeacher || '').trim().toLowerCase()) && homeroomSet.size < 40) {
+        homeroomSet.add(clampStr(cls, 64));
+      }
+      if (nameSet.has((st.counselorTeacher || '').trim().toLowerCase()) && counselingSet.size < 40) {
+        counselingSet.add(clampStr(cls, 64));
+      }
+    });
+    if (acc.role === 'Guru BK' && matchedTeacher) {
+      getAllTeacherClasses(matchedTeacher).forEach((c) => {
+        const clean = (c || '').trim();
+        if (clean && counselingSet.size < 40) counselingSet.add(clampStr(clean, 64));
+      });
+    }
+
+    records.push({
+      email: emailLower,
+      teacherName: clampStr((matchedTeacher?.name || acc.name || '').trim().toLowerCase(), 160),
+      role: acc.role,
+      allowedSubjects: Array.from(subjectSet).sort((a, b) => a.localeCompare(b)),
+      allowedClasses: Array.from(classSet).sort(compareClassNames),
+      allowedPairs: Array.from(pairSet).sort((a, b) => a.localeCompare(b)),
+      homeroomClasses: Array.from(homeroomSet).sort(compareClassNames),
+      counselingClasses: Array.from(counselingSet).sort(compareClassNames),
+      updatedAt: nowIso,
+    });
+  });
+
+  return records;
 }
 
 interface BatchWriteOp {
@@ -991,6 +1370,16 @@ export function usePortalStore() {
 
   const trackSyncWrite = useCallback(
     async <T,>(task: () => Promise<T>, markSynced = true): Promise<T> => {
+      const isOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
+      if (isOffline) {
+        try {
+          const res = await task();
+          setLastSyncedAt(new Date().toISOString());
+          return res;
+        } catch (err) {
+          throw err;
+        }
+      }
       beginSyncIndicator();
       let succeeded = false;
       try {
@@ -1146,6 +1535,9 @@ export function usePortalStore() {
               accounts: snapshotDb.accounts,
               journals: snapshotDb.journals,
               grades: snapshotDb.grades,
+              gradeMatrices: snapshotDb.gradeMatrices || [],
+              academicEvents: snapshotDb.academicEvents || [],
+              auditLogs: (snapshotDb.auditLogs || []).slice(0, 300),
               settings: snapshotDb.settings,
             },
           }),
@@ -1174,6 +1566,70 @@ export function usePortalStore() {
     },
     [getActiveBearerToken, syncAdminCredentialsWithCloud]
   );
+
+  const syncStaffScopesToFirestore = useCallback(async (sourceDb: PortalDatabase): Promise<void> => {
+    if (authModeRef.current !== 'google' || !auth.currentUser || !isSessionAdmin(sourceDb.session)) {
+      return;
+    }
+    try {
+      const desired = buildStaffScopeRecords(sourceDb);
+      const desiredMap = new Map(desired.map((rec) => [rec.email, rec]));
+      const existingSnap = await getDocs(collection(firestoreDb, 'staff_scopes'));
+      const existingMap = new Map<string, StaffScopeRecord>();
+      existingSnap.docs.forEach((d) => {
+        existingMap.set(d.id, stripServerMeta(d.data() as Record<string, unknown>) as unknown as StaffScopeRecord);
+      });
+
+      const ops: BatchWriteOp[] = [];
+      existingMap.forEach((_val, docId) => {
+        if (!desiredMap.has(docId)) {
+          ops.push({ type: 'delete', collectionName: 'staff_scopes', docId });
+        }
+      });
+
+      desired.forEach((rec) => {
+        const prev = existingMap.get(rec.email);
+        if (!prev) {
+          ops.push({
+            type: 'set',
+            collectionName: 'staff_scopes',
+            docId: rec.email,
+            data: {
+              ...rec,
+              serverCreatedAt: serverTimestamp(),
+              serverUpdatedAt: serverTimestamp(),
+            },
+          });
+        } else {
+          const changed =
+            prev.teacherName !== rec.teacherName ||
+            prev.role !== rec.role ||
+            JSON.stringify(prev.allowedSubjects || []) !== JSON.stringify(rec.allowedSubjects) ||
+            JSON.stringify(prev.allowedClasses || []) !== JSON.stringify(rec.allowedClasses) ||
+            JSON.stringify(prev.allowedPairs || []) !== JSON.stringify(rec.allowedPairs || []) ||
+            JSON.stringify(prev.homeroomClasses || []) !== JSON.stringify(rec.homeroomClasses) ||
+            JSON.stringify(prev.counselingClasses || []) !== JSON.stringify(rec.counselingClasses);
+          if (changed) {
+            ops.push({
+              type: 'update',
+              collectionName: 'staff_scopes',
+              docId: rec.email,
+              data: {
+                ...rec,
+                serverUpdatedAt: serverTimestamp(),
+              },
+            });
+          }
+        }
+      });
+
+      if (ops.length > 0) {
+        await commitBatchChunked(ops);
+      }
+    } catch {
+      // Non-fatal scope sync failure; rules fall back cleanly
+    }
+  }, []);
 
   const applyPublicIdentity = useCallback(async () => {
     try {
@@ -1294,13 +1750,14 @@ export function usePortalStore() {
           // Non-fatal if preview backend restarts briefly; Firestore security rules remain enforced
         }
 
+        const isOnlineNow = typeof navigator === 'undefined' || navigator.onLine !== false;
         const isBootstrapAdmin = emailLower === DEFAULT_ADMIN_EMAIL;
         const userDocRef = doc(firestoreDb, 'users', firebaseUser.uid);
 
         try {
           const userSnap = await getDoc(userDocRef);
           if (!userSnap.exists()) {
-            await setDoc(userDocRef, {
+            const createUserPromise = setDoc(userDocRef, {
               uid: firebaseUser.uid,
               email: emailLower,
               displayName: firebaseUser.displayName || emailLower,
@@ -1308,21 +1765,33 @@ export function usePortalStore() {
               createdAt: serverTimestamp(),
               lastLoginAt: serverTimestamp(),
             });
+            if (isOnlineNow) {
+              await createUserPromise;
+            } else {
+              void createUserPromise.catch(() => {});
+            }
           } else {
             const existingData = userSnap.data();
-            await updateDoc(userDocRef, {
+            const updateUserPromise = updateDoc(userDocRef, {
               uid: firebaseUser.uid,
               email: emailLower,
               displayName: firebaseUser.displayName || existingData.displayName || emailLower,
               role: isBootstrapAdmin ? 'Admin' : existingData.role || 'Pending',
               lastLoginAt: serverTimestamp(),
             });
+            if (isOnlineNow) {
+              await updateUserPromise;
+            } else {
+              void updateUserPromise.catch(() => {});
+            }
           }
         } catch (err) {
-          reportFirestoreError(err, OperationType.WRITE, `users/${firebaseUser.uid}`);
-          setDataLoading(false);
-          setAuthLoading(false);
-          return;
+          if (isOnlineNow) {
+            reportFirestoreError(err, OperationType.WRITE, `users/${firebaseUser.uid}`);
+            setDataLoading(false);
+            setAuthLoading(false);
+            return;
+          }
         }
 
         const accountDocRef = doc(firestoreDb, 'accounts', emailLower);
@@ -1427,15 +1896,21 @@ export function usePortalStore() {
               if (existingRawAccountData?.serverCreatedAt !== undefined) {
                 payload.serverCreatedAt = existingRawAccountData.serverCreatedAt;
               }
-              await setDoc(accountDocRef, payload);
+              const repairPromise = setDoc(accountDocRef, payload);
+              if (isOnlineNow) await repairPromise;
+              else void repairPromise.catch(() => {});
             } else {
-              await updateDoc(accountDocRef, {
+              const updateLoginPromise = updateDoc(accountDocRef, {
                 lastLogin: nowStr,
                 serverUpdatedAt: serverTimestamp(),
               });
+              if (isOnlineNow) await updateLoginPromise;
+              else void updateLoginPromise.catch(() => {});
             }
           } catch (err) {
-            reportFirestoreError(err, OperationType.UPDATE, `accounts/${emailLower}`);
+            if (isOnlineNow) {
+              reportFirestoreError(err, OperationType.UPDATE, `accounts/${emailLower}`);
+            }
           }
         }
 
@@ -1445,7 +1920,7 @@ export function usePortalStore() {
         const isAdminUser = isBootstrapAdmin || resolvedRole === 'Admin';
 
         // Sync Admin credentials bi-directionally between Cloud Firestore (/credential_sync) and this Express server
-        if (isAdminUser) {
+        if (isAdminUser && isOnlineNow) {
           await syncAdminCredentialsWithCloud(firebaseUser);
         }
 
@@ -1566,18 +2041,20 @@ export function usePortalStore() {
         }));
 
         const makeInitialGate = () => {
-          let settled = false;
-          let resolveFn!: () => void;
-          const promise = new Promise<void>((res) => {
-            resolveFn = res;
+          let resolved = false;
+          let resolver: () => void = () => {};
+          const promise = new Promise<void>((resolve) => {
+            resolver = resolve;
           });
-          const mark = () => {
-            if (!settled) {
-              settled = true;
-              resolveFn();
-            }
+          return {
+            promise,
+            mark: () => {
+              if (!resolved) {
+                resolved = true;
+                resolver();
+              }
+            },
           };
-          return { promise, mark };
         };
 
         const gSettings = makeInitialGate();
@@ -1587,6 +2064,9 @@ export function usePortalStore() {
         const gSchedules = makeInitialGate();
         const gJournals = makeInitialGate();
         const gGrades = makeInitialGate();
+        const gGradeMatrices = makeInitialGate();
+        const gCalendar = makeInitialGate();
+        const gAuditLogs = makeInitialGate();
 
         const unsubSettings = onSnapshot(
           settingsDocRef,
@@ -1762,6 +2242,79 @@ export function usePortalStore() {
           }
         );
 
+        const unsubCalendar = onSnapshot(
+          collection(firestoreDb, 'academic_events'),
+          (snapshot) => {
+            const fallbackYr =
+              dbRef.current.settings.academicYear || createDefaultSettings().academicYear;
+            const fallbackSem = dbRef.current.settings.semester || 'Ganjil';
+            const list = snapshot.docs
+              .map((d, idx) =>
+                normalizeAcademicEvent(
+                  stripServerMeta(d.data() as Record<string, unknown>) as Partial<AcademicCalendarEvent>,
+                  idx,
+                  fallbackYr,
+                  fallbackSem
+                )
+              )
+              .sort((a, b) => a.startDate.localeCompare(b.startDate));
+            setDb((prev) => ({ ...prev, academicEvents: list }));
+            gCalendar.mark();
+          },
+          (error) => {
+            gCalendar.mark();
+            reportFirestoreError(error, OperationType.LIST, 'academic_events');
+          }
+        );
+
+        const unsubGradeMatrices = onSnapshot(
+          collection(firestoreDb, 'grade_matrices'),
+          (snapshot) => {
+            const fallbackYr =
+              dbRef.current.settings.academicYear || createDefaultSettings().academicYear;
+            const list = snapshot.docs.map((d, idx) =>
+              normalizeGradeMatrix(
+                stripServerMeta(d.data() as Record<string, unknown>) as Partial<GradeMatrixConfig>,
+                idx,
+                fallbackYr
+              )
+            );
+            setDb((prev) => ({ ...prev, gradeMatrices: list }));
+            gGradeMatrices.mark();
+          },
+          () => {
+            gGradeMatrices.mark();
+          }
+        );
+
+        const canReadAllAuditLogs = isAdminUser || resolvedRole === 'Kepala Sekolah';
+        const auditQuery = canReadAllAuditLogs
+          ? query(collection(firestoreDb, 'audit_logs'), orderBy('timestamp', 'desc'), limit(250))
+          : query(
+              collection(firestoreDb, 'audit_logs'),
+              where('actorEmail', '==', emailLower),
+              limit(200)
+            );
+        const unsubAuditLogs = onSnapshot(
+          auditQuery,
+          (snapshot) => {
+            const list = snapshot.docs
+              .map((d, idx) =>
+                normalizeAuditLog(
+                  stripServerMeta(d.data() as Record<string, unknown>) as Partial<AuditLogEntry>,
+                  idx
+                )
+              )
+              .sort((a, b) => b.timestamp.localeCompare(a.timestamp))
+              .slice(0, 300);
+            setDb((prev) => ({ ...prev, auditLogs: list }));
+            gAuditLogs.mark();
+          },
+          () => {
+            gAuditLogs.mark();
+          }
+        );
+
         unsubsRef.current = [
           unsubSettings,
           unsubAccounts,
@@ -1770,6 +2323,9 @@ export function usePortalStore() {
           unsubSchedules,
           unsubJournals,
           unsubGrades,
+          unsubGradeMatrices,
+          unsubCalendar,
+          unsubAuditLogs,
         ];
 
         await Promise.race([
@@ -1781,9 +2337,18 @@ export function usePortalStore() {
             gSchedules.promise,
             gJournals.promise,
             gGrades.promise,
+            gGradeMatrices.promise,
+            gCalendar.promise,
+            gAuditLogs.promise,
           ]),
           new Promise<void>((resolve) => window.setTimeout(resolve, 6000)),
         ]);
+
+        if (isAdminUser) {
+          window.setTimeout(() => {
+            void syncStaffScopesToFirestore(dbRef.current);
+          }, 800);
+        }
       } finally {
         setDataLoading(false);
         setAuthLoading(false);
@@ -1821,6 +2386,9 @@ export function usePortalStore() {
           schedules?: TeachingSchedule[];
           journals?: JournalEntry[];
           grades?: GradeEntry[];
+          gradeMatrices?: GradeMatrixConfig[];
+          academicEvents?: AcademicCalendarEvent[];
+          auditLogs?: AuditLogEntry[];
           settings?: SystemSettings;
         } | null;
         meta?: { lastLocalEditAt?: number; lastFirestoreSyncAt?: number };
@@ -1832,6 +2400,9 @@ export function usePortalStore() {
       const localDb = stateJson.database;
       const ops: BatchWriteOp[] = [];
       const fallbackYr = cur.settings.academicYear || createDefaultSettings().academicYear;
+      const fallbackSem: SemesterType = cur.settings.semester === 'Genap' ? 'Genap' : 'Ganjil';
+
+      const roleScope = resolveUserRoleScope(cur);
 
       if (sessionCaps.canEditStudents) {
         const studentMap = new Map(cur.students.map((s) => [s.id, s]));
@@ -1839,19 +2410,35 @@ export function usePortalStore() {
           const clean = normalizeStudent(raw, idx);
           const existing = studentMap.get(clean.id);
           if (!existing) {
+            if (!sessionAdmin) return;
             ops.push({
               type: 'set',
               collectionName: 'students',
               docId: clean.id,
               data: { ...clean, serverCreatedAt: serverTimestamp(), serverUpdatedAt: serverTimestamp() },
             });
-          } else if (JSON.stringify(clean) !== JSON.stringify(existing)) {
-            ops.push({
-              type: 'update',
-              collectionName: 'students',
-              docId: clean.id,
-              data: { ...clean, serverUpdatedAt: serverTimestamp() },
-            });
+          } else {
+            if (!sessionAdmin && !roleScope.canEditStudentRecord(existing)) return;
+            const mergedStudent = sessionAdmin
+              ? clean
+              : {
+                  ...clean,
+                  nis: existing.nis,
+                  nisn: existing.nisn,
+                  className: existing.className,
+                  homeroomTeacher: existing.homeroomTeacher,
+                  counselorTeacher: existing.counselorTeacher,
+                  academicYear: existing.academicYear,
+                  semester: existing.semester,
+                };
+            if (JSON.stringify(mergedStudent) !== JSON.stringify(existing)) {
+              ops.push({
+                type: 'update',
+                collectionName: 'students',
+                docId: clean.id,
+                data: { ...mergedStudent, serverUpdatedAt: serverTimestamp() },
+              });
+            }
           }
         });
       }
@@ -1886,19 +2473,30 @@ export function usePortalStore() {
         const schMap = new Map(cur.schedules.map((s) => [s.id, s]));
         localSchedules.forEach((clean) => {
           const existing = schMap.get(clean.id);
+          const effectiveClean =
+            !sessionAdmin && !clean.teacherName.trim()
+              ? {
+                  ...clean,
+                  teacherName: roleScope.matchedTeacher?.name || cur.session.userName || '',
+                }
+              : clean;
+          if (!sessionAdmin) {
+            if (!roleScope.isOwnSchedule(effectiveClean)) return;
+            if (existing && !roleScope.isOwnSchedule(existing)) return;
+          }
           if (!existing) {
             ops.push({
               type: 'set',
               collectionName: 'schedules',
-              docId: clean.id,
-              data: { ...clean, serverCreatedAt: serverTimestamp(), serverUpdatedAt: serverTimestamp() },
+              docId: effectiveClean.id,
+              data: { ...effectiveClean, serverCreatedAt: serverTimestamp(), serverUpdatedAt: serverTimestamp() },
             });
-          } else if (JSON.stringify(clean) !== JSON.stringify(existing)) {
+          } else if (JSON.stringify(effectiveClean) !== JSON.stringify(existing)) {
             ops.push({
               type: 'update',
               collectionName: 'schedules',
-              docId: clean.id,
-              data: { ...clean, serverUpdatedAt: serverTimestamp() },
+              docId: effectiveClean.id,
+              data: { ...effectiveClean, serverUpdatedAt: serverTimestamp() },
             });
           }
         });
@@ -1911,6 +2509,10 @@ export function usePortalStore() {
         const jrnMap = new Map(cur.journals.map((j) => [j.id, j]));
         localJournals.forEach((clean) => {
           const existing = jrnMap.get(clean.id);
+          if (!sessionAdmin) {
+            if (!roleScope.canWriteJournalFor(clean.className, clean.subject)) return;
+            if (existing && !roleScope.canWriteJournalFor(existing.className, existing.subject)) return;
+          }
           if (!existing) {
             ops.push({
               type: 'set',
@@ -1939,10 +2541,46 @@ export function usePortalStore() {
         const grdMap = new Map(cur.grades.map((g) => [g.id, g]));
         localGrades.forEach((clean) => {
           const existing = grdMap.get(clean.id);
+          if (!sessionAdmin) {
+            if (!roleScope.canWriteGradeFor(clean.className, clean.subject)) return;
+            if (existing && !roleScope.canWriteGradeFor(existing.className, existing.subject)) return;
+          }
           if (!existing || clean.updatedAt > existing.updatedAt) {
             ops.push({
               type: existing ? 'update' : 'set',
               collectionName: 'grades',
+              docId: clean.id,
+              data: existing
+                ? { ...clean, serverUpdatedAt: serverTimestamp() }
+                : { ...clean, serverCreatedAt: serverTimestamp(), serverUpdatedAt: serverTimestamp() },
+            });
+          }
+        });
+      }
+
+      const localGradeMatrices = (localDb.gradeMatrices || []).map((raw, idx) =>
+        normalizeGradeMatrix(raw, idx, fallbackYr, cur.session.email, cur.session.userName)
+      );
+      if (sessionCaps.canWriteGrades) {
+        const mtxMap = new Map((cur.gradeMatrices || []).map((m) => [m.id, m]));
+        const sessionEmailLower = normalizeEmailId(cur.session.email);
+        localGradeMatrices.forEach((clean) => {
+          const existing = mtxMap.get(clean.id);
+          if (!sessionAdmin) {
+            if (!roleScope.canWriteGradeFor(clean.className, clean.subject)) return;
+            if (clean.ownerEmail !== sessionEmailLower) return;
+            if (
+              existing &&
+              (existing.ownerEmail !== sessionEmailLower ||
+                !roleScope.canWriteGradeFor(existing.className, existing.subject))
+            ) {
+              return;
+            }
+          }
+          if (!existing || clean.updatedAt > existing.updatedAt) {
+            ops.push({
+              type: existing ? 'update' : 'set',
+              collectionName: 'grade_matrices',
               docId: clean.id,
               data: existing
                 ? { ...clean, serverUpdatedAt: serverTimestamp() }
@@ -1960,9 +2598,11 @@ export function usePortalStore() {
           ...localSchedules.map((s) => s.academicYear),
           ...localJournals.map((j) => j.academicYear),
           ...localGrades.map((g) => g.academicYear),
+          ...localGradeMatrices.map((m) => m.academicYear),
           ...cur.schedules.map((s) => s.academicYear),
           ...cur.journals.map((j) => j.academicYear),
           ...cur.grades.map((g) => g.academicYear),
+          ...(cur.gradeMatrices || []).map((m) => m.academicYear),
         ];
         const mergedYears = addMissingAcademicYearsToMaster(
           cur.settings.masterAcademicYears,
@@ -2026,6 +2666,40 @@ export function usePortalStore() {
         }
       }
 
+      if (sessionAdmin && Array.isArray(localDb.academicEvents)) {
+        const calMap = new Map(cur.academicEvents.map((ev) => [ev.id, ev]));
+        localDb.academicEvents.forEach((raw, idx) => {
+          const clean = normalizeAcademicEvent(raw, idx, fallbackYr, fallbackSem);
+          const existing = calMap.get(clean.id);
+          if (!existing || clean.updatedAt > existing.updatedAt) {
+            ops.push({
+              type: existing ? 'update' : 'set',
+              collectionName: 'academic_events',
+              docId: clean.id,
+              data: existing
+                ? { ...clean, serverUpdatedAt: serverTimestamp() }
+                : { ...clean, serverCreatedAt: serverTimestamp(), serverUpdatedAt: serverTimestamp() },
+            });
+          }
+        });
+      }
+
+      if (Array.isArray(localDb.auditLogs)) {
+        const existingLogIds = new Set(cur.auditLogs.map((l) => l.id));
+        const currentEmailLower = normalizeEmailId(cur.session.email);
+        localDb.auditLogs.forEach((raw, idx) => {
+          const clean = normalizeAuditLog(raw, idx);
+          if (existingLogIds.has(clean.id)) return;
+          if (!sessionAdmin && clean.actorEmail !== currentEmailLower) return;
+          ops.push({
+            type: 'set',
+            collectionName: 'audit_logs',
+            docId: clean.id,
+            data: { ...clean, serverCreatedAt: serverTimestamp(), serverUpdatedAt: serverTimestamp() },
+          });
+        });
+      }
+
       if (ops.length > 0) {
         await commitBatchChunked(ops);
         return true;
@@ -2067,6 +2741,9 @@ export function usePortalStore() {
     db.accounts,
     db.journals,
     db.grades,
+    db.gradeMatrices,
+    db.academicEvents,
+    db.auditLogs,
     db.settings,
     dataLoading,
     promoteLocalServerEditsToFirestore,
@@ -2092,6 +2769,15 @@ export function usePortalStore() {
         ok: false,
         mode: 'server-only',
         message: 'Silakan masuk terlebih dahulu untuk menyinkronkan data.',
+      };
+    }
+
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      return {
+        ok: false,
+        mode: authModeRef.current === 'google' ? 'cloud' : 'server-only',
+        message:
+          'Perangkat sedang offline. Perubahan disimpan aman di cache perangkat dan otomatis tersinkron saat internet terhubung kembali.',
       };
     }
 
@@ -2132,6 +2818,16 @@ export function usePortalStore() {
           // Non-fatal on static hosting
         }
 
+        const emailLower = normalizeEmailId(cur.session.email);
+        const canReadAllAuditLogs = caps.isAdmin || cur.session.userRole === 'Kepala Sekolah';
+        const auditQuery = canReadAllAuditLogs
+          ? query(collection(firestoreDb, 'audit_logs'), orderBy('timestamp', 'desc'), limit(250))
+          : query(
+              collection(firestoreDb, 'audit_logs'),
+              where('actorEmail', '==', emailLower),
+              limit(200)
+            );
+
         const [
           settingsSnap,
           accountsSnap,
@@ -2140,6 +2836,9 @@ export function usePortalStore() {
           schedulesSnap,
           journalsSnap,
           gradesSnap,
+          gradeMatricesSnap,
+          calendarSnap,
+          auditSnap,
         ] = await Promise.all([
           getDocFromServer(doc(firestoreDb, 'settings', 'global')),
           getDocsFromServer(collection(firestoreDb, 'accounts')),
@@ -2148,6 +2847,9 @@ export function usePortalStore() {
           getDocsFromServer(collection(firestoreDb, 'schedules')),
           getDocsFromServer(collection(firestoreDb, 'journals')),
           getDocsFromServer(collection(firestoreDb, 'grades')),
+          getDocsFromServer(collection(firestoreDb, 'grade_matrices')).catch(() => null),
+          getDocsFromServer(collection(firestoreDb, 'academic_events')).catch(() => null),
+          getDocsFromServer(auditQuery).catch(() => null),
         ]);
 
         const latestCur = dbRef.current;
@@ -2198,6 +2900,7 @@ export function usePortalStore() {
           )
         );
         const fallbackYear = finalSettings.academicYear || createDefaultSettings().academicYear;
+        const fallbackSem: SemesterType = finalSettings.semester === 'Genap' ? 'Genap' : 'Ganjil';
         const nextSchedules = schedulesSnap.docs.map((d, idx) =>
           normalizeSchedule(
             stripServerMeta(d.data() as Record<string, unknown>) as Partial<TeachingSchedule>,
@@ -2219,9 +2922,41 @@ export function usePortalStore() {
             fallbackYear
           )
         );
+        const nextGradeMatrices = gradeMatricesSnap
+          ? gradeMatricesSnap.docs.map((d, idx) =>
+              normalizeGradeMatrix(
+                stripServerMeta(d.data() as Record<string, unknown>) as Partial<GradeMatrixConfig>,
+                idx,
+                fallbackYear
+              )
+            )
+          : latestCur.gradeMatrices || [];
+        const nextCalendar = calendarSnap
+          ? calendarSnap.docs
+              .map((d, idx) =>
+                normalizeAcademicEvent(
+                  stripServerMeta(d.data() as Record<string, unknown>) as Partial<AcademicCalendarEvent>,
+                  idx,
+                  fallbackYear,
+                  fallbackSem
+                )
+              )
+              .sort((a, b) => a.startDate.localeCompare(b.startDate))
+          : latestCur.academicEvents;
+        const nextAuditLogs = auditSnap
+          ? auditSnap.docs
+              .map((d, idx) =>
+                normalizeAuditLog(
+                  stripServerMeta(d.data() as Record<string, unknown>) as Partial<AuditLogEntry>,
+                  idx
+                )
+              )
+              .sort((a, b) => b.timestamp.localeCompare(a.timestamp))
+              .slice(0, 300)
+          : latestCur.auditLogs;
 
-        const emailLower = normalizeEmailId(latestCur.session.email);
-        const currentAcc = nextAccounts.find((a) => normalizeEmailId(a.email) === emailLower);
+        const latestEmailLower = normalizeEmailId(latestCur.session.email);
+        const currentAcc = nextAccounts.find((a) => normalizeEmailId(a.email) === latestEmailLower);
 
         const freshDb: PortalDatabase = {
           students: nextStudents,
@@ -2230,12 +2965,15 @@ export function usePortalStore() {
           accounts: nextAccounts,
           journals: nextJournals,
           grades: nextGrades,
+          gradeMatrices: nextGradeMatrices,
+          academicEvents: nextCalendar,
+          auditLogs: nextAuditLogs,
           settings: finalSettings,
           session: {
             ...latestCur.session,
             userName: currentAcc?.name || latestCur.session.userName,
             userRole:
-              emailLower === DEFAULT_ADMIN_EMAIL
+              latestEmailLower === DEFAULT_ADMIN_EMAIL
                 ? 'Admin'
                 : currentAcc?.role || latestCur.session.userRole,
             username: currentAcc?.username || latestCur.session.username,
@@ -2247,6 +2985,9 @@ export function usePortalStore() {
         };
 
         setDb(freshDb);
+        if (caps.isAdmin) {
+          void syncStaffScopesToFirestore(freshDb);
+        }
         if (!caps.isReadOnlyMonitor) {
           await pushSnapshotToServer(freshDb, true);
         }
@@ -2291,6 +3032,9 @@ export function usePortalStore() {
           accounts?: UserAccount[];
           journals?: JournalEntry[];
           grades?: GradeEntry[];
+          gradeMatrices?: GradeMatrixConfig[];
+          academicEvents?: AcademicCalendarEvent[];
+          auditLogs?: AuditLogEntry[];
           settings?: SystemSettings;
         } | null;
         meta?: { lastLocalEditAt?: number; lastFirestoreSyncAt?: number };
@@ -2304,6 +3048,7 @@ export function usePortalStore() {
           : latestCur.settings;
         const keepLocalPeriod = localPeriodLockRef.current && !isSessionAdmin(latestCur.session);
         const fallbackYear = nextSettings.academicYear || createDefaultSettings().academicYear;
+        const fallbackSem: SemesterType = nextSettings.semester === 'Genap' ? 'Genap' : 'Ganjil';
 
         const freshDb: PortalDatabase = {
           students: Array.isArray(snapDb.students)
@@ -2324,6 +3069,20 @@ export function usePortalStore() {
           grades: Array.isArray(snapDb.grades)
             ? snapDb.grades.map((g, idx) => normalizeGrade(g, idx, fallbackYear))
             : latestCur.grades,
+          gradeMatrices: Array.isArray(snapDb.gradeMatrices)
+            ? snapDb.gradeMatrices.map((m, idx) => normalizeGradeMatrix(m, idx, fallbackYear))
+            : latestCur.gradeMatrices || [],
+          academicEvents: Array.isArray(snapDb.academicEvents)
+            ? snapDb.academicEvents
+                .map((ev, idx) => normalizeAcademicEvent(ev, idx, fallbackYear, fallbackSem))
+                .sort((a, b) => a.startDate.localeCompare(b.startDate))
+            : latestCur.academicEvents,
+          auditLogs: Array.isArray(snapDb.auditLogs)
+            ? snapDb.auditLogs
+                .map((l, idx) => normalizeAuditLog(l, idx))
+                .sort((a, b) => b.timestamp.localeCompare(a.timestamp))
+                .slice(0, 300)
+            : latestCur.auditLogs,
           settings: nextSettings,
           session: {
             ...latestCur.session,
@@ -2372,7 +3131,27 @@ export function usePortalStore() {
     promoteLocalServerEditsToFirestore,
     pushSnapshotToServer,
     syncAdminCredentialsWithCloud,
+    syncStaffScopesToFirestore,
   ]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    let timer: number | null = null;
+    const handleOnline = () => {
+      if (!dbRef.current.session.isLoggedIn) return;
+      if (timer !== null) window.clearTimeout(timer);
+      timer = window.setTimeout(() => {
+        if (dbRef.current.session.isLoggedIn && !syncingNowRef.current) {
+          void syncDatabaseNow();
+        }
+      }, 1500);
+    };
+    window.addEventListener('online', handleOnline);
+    return () => {
+      window.removeEventListener('online', handleOnline);
+      if (timer !== null) window.clearTimeout(timer);
+    };
+  }, [syncDatabaseNow]);
 
   const loginWithGoogle = useCallback(
     async (academicYear: string, semester: SemesterType, applyPeriodOverride = false) => {
@@ -2449,6 +3228,9 @@ export function usePortalStore() {
               accounts?: UserAccount[];
               journals?: JournalEntry[];
               grades?: GradeEntry[];
+              gradeMatrices?: GradeMatrixConfig[];
+              academicEvents?: AcademicCalendarEvent[];
+              auditLogs?: AuditLogEntry[];
               settings?: SystemSettings;
             } | null;
           };
@@ -2539,6 +3321,24 @@ export function usePortalStore() {
         const normalizedGrades = Array.isArray(snapDb?.grades)
           ? snapDb.grades.map((g, idx) => normalizeGrade(g, idx, mergedSettings.academicYear))
           : [];
+        const normalizedGradeMatrices = Array.isArray(snapDb?.gradeMatrices)
+          ? snapDb.gradeMatrices.map((m, idx) =>
+              normalizeGradeMatrix(m, idx, mergedSettings.academicYear)
+            )
+          : [];
+        const normalizedAcademicEvents = Array.isArray(snapDb?.academicEvents)
+          ? snapDb.academicEvents
+              .map((ev, idx) =>
+                normalizeAcademicEvent(ev, idx, mergedSettings.academicYear, mergedSettings.semester)
+              )
+              .sort((a, b) => a.startDate.localeCompare(b.startDate))
+          : [];
+        const normalizedAuditLogs = Array.isArray(snapDb?.auditLogs)
+          ? snapDb.auditLogs
+              .map((l, idx) => normalizeAuditLog(l, idx))
+              .sort((a, b) => b.timestamp.localeCompare(a.timestamp))
+              .slice(0, 300)
+          : [];
 
         const extraYears = addMissingAcademicYearsToMaster(
           mergedSettings.masterAcademicYears,
@@ -2546,6 +3346,7 @@ export function usePortalStore() {
             ...normalizedSchedules.map((s) => s.academicYear),
             ...normalizedJournals.map((j) => j.academicYear),
             ...normalizedGrades.map((g) => g.academicYear),
+            ...normalizedGradeMatrices.map((m) => m.academicYear),
           ]
         );
         const finalMergedSettings = extraYears
@@ -2563,6 +3364,9 @@ export function usePortalStore() {
           accounts: finalAccounts,
           journals: normalizedJournals,
           grades: normalizedGrades,
+          gradeMatrices: normalizedGradeMatrices,
+          academicEvents: normalizedAcademicEvents,
+          auditLogs: normalizedAuditLogs,
           settings: finalMergedSettings,
           session: {
             isLoggedIn: true,
@@ -2646,14 +3450,28 @@ export function usePortalStore() {
     }
   }, [applyPublicIdentity, cleanupListeners, pushSnapshotToServer, syncAdminCredentialsWithCloud]);
 
+  const persistAuditLogAsync = useCallback(async (entry: AuditLogEntry | null): Promise<void> => {
+    if (!entry || authModeRef.current !== 'google' || !auth.currentUser) return;
+    try {
+      await setDoc(doc(firestoreDb, 'audit_logs', entry.id), {
+        ...stripUndefined(entry),
+        serverCreatedAt: serverTimestamp(),
+        serverUpdatedAt: serverTimestamp(),
+      });
+    } catch {
+      // Non-fatal: audit log write failure must never abort primary data operations
+    }
+  }, []);
+
   // Journals
   const upsertJournal = useCallback(
     (entry: JournalEntry) => {
       const cur = dbRef.current;
-      if (!getRoleCapabilities(cur.session.userRole, cur.session.email).canWriteJournals) {
+      const roleScope = resolveUserRoleScope(cur);
+      if (!roleScope.caps.canWriteJournals) {
         return;
       }
-      const isAdminUser = isSessionAdmin(cur.session);
+      const isAdminUser = roleScope.caps.isAdmin;
       const safeId = toFirestoreSafeId(entry.id);
       const existing = cur.journals.find((j) => j.id === safeId);
       const existsLocally = Boolean(existing);
@@ -2671,11 +3489,22 @@ export function usePortalStore() {
         fallbackYear
       );
 
-      const nextYears = addMissingAcademicYearsToMaster(cur.settings.masterAcademicYears, [
-        cleanEntry.academicYear,
-      ]);
+      if (!isAdminUser) {
+        if (!roleScope.canWriteJournalFor(cleanEntry.className, cleanEntry.subject)) {
+          return;
+        }
+        if (existing && !roleScope.canWriteJournalFor(existing.className, existing.subject)) {
+          return;
+        }
+      }
 
-      const nextDb: PortalDatabase = {
+      const nextYears = isAdminUser
+        ? addMissingAcademicYearsToMaster(cur.settings.masterAcademicYears, [
+            cleanEntry.academicYear,
+          ])
+        : null;
+
+      const baseNextDb: PortalDatabase = {
         ...cur,
         journals: existsLocally
           ? cur.journals.map((j) => (j.id === safeId ? cleanEntry : j))
@@ -2684,6 +3513,16 @@ export function usePortalStore() {
           ? { ...cur.settings, masterAcademicYears: nextYears }
           : cur.settings,
       };
+      const statusLabel = cleanEntry.status === 'Direncanakan' ? 'rencana jurnal' : 'jurnal';
+      const auditEntry = buildAuditLogEntry(cur, {
+        action: existsLocally ? 'update' : 'create',
+        entityType: 'journal',
+        entityId: safeId,
+        summary: `${existsLocally ? 'Memperbarui' : 'Mencatat'} ${statusLabel} ${cleanEntry.className} • ${cleanEntry.subject} (${cleanEntry.date})`,
+        academicYear: cleanEntry.academicYear,
+        semester: cleanEntry.semester,
+      });
+      const nextDb = appendAuditLogToDb(baseNextDb, auditEntry);
       setDb(nextDb);
 
       if (authModeRef.current === 'credentials') {
@@ -2721,6 +3560,7 @@ export function usePortalStore() {
               });
             }
           }
+          await persistAuditLogAsync(auditEntry);
           await pushSnapshotToServer(nextDb, true);
         } catch (err) {
           reportFirestoreError(
@@ -2731,16 +3571,17 @@ export function usePortalStore() {
         }
       });
     },
-    [pushSnapshotToServer, reportFirestoreError, trackSyncWrite]
+    [persistAuditLogAsync, pushSnapshotToServer, reportFirestoreError, trackSyncWrite]
   );
 
   const importJournalsBatch = useCallback(
     (incoming: Omit<JournalEntry, 'id' | 'createdAt'>[]) => {
       const cur = dbRef.current;
-      if (!getRoleCapabilities(cur.session.userRole, cur.session.email).canWriteJournals) {
+      const roleScope = resolveUserRoleScope(cur);
+      if (!roleScope.caps.canWriteJournals) {
         return 0;
       }
-      const isAdminUser = isSessionAdmin(cur.session);
+      const isAdminUser = roleScope.caps.isAdmin;
       const createdEntries: JournalEntry[] = [];
       const newClasses = new Set(cur.settings.masterClasses);
       const newSubjects = new Set(cur.settings.masterSubjects);
@@ -2749,8 +3590,6 @@ export function usePortalStore() {
 
       incoming.forEach((item, idx) => {
         if (!item.topic.trim() || !item.className.trim()) return;
-        newClasses.add(item.className);
-        if (item.subject) newSubjects.add(item.subject);
         const id = `jrn-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 6)}`;
         const entry = normalizeJournal(
           {
@@ -2763,28 +3602,52 @@ export function usePortalStore() {
           idx,
           fallbackYear
         );
+        if (!isAdminUser && !roleScope.canWriteJournalFor(entry.className, entry.subject)) {
+          return;
+        }
+        if (isAdminUser) {
+          newClasses.add(entry.className);
+          if (entry.subject) newSubjects.add(entry.subject);
+        }
         createdEntries.push(entry);
       });
 
       if (createdEntries.length === 0) return 0;
 
-      const updatedClasses = Array.from(newClasses).slice(0, 100);
-      const updatedSubjects = Array.from(newSubjects).slice(0, 100);
-      const updatedYears = addMissingAcademicYearsToMaster(
-        cur.settings.masterAcademicYears,
-        createdEntries.map((e) => e.academicYear)
-      );
+      const updatedClasses = isAdminUser ? Array.from(newClasses).slice(0, 100) : cur.settings.masterClasses;
+      const updatedSubjects = isAdminUser ? Array.from(newSubjects).slice(0, 100) : cur.settings.masterSubjects;
+      const updatedYears = isAdminUser
+        ? addMissingAcademicYearsToMaster(
+            cur.settings.masterAcademicYears,
+            createdEntries.map((e) => e.academicYear)
+          )
+        : null;
 
-      const nextDb: PortalDatabase = {
+      const baseNextDb: PortalDatabase = {
         ...cur,
         journals: [...createdEntries.reverse(), ...cur.journals],
-        settings: {
-          ...cur.settings,
-          masterClasses: updatedClasses,
-          masterSubjects: updatedSubjects,
-          masterAcademicYears: updatedYears || cur.settings.masterAcademicYears,
-        },
+        settings: isAdminUser
+          ? {
+              ...cur.settings,
+              masterClasses: updatedClasses,
+              masterSubjects: updatedSubjects,
+              masterAcademicYears: updatedYears || cur.settings.masterAcademicYears,
+            }
+          : cur.settings,
       };
+      const plannedImportCount = createdEntries.filter((e) => e.status === 'Direncanakan').length;
+      const auditEntry = buildAuditLogEntry(cur, {
+        action: 'import',
+        entityType: 'journal',
+        entityId: 'batch',
+        summary:
+          plannedImportCount > 0
+            ? `Mengimpor ${createdEntries.length} jurnal (${plannedImportCount} rencana/draft)`
+            : `Mengimpor ${createdEntries.length} jurnal mengajar`,
+        academicYear: fallbackYear,
+        semester: fallbackSem,
+      });
+      const nextDb = appendAuditLogToDb(baseNextDb, auditEntry);
       setDb(nextDb);
 
       if (authModeRef.current === 'credentials') {
@@ -2821,6 +3684,7 @@ export function usePortalStore() {
             }
           }
           await commitBatchChunked(ops);
+          await persistAuditLogAsync(auditEntry);
           await pushSnapshotToServer(nextDb, true);
         } catch (err) {
           reportFirestoreError(err, OperationType.WRITE, 'journals');
@@ -2829,20 +3693,36 @@ export function usePortalStore() {
 
       return createdEntries.length;
     },
-    [pushSnapshotToServer, reportFirestoreError, trackSyncWrite]
+    [persistAuditLogAsync, pushSnapshotToServer, reportFirestoreError, trackSyncWrite]
   );
 
   const deleteJournals = useCallback(
     (ids: string[]) => {
       if (ids.length === 0) return;
-      if (!getRoleCapabilities(dbRef.current.session.userRole, dbRef.current.session.email).canWriteJournals) {
+      const cur = dbRef.current;
+      const roleScope = resolveUserRoleScope(cur);
+      if (!roleScope.caps.canWriteJournals) {
         return;
       }
-      const idSet = new Set(ids);
-      const nextDb: PortalDatabase = {
-        ...dbRef.current,
-        journals: dbRef.current.journals.filter((j) => !idSet.has(j.id)),
+      const isAdminUser = roleScope.caps.isAdmin;
+      const reqIdSet = new Set(ids);
+      const allowedIds = cur.journals
+        .filter((j) => reqIdSet.has(j.id) && (isAdminUser || roleScope.canWriteJournalFor(j.className, j.subject)))
+        .map((j) => j.id);
+      if (allowedIds.length === 0) return;
+
+      const idSet = new Set(allowedIds);
+      const baseNextDb: PortalDatabase = {
+        ...cur,
+        journals: cur.journals.filter((j) => !idSet.has(j.id)),
       };
+      const auditEntry = buildAuditLogEntry(cur, {
+        action: 'delete',
+        entityType: 'journal',
+        entityId: 'batch',
+        summary: `Menghapus ${allowedIds.length} jurnal mengajar`,
+      });
+      const nextDb = appendAuditLogToDb(baseNextDb, auditEntry);
       setDb(nextDb);
 
       if (authModeRef.current === 'credentials') {
@@ -2850,7 +3730,7 @@ export function usePortalStore() {
         return;
       }
 
-      const ops: BatchWriteOp[] = ids.map((id) => ({
+      const ops: BatchWriteOp[] = allowedIds.map((id) => ({
         type: 'delete',
         collectionName: 'journals',
         docId: id,
@@ -2858,42 +3738,63 @@ export function usePortalStore() {
       void trackSyncWrite(async () => {
         try {
           await commitBatchChunked(ops);
+          await persistAuditLogAsync(auditEntry);
           await pushSnapshotToServer(nextDb, true);
         } catch (err) {
           reportFirestoreError(err, OperationType.DELETE, 'journals');
         }
       });
     },
-    [pushSnapshotToServer, reportFirestoreError, trackSyncWrite]
+    [persistAuditLogAsync, pushSnapshotToServer, reportFirestoreError, trackSyncWrite]
   );
 
   const batchUpdateJournals = useCallback(
     (updatedJournals: JournalEntry[]) => {
       if (updatedJournals.length === 0) return;
       const cur = dbRef.current;
-      if (!getRoleCapabilities(cur.session.userRole, cur.session.email).canWriteJournals) {
+      const roleScope = resolveUserRoleScope(cur);
+      if (!roleScope.caps.canWriteJournals) {
         return;
       }
+      const isAdminUser = roleScope.caps.isAdmin;
       const existingMap = new Map(cur.journals.map((j) => [j.id, j]));
       const fallbackYear = cur.session.academicYear || cur.settings.academicYear || '2025/2026';
       const fallbackSem: SemesterType = cur.session.semester || cur.settings.semester || 'Ganjil';
-      const sanitized = updatedJournals.map((j, idx) => {
-        const existing = existingMap.get(j.id);
-        return normalizeJournal(
-          {
-            ...j,
-            academicYear: j.academicYear || existing?.academicYear || fallbackYear,
-            semester: j.semester || existing?.semester || fallbackSem,
-            createdAt: existing ? existing.createdAt : j.createdAt,
-          },
-          idx
-        );
-      });
+      const sanitized = updatedJournals
+        .map((j, idx) => {
+          const existing = existingMap.get(j.id);
+          return normalizeJournal(
+            {
+              ...j,
+              academicYear: j.academicYear || existing?.academicYear || fallbackYear,
+              semester: j.semester || existing?.semester || fallbackSem,
+              createdAt: existing ? existing.createdAt : j.createdAt,
+            },
+            idx
+          );
+        })
+        .filter((j) => {
+          if (isAdminUser) return true;
+          const existing = existingMap.get(j.id);
+          if (!roleScope.canWriteJournalFor(j.className, j.subject)) return false;
+          if (existing && !roleScope.canWriteJournalFor(existing.className, existing.subject)) return false;
+          return true;
+        });
+      if (sanitized.length === 0) return;
       const map = new Map(sanitized.map((j) => [j.id, j]));
-      const nextDb: PortalDatabase = {
+      const baseNextDb: PortalDatabase = {
         ...cur,
         journals: cur.journals.map((j) => map.get(j.id) ?? j),
       };
+      const auditEntry = buildAuditLogEntry(cur, {
+        action: 'update',
+        entityType: 'journal',
+        entityId: 'batch',
+        summary: `Memperbarui massal ${sanitized.length} jurnal mengajar`,
+        academicYear: fallbackYear,
+        semester: fallbackSem,
+      });
+      const nextDb = appendAuditLogToDb(baseNextDb, auditEntry);
       setDb(nextDb);
 
       if (authModeRef.current === 'credentials') {
@@ -2913,32 +3814,601 @@ export function usePortalStore() {
       void trackSyncWrite(async () => {
         try {
           await commitBatchChunked(ops);
+          await persistAuditLogAsync(auditEntry);
           await pushSnapshotToServer(nextDb, true);
         } catch (err) {
           reportFirestoreError(err, OperationType.UPDATE, 'journals');
         }
       });
     },
-    [pushSnapshotToServer, reportFirestoreError, trackSyncWrite]
+    [persistAuditLogAsync, pushSnapshotToServer, reportFirestoreError, trackSyncWrite]
+  );
+
+  const importAttendanceBatch = useCallback(
+    (sessions: AttendanceImportSessionInput[]): AttendanceImportBatchResult => {
+      if (sessions.length === 0) {
+        return { updatedCount: 0, createdCount: 0, totalStudentStatuses: 0 };
+      }
+      const cur = dbRef.current;
+      const roleScope = resolveUserRoleScope(cur);
+      if (!roleScope.caps.canWriteJournals) {
+        return { updatedCount: 0, createdCount: 0, totalStudentStatuses: 0 };
+      }
+      const isAdminUser = roleScope.caps.isAdmin;
+      const targetYear =
+        (cur.session.academicYear || cur.settings.academicYear || createDefaultSettings().academicYear).trim();
+      const targetSem: SemesterType =
+        cur.session.semester || cur.settings.semester || 'Ganjil';
+      const periodStudents = getStudentsForPeriod(cur.students, cur.settings, targetYear, targetSem);
+      const periodMaster = resolvePeriodMasterConfig(cur.settings, targetYear, targetSem);
+      const specialMemberships =
+        periodMaster.specialClassMemberships || cur.settings.specialClassMemberships;
+
+      const journalMap = new Map<string, JournalEntry>(
+        cur.journals.map((j) => [j.id, j])
+      );
+      const updatedMap = new Map<string, JournalEntry>();
+      const createdMap = new Map<string, JournalEntry>();
+      const touchedClasses = new Set<string>();
+      const newClasses = new Set(cur.settings.masterClasses);
+      const newSubjects = new Set(cur.settings.masterSubjects);
+      let totalStudentStatuses = 0;
+
+      const findMatchingJournal = (
+        existingId: string | undefined,
+        cls: string,
+        subjLower: string,
+        isoDate: string,
+        jam: string
+      ): JournalEntry | undefined => {
+        if (existingId && journalMap.has(existingId)) {
+          return journalMap.get(existingId);
+        }
+        const candidates = Array.from(journalMap.values()).filter(
+          (j) =>
+            j.academicYear === targetYear &&
+            j.semester === targetSem &&
+            j.className === cls &&
+            j.subject.trim().toLowerCase() === subjLower &&
+            j.date === isoDate
+        );
+        if (candidates.length === 0) return undefined;
+        if (jam) {
+          const exactJam = candidates.find(
+            (c) => (c.jamKe || '').trim().toLowerCase() === jam.toLowerCase()
+          );
+          if (exactJam) return exactJam;
+        }
+        return candidates[0];
+      };
+
+      sessions.forEach((item, idx) => {
+        const cleanClass = clampStr(item.className.trim(), 64);
+        const cleanSubject = clampStr(item.subject.trim(), 120);
+        const cleanDate = clampStr(normalizeDateToISO(item.date, ''), 32);
+        const cleanJam = clampStr((item.jamKe || '').trim(), 32);
+        if (!cleanClass || !cleanSubject || !cleanDate) return;
+
+        if (!isAdminUser && !roleScope.canWriteJournalFor(cleanClass, cleanSubject)) {
+          return;
+        }
+
+        const existing = findMatchingJournal(
+          item.existingJournalId,
+          cleanClass,
+          cleanSubject.toLowerCase(),
+          cleanDate,
+          cleanJam
+        );
+        if (
+          existing &&
+          !isAdminUser &&
+          !roleScope.canWriteJournalFor(existing.className, existing.subject)
+        ) {
+          return;
+        }
+
+        const classStudents = getStudentsForClass(
+          periodStudents,
+          cleanClass,
+          specialMemberships
+        );
+        const baseAttendance: Record<string, AttendanceRecord> = existing
+          ? { ...existing.attendance }
+          : {};
+        classStudents.forEach((s) => {
+          if (!baseAttendance[s.id]) {
+            baseAttendance[s.id] = { status: 'H', note: '' };
+          }
+        });
+
+        let appliedCountForSession = 0;
+        Object.entries(item.attendance || {}).forEach(([studentId, rec]) => {
+          if (!studentId || !rec) return;
+          const validStatus =
+            rec.status === 'H' ||
+            rec.status === 'S' ||
+            rec.status === 'I' ||
+            rec.status === 'A' ||
+            rec.status === 'D'
+              ? rec.status
+              : 'H';
+          baseAttendance[studentId] = {
+            status: validStatus,
+            note: clampStr((rec.note ?? baseAttendance[studentId]?.note ?? '').trim(), 300),
+          };
+          appliedCountForSession += 1;
+        });
+
+        if (appliedCountForSession === 0 && !existing) {
+          return;
+        }
+        totalStudentStatuses += appliedCountForSession;
+        touchedClasses.add(cleanClass);
+
+        if (isAdminUser) {
+          newClasses.add(cleanClass);
+          newSubjects.add(cleanSubject);
+        }
+
+        if (existing) {
+          const merged = normalizeJournal(
+            {
+              ...existing,
+              jamKe: existing.jamKe || cleanJam || '1-2',
+              topic:
+                existing.topic && existing.topic !== '-'
+                  ? existing.topic
+                  : clampStr(item.topic.trim(), 300) || 'Pertemuan KBM',
+              activity:
+                existing.activity && existing.activity !== '-'
+                  ? existing.activity
+                  : clampStr((item.activity || '').trim(), 2000) || '-',
+              attendance: baseAttendance,
+              status: item.status || 'Terlaksana',
+            },
+            idx,
+            targetYear
+          );
+          journalMap.set(existing.id, merged);
+          updatedMap.set(existing.id, merged);
+        } else {
+          const newId = toFirestoreSafeId(
+            `jrn-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 6)}`
+          );
+          const created = normalizeJournal(
+            {
+              id: newId,
+              date: cleanDate,
+              jamKe: cleanJam || '1-2',
+              className: cleanClass,
+              subject: cleanSubject,
+              topic: clampStr(item.topic.trim(), 300) || 'Pertemuan KBM',
+              activity: clampStr((item.activity || '').trim(), 2000) || '-',
+              academicYear: targetYear,
+              semester: targetSem,
+              attendance: baseAttendance,
+              status: item.status || 'Terlaksana',
+              createdAt: new Date().toISOString(),
+            },
+            idx,
+            targetYear
+          );
+          journalMap.set(created.id, created);
+          createdMap.set(created.id, created);
+        }
+      });
+
+      const updatedList = Array.from(updatedMap.values());
+      const createdList = Array.from(createdMap.values());
+      if (updatedList.length === 0 && createdList.length === 0) {
+        return { updatedCount: 0, createdCount: 0, totalStudentStatuses: 0 };
+      }
+
+      const nextJournalList: JournalEntry[] = [
+        ...createdList.slice().reverse(),
+        ...cur.journals.map((j) => updatedMap.get(j.id) ?? j),
+      ];
+      const updatedClasses = isAdminUser
+        ? Array.from(newClasses).slice(0, 100)
+        : cur.settings.masterClasses;
+      const updatedSubjects = isAdminUser
+        ? Array.from(newSubjects).slice(0, 100)
+        : cur.settings.masterSubjects;
+      const updatedYears = isAdminUser
+        ? addMissingAcademicYearsToMaster(cur.settings.masterAcademicYears, [targetYear])
+        : null;
+
+      const baseNextDb: PortalDatabase = {
+        ...cur,
+        journals: nextJournalList,
+        settings: isAdminUser
+          ? {
+              ...cur.settings,
+              masterClasses: updatedClasses,
+              masterSubjects: updatedSubjects,
+              masterAcademicYears: updatedYears || cur.settings.masterAcademicYears,
+            }
+          : cur.settings,
+      };
+      const classesSummary = Array.from(touchedClasses)
+        .sort(compareClassNames)
+        .join(', ');
+      const auditEntry = buildAuditLogEntry(cur, {
+        action: 'import',
+        entityType: 'journal',
+        entityId: 'attendance-batch',
+        summary: `Mengimpor kehadiran ${updatedList.length + createdList.length} pertemuan (${totalStudentStatuses} status siswa) kelas ${classesSummary}`,
+        academicYear: targetYear,
+        semester: targetSem,
+      });
+      const nextDb = appendAuditLogToDb(baseNextDb, auditEntry);
+      setDb(nextDb);
+
+      if (authModeRef.current === 'credentials') {
+        void trackSyncWrite(() => pushSnapshotToServer(nextDb), false);
+        return {
+          updatedCount: updatedList.length,
+          createdCount: createdList.length,
+          totalStudentStatuses,
+        };
+      }
+
+      void trackSyncWrite(async () => {
+        try {
+          const ops: BatchWriteOp[] = [];
+          const existingSnap = await getDocs(collection(firestoreDb, 'journals'));
+          const existingIdSet = new Set(existingSnap.docs.map((d) => d.id));
+          [...updatedList, ...createdList].forEach((entry) => {
+            const existsInDb = existingIdSet.has(entry.id);
+            ops.push({
+              type: existsInDb ? 'update' : 'set',
+              collectionName: 'journals',
+              docId: entry.id,
+              data: existsInDb
+                ? { ...entry, serverUpdatedAt: serverTimestamp() }
+                : {
+                    ...entry,
+                    serverCreatedAt: serverTimestamp(),
+                    serverUpdatedAt: serverTimestamp(),
+                  },
+            });
+          });
+          if (isAdminUser) {
+            const settingsSnap = await getDoc(doc(firestoreDb, 'settings', 'global'));
+            if (settingsSnap.exists()) {
+              ops.push({
+                type: 'update',
+                collectionName: 'settings',
+                docId: 'global',
+                data: {
+                  masterClasses: updatedClasses,
+                  masterSubjects: updatedSubjects,
+                  ...(updatedYears ? { masterAcademicYears: updatedYears } : {}),
+                  serverUpdatedAt: serverTimestamp(),
+                },
+              });
+            }
+          }
+          await commitBatchChunked(ops);
+          await persistAuditLogAsync(auditEntry);
+          await pushSnapshotToServer(nextDb, true);
+        } catch (err) {
+          reportFirestoreError(err, OperationType.WRITE, 'importAttendanceBatch');
+        }
+      });
+
+      return {
+        updatedCount: updatedList.length,
+        createdCount: createdList.length,
+        totalStudentStatuses,
+      };
+    },
+    [persistAuditLogAsync, pushSnapshotToServer, reportFirestoreError, trackSyncWrite]
+  );
+
+  const moveJournalsClass = useCallback(
+    (params: {
+      sourceClass: string;
+      targetClass: string;
+      journalIds?: string[];
+      subject?: string;
+      attendanceMapping: 'preserve_by_order' | 'reset_present';
+      overwriteExisting?: boolean;
+      deleteSource?: boolean;
+    }): MoveJournalsClassResult => {
+      const cur = dbRef.current;
+      const roleScope = resolveUserRoleScope(cur);
+      if (!roleScope.caps.canWriteJournals) {
+        return { movedCount: 0, skippedConflict: 0, deletedSourceCount: 0, skippedForbidden: 0 };
+      }
+      const isAdminUser = roleScope.caps.isAdmin;
+      const cleanSource = clampStr(params.sourceClass.trim(), 64);
+      const cleanTarget = clampStr(params.targetClass.trim(), 64);
+      if (
+        !cleanSource ||
+        !cleanTarget ||
+        cleanSource.toLowerCase() === cleanTarget.toLowerCase()
+      ) {
+        return { movedCount: 0, skippedConflict: 0, deletedSourceCount: 0, skippedForbidden: 0 };
+      }
+
+      const targetYear =
+        (cur.session.academicYear || cur.settings.academicYear || createDefaultSettings().academicYear).trim();
+      const targetSem: SemesterType =
+        cur.session.semester || cur.settings.semester || 'Ganjil';
+      const idSet =
+        params.journalIds && params.journalIds.length > 0 ? new Set(params.journalIds) : null;
+      const subjectFilterLower = (params.subject || '').trim().toLowerCase();
+      const overwriteExisting = Boolean(params.overwriteExisting);
+      const deleteSource = params.deleteSource !== false;
+
+      const candidateJournals = cur.journals.filter((j) => {
+        if (j.academicYear !== targetYear || j.semester !== targetSem) return false;
+        if (j.className !== cleanSource) return false;
+        if (idSet && !idSet.has(j.id)) return false;
+        if (
+          subjectFilterLower &&
+          subjectFilterLower !== 'all' &&
+          j.subject.trim().toLowerCase() !== subjectFilterLower
+        ) {
+          return false;
+        }
+        return true;
+      });
+
+      if (candidateJournals.length === 0) {
+        return { movedCount: 0, skippedConflict: 0, deletedSourceCount: 0, skippedForbidden: 0 };
+      }
+
+      const periodStudents = getStudentsForPeriod(cur.students, cur.settings, targetYear, targetSem);
+      const periodMaster = resolvePeriodMasterConfig(cur.settings, targetYear, targetSem);
+      const specialMemberships =
+        periodMaster.specialClassMemberships || cur.settings.specialClassMemberships;
+
+      const sourceStudents = getStudentsForClass(
+        periodStudents,
+        cleanSource,
+        specialMemberships
+      ).sort(compareStudentsByClassAndAbsent);
+      const targetStudents = getStudentsForClass(
+        periodStudents,
+        cleanTarget,
+        specialMemberships
+      ).sort(compareStudentsByClassAndAbsent);
+
+      const journalMap = new Map<string, JournalEntry>(
+        cur.journals.map((j) => [j.id, j])
+      );
+      const upsertedJournals: JournalEntry[] = [];
+      const createdJournals: JournalEntry[] = [];
+      const deletedIds: string[] = [];
+      let skippedConflict = 0;
+      let skippedForbidden = 0;
+      const nowIso = new Date().toISOString();
+
+      const buildTargetAttendance = (oldAtt: Record<string, AttendanceRecord>) => {
+        const nextAtt: Record<string, AttendanceRecord> = {};
+        const matchedTargetIds = new Set<string>();
+        targetStudents.forEach((st) => {
+          const direct = oldAtt[st.id];
+          if (direct) {
+            nextAtt[st.id] = {
+              status: direct.status,
+              note: clampStr(direct.note || '', 300),
+            };
+            matchedTargetIds.add(st.id);
+          } else {
+            nextAtt[st.id] = { status: 'H', note: '' };
+          }
+        });
+
+        if (params.attendanceMapping === 'preserve_by_order') {
+          sourceStudents.forEach((srcStu, srcIdx) => {
+            if (matchedTargetIds.has(srcStu.id)) return;
+            const srcRec = oldAtt[srcStu.id];
+            if (!srcRec) return;
+
+            const absKey = (srcStu.absentNo || '').trim().replace(/^0+/, '');
+            let tgtStu =
+              absKey
+                ? targetStudents.find(
+                    (t) =>
+                      !matchedTargetIds.has(t.id) &&
+                      (t.absentNo || '').trim().replace(/^0+/, '') === absKey
+                  )
+                : undefined;
+
+            if (!tgtStu && srcIdx < targetStudents.length && !matchedTargetIds.has(targetStudents[srcIdx].id)) {
+              tgtStu = targetStudents[srcIdx];
+            }
+
+            if (tgtStu) {
+              nextAtt[tgtStu.id] = {
+                status: srcRec.status,
+                note: clampStr(srcRec.note || '', 300),
+              };
+              matchedTargetIds.add(tgtStu.id);
+            }
+          });
+        }
+        return nextAtt;
+      };
+
+      candidateJournals.forEach((oldEntry, idx) => {
+        if (
+          !isAdminUser &&
+          (!roleScope.canWriteJournalFor(oldEntry.className, oldEntry.subject) ||
+            !roleScope.canWriteJournalFor(cleanTarget, oldEntry.subject))
+        ) {
+          skippedForbidden += 1;
+          return;
+        }
+
+        const conflictEntry = Array.from(journalMap.values()).find(
+          (j) =>
+            j.id !== oldEntry.id &&
+            j.academicYear === targetYear &&
+            j.semester === targetSem &&
+            j.className === cleanTarget &&
+            j.date === oldEntry.date &&
+            j.subject.trim().toLowerCase() === oldEntry.subject.trim().toLowerCase() &&
+            (j.jamKe || '').trim().toLowerCase() === (oldEntry.jamKe || '').trim().toLowerCase()
+        );
+
+        if (conflictEntry && !overwriteExisting) {
+          skippedConflict += 1;
+          return;
+        }
+
+        const nextAttendance = buildTargetAttendance(oldEntry.attendance || {});
+
+        if (conflictEntry) {
+          const updatedTarget = normalizeJournal(
+            {
+              ...conflictEntry,
+              topic: oldEntry.topic || conflictEntry.topic,
+              activity: oldEntry.activity || conflictEntry.activity,
+              status: oldEntry.status || conflictEntry.status || 'Terlaksana',
+              attendance: nextAttendance,
+            },
+            idx,
+            targetYear
+          );
+          journalMap.set(conflictEntry.id, updatedTarget);
+          upsertedJournals.push(updatedTarget);
+        } else {
+          const newId = toFirestoreSafeId(
+            `jrn-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 6)}`
+          );
+          const migrated = normalizeJournal(
+            {
+              ...oldEntry,
+              id: newId,
+              className: cleanTarget,
+              attendance: nextAttendance,
+              createdAt: nowIso,
+            },
+            idx,
+            targetYear
+          );
+          journalMap.set(migrated.id, migrated);
+          upsertedJournals.push(migrated);
+          createdJournals.push(migrated);
+        }
+
+        if (deleteSource) {
+          journalMap.delete(oldEntry.id);
+          deletedIds.push(oldEntry.id);
+        }
+      });
+
+      if (upsertedJournals.length === 0) {
+        return {
+          movedCount: 0,
+          skippedConflict,
+          deletedSourceCount: 0,
+          skippedForbidden,
+        };
+      }
+
+      const deletedSet = new Set(deletedIds);
+      const updatedMap = new Map(upsertedJournals.map((u) => [u.id, u]));
+      const nextJournalList: JournalEntry[] = [
+        ...createdJournals.slice().reverse(),
+        ...cur.journals
+          .filter((j) => !deletedSet.has(j.id))
+          .map((j) => updatedMap.get(j.id) ?? j),
+      ];
+
+      const baseNextDb: PortalDatabase = {
+        ...cur,
+        journals: nextJournalList,
+      };
+      const auditEntry = buildAuditLogEntry(cur, {
+        action: 'update',
+        entityType: 'journal',
+        entityId: 'move-class',
+        summary: `${deleteSource ? 'Memindahkan' : 'Menyalin'} ${upsertedJournals.length} pertemuan kehadiran dari kelas "${cleanSource}" ke "${cleanTarget}"`,
+        academicYear: targetYear,
+        semester: targetSem,
+      });
+      const nextDb = appendAuditLogToDb(baseNextDb, auditEntry);
+      setDb(nextDb);
+
+      if (authModeRef.current === 'credentials') {
+        void trackSyncWrite(() => pushSnapshotToServer(nextDb), false);
+        return {
+          movedCount: upsertedJournals.length,
+          skippedConflict,
+          deletedSourceCount: deletedIds.length,
+          skippedForbidden,
+        };
+      }
+
+      void trackSyncWrite(async () => {
+        try {
+          const ops: BatchWriteOp[] = [];
+          const existingSnap = await getDocs(collection(firestoreDb, 'journals'));
+          const existingIdSet = new Set(existingSnap.docs.map((d) => d.id));
+          upsertedJournals.forEach((j) => {
+            const existsInDb = existingIdSet.has(j.id);
+            ops.push({
+              type: existsInDb ? 'update' : 'set',
+              collectionName: 'journals',
+              docId: j.id,
+              data: existsInDb
+                ? { ...j, serverUpdatedAt: serverTimestamp() }
+                : {
+                    ...j,
+                    serverCreatedAt: serverTimestamp(),
+                    serverUpdatedAt: serverTimestamp(),
+                  },
+            });
+          });
+          deletedIds.forEach((jid) => {
+            ops.push({ type: 'delete', collectionName: 'journals', docId: jid });
+          });
+          await commitBatchChunked(ops);
+          await persistAuditLogAsync(auditEntry);
+          await pushSnapshotToServer(nextDb, true);
+        } catch (err) {
+          reportFirestoreError(err, OperationType.WRITE, 'moveJournalsClass');
+        }
+      });
+
+      return {
+        movedCount: upsertedJournals.length,
+        skippedConflict,
+        deletedSourceCount: deletedIds.length,
+        skippedForbidden,
+      };
+    },
+    [persistAuditLogAsync, pushSnapshotToServer, reportFirestoreError, trackSyncWrite]
   );
 
   // Schedules
   const upsertSchedule = useCallback(
     (item: TeachingSchedule) => {
       const cur = dbRef.current;
-      if (!getRoleCapabilities(cur.session.userRole, cur.session.email).canManageSchedules) {
+      const roleScope = resolveUserRoleScope(cur);
+      if (!roleScope.caps.canManageSchedules) {
         return;
       }
-      const isAdminUser = isSessionAdmin(cur.session);
+      const isAdminUser = roleScope.caps.isAdmin;
       const safeId = toFirestoreSafeId(item.id);
       const existing = cur.schedules.find((s) => s.id === safeId);
       const existsLocally = Boolean(existing);
       const fallbackYear = cur.session.academicYear || cur.settings.academicYear || createDefaultSettings().academicYear;
       const fallbackSem: SemesterType = cur.session.semester || cur.settings.semester || 'Ganjil';
+      const defaultTeacherName = !isAdminUser
+        ? roleScope.matchedTeacher?.name || cur.session.userName || item.teacherName
+        : item.teacherName;
       const cleanItem = normalizeSchedule(
         {
           ...item,
           id: safeId,
+          teacherName: (item.teacherName || defaultTeacherName || '').trim(),
           academicYear: item.academicYear || existing?.academicYear || fallbackYear,
           semester: item.semester || existing?.semester || fallbackSem,
         },
@@ -2946,21 +4416,28 @@ export function usePortalStore() {
         fallbackYear
       );
 
+      if (!isAdminUser) {
+        if (!roleScope.isOwnSchedule(cleanItem)) return;
+        if (existing && !roleScope.isOwnSchedule(existing)) return;
+      }
+
       const baseline = resolveBaselinePeriod(cur.settings);
       const targetMaster = resolvePeriodMasterConfig(
         cur.settings,
         cleanItem.academicYear,
         cleanItem.semester
       );
-      const nextYears = addMissingAcademicYearsToMaster(cur.settings.masterAcademicYears, [
-        cleanItem.academicYear,
-      ]);
-      const nextClasses = addMissingClassesToMaster(targetMaster.masterClasses, [
-        cleanItem.className,
-      ]);
-      const nextSubjects = addMissingSubjectsToMaster(targetMaster.masterSubjects, [
-        cleanItem.subject,
-      ]);
+      const nextYears = isAdminUser
+        ? addMissingAcademicYearsToMaster(cur.settings.masterAcademicYears, [
+            cleanItem.academicYear,
+          ])
+        : null;
+      const nextClasses = isAdminUser
+        ? addMissingClassesToMaster(targetMaster.masterClasses, [cleanItem.className])
+        : null;
+      const nextSubjects = isAdminUser
+        ? addMissingSubjectsToMaster(targetMaster.masterSubjects, [cleanItem.subject])
+        : null;
 
       let syncedTeacher: Teacher | null = null;
       const teacherNameLower = cleanItem.teacherName.trim().toLowerCase();
@@ -2986,7 +4463,7 @@ export function usePortalStore() {
             })
           : cur.teachers;
 
-      const hasSettingsUpdate = Boolean(nextYears || nextClasses || nextSubjects);
+      const hasSettingsUpdate = isAdminUser && Boolean(nextYears || nextClasses || nextSubjects);
       const patchedSettings = hasSettingsUpdate
         ? patchActivePeriodMasterFields(
             {
@@ -3002,7 +4479,7 @@ export function usePortalStore() {
           )
         : cur.settings;
 
-      const nextDb: PortalDatabase = {
+      const baseNextDb: PortalDatabase = {
         ...cur,
         schedules: existsLocally
           ? cur.schedules.map((s) => (s.id === safeId ? cleanItem : s))
@@ -3010,6 +4487,15 @@ export function usePortalStore() {
         teachers: nextTeachers,
         settings: patchedSettings,
       };
+      const auditEntry = buildAuditLogEntry(cur, {
+        action: existsLocally ? 'update' : 'create',
+        entityType: 'schedule',
+        entityId: safeId,
+        summary: `${existsLocally ? 'Memperbarui' : 'Menambah'} jadwal ${cleanItem.className} • ${cleanItem.subject} (${cleanItem.day})`,
+        academicYear: cleanItem.academicYear,
+        semester: cleanItem.semester,
+      });
+      const nextDb = appendAuditLogToDb(baseNextDb, auditEntry);
       setDb(nextDb);
 
       if (authModeRef.current === 'credentials') {
@@ -3040,6 +4526,10 @@ export function usePortalStore() {
               });
             }
           }
+          await persistAuditLogAsync(auditEntry);
+          if (isAdminUser) {
+            await syncStaffScopesToFirestore(nextDb);
+          }
           await pushSnapshotToServer(nextDb, true);
         } catch (err) {
           reportFirestoreError(
@@ -3050,20 +4540,24 @@ export function usePortalStore() {
         }
       });
     },
-    [pushSnapshotToServer, reportFirestoreError, trackSyncWrite]
+    [persistAuditLogAsync, pushSnapshotToServer, reportFirestoreError, syncStaffScopesToFirestore, trackSyncWrite]
   );
 
   const importSchedulesBatch = useCallback(
     (incoming: Omit<TeachingSchedule, 'id'>[]) => {
       const cur = dbRef.current;
-      if (!getRoleCapabilities(cur.session.userRole, cur.session.email).canManageSchedules) {
+      const roleScope = resolveUserRoleScope(cur);
+      if (!roleScope.caps.canManageSchedules) {
         return 0;
       }
-      const isAdminUser = isSessionAdmin(cur.session);
+      const isAdminUser = roleScope.caps.isAdmin;
       const ops: BatchWriteOp[] = [];
       const created: TeachingSchedule[] = [];
       const fallbackYear = cur.session.academicYear || cur.settings.academicYear || createDefaultSettings().academicYear;
       const fallbackSem: SemesterType = cur.session.semester || cur.settings.semester || 'Ganjil';
+      const defaultTeacherName = !isAdminUser
+        ? roleScope.matchedTeacher?.name || cur.session.userName || ''
+        : '';
       incoming.forEach((item, idx) => {
         if (!item.className.trim() || !item.subject.trim()) return;
         const id = `sch-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 6)}`;
@@ -3071,12 +4565,14 @@ export function usePortalStore() {
           {
             ...item,
             id,
+            teacherName: (item.teacherName || defaultTeacherName || '').trim(),
             academicYear: item.academicYear || fallbackYear,
             semester: item.semester === 'Genap' ? 'Genap' : item.semester === 'Ganjil' ? 'Ganjil' : fallbackSem,
           },
           idx,
           fallbackYear
         );
+        if (!isAdminUser && !roleScope.isOwnSchedule(record)) return;
         created.push(record);
         ops.push({
           type: 'set',
@@ -3093,46 +4589,50 @@ export function usePortalStore() {
       if (ops.length === 0) return 0;
 
       const baseline = resolveBaselinePeriod(cur.settings);
-      const updatedYears = addMissingAcademicYearsToMaster(
-        cur.settings.masterAcademicYears,
-        created.map((s) => s.academicYear)
-      );
+      const updatedYears = isAdminUser
+        ? addMissingAcademicYearsToMaster(
+            cur.settings.masterAcademicYears,
+            created.map((s) => s.academicYear)
+          )
+        : null;
 
       let workingSettings: SystemSettings = {
         ...cur.settings,
         ...(updatedYears ? { masterAcademicYears: updatedYears } : {}),
       };
       let hasMasterPeriodUpdate = Boolean(updatedYears);
-      const byPeriod = new Map<string, { year: string; sem: SemesterType; classes: string[]; subjects: string[] }>();
-      created.forEach((sch) => {
-        const key = makePeriodKey(sch.academicYear, sch.semester);
-        const bucket = byPeriod.get(key) || {
-          year: sch.academicYear,
-          sem: sch.semester,
-          classes: [],
-          subjects: [],
-        };
-        bucket.classes.push(sch.className);
-        bucket.subjects.push(sch.subject);
-        byPeriod.set(key, bucket);
-      });
-      byPeriod.forEach((bucket) => {
-        const targetMaster = resolvePeriodMasterConfig(workingSettings, bucket.year, bucket.sem);
-        const updatedClasses = addMissingClassesToMaster(targetMaster.masterClasses, bucket.classes);
-        const updatedSubjects = addMissingSubjectsToMaster(targetMaster.masterSubjects, bucket.subjects);
-        if (updatedClasses || updatedSubjects) {
-          hasMasterPeriodUpdate = true;
-          workingSettings = patchActivePeriodMasterFields(
-            workingSettings,
-            {
-              ...(updatedClasses ? { masterClasses: updatedClasses } : {}),
-              ...(updatedSubjects ? { masterSubjects: updatedSubjects } : {}),
-            },
-            bucket.year,
-            bucket.sem
-          );
-        }
-      });
+      if (isAdminUser) {
+        const byPeriod = new Map<string, { year: string; sem: SemesterType; classes: string[]; subjects: string[] }>();
+        created.forEach((sch) => {
+          const key = makePeriodKey(sch.academicYear, sch.semester);
+          const bucket = byPeriod.get(key) || {
+            year: sch.academicYear,
+            sem: sch.semester,
+            classes: [],
+            subjects: [],
+          };
+          bucket.classes.push(sch.className);
+          bucket.subjects.push(sch.subject);
+          byPeriod.set(key, bucket);
+        });
+        byPeriod.forEach((bucket) => {
+          const targetMaster = resolvePeriodMasterConfig(workingSettings, bucket.year, bucket.sem);
+          const updatedClasses = addMissingClassesToMaster(targetMaster.masterClasses, bucket.classes);
+          const updatedSubjects = addMissingSubjectsToMaster(targetMaster.masterSubjects, bucket.subjects);
+          if (updatedClasses || updatedSubjects) {
+            hasMasterPeriodUpdate = true;
+            workingSettings = patchActivePeriodMasterFields(
+              workingSettings,
+              {
+                ...(updatedClasses ? { masterClasses: updatedClasses } : {}),
+                ...(updatedSubjects ? { masterSubjects: updatedSubjects } : {}),
+              },
+              bucket.year,
+              bucket.sem
+            );
+          }
+        });
+      }
 
       const teacherMap = new Map<string, Teacher>();
       const nextTeachers = isAdminUser
@@ -3160,14 +4660,23 @@ export function usePortalStore() {
           })
         : cur.teachers;
 
-      const patchedSettings = hasMasterPeriodUpdate ? workingSettings : cur.settings;
+      const patchedSettings = isAdminUser && hasMasterPeriodUpdate ? workingSettings : cur.settings;
 
-      const nextDb: PortalDatabase = {
+      const baseNextDb: PortalDatabase = {
         ...cur,
         schedules: [...cur.schedules, ...created],
         teachers: nextTeachers,
         settings: patchedSettings,
       };
+      const auditEntry = buildAuditLogEntry(cur, {
+        action: 'import',
+        entityType: 'schedule',
+        entityId: 'batch',
+        summary: `Mengimpor ${created.length} jadwal mengajar`,
+        academicYear: fallbackYear,
+        semester: fallbackSem,
+      });
+      const nextDb = appendAuditLogToDb(baseNextDb, auditEntry);
       setDb(nextDb);
 
       if (authModeRef.current === 'credentials') {
@@ -3207,6 +4716,10 @@ export function usePortalStore() {
             }
           }
           await commitBatchChunked(ops);
+          await persistAuditLogAsync(auditEntry);
+          if (isAdminUser) {
+            await syncStaffScopesToFirestore(nextDb);
+          }
           await pushSnapshotToServer(nextDb, true);
         } catch (err) {
           reportFirestoreError(err, OperationType.WRITE, 'schedules');
@@ -3214,20 +4727,36 @@ export function usePortalStore() {
       });
       return created.length;
     },
-    [pushSnapshotToServer, reportFirestoreError, trackSyncWrite]
+    [persistAuditLogAsync, pushSnapshotToServer, reportFirestoreError, syncStaffScopesToFirestore, trackSyncWrite]
   );
 
   const deleteSchedules = useCallback(
     (ids: string[]) => {
       if (ids.length === 0) return;
-      if (!getRoleCapabilities(dbRef.current.session.userRole, dbRef.current.session.email).canManageSchedules) {
+      const cur = dbRef.current;
+      const roleScope = resolveUserRoleScope(cur);
+      if (!roleScope.caps.canManageSchedules) {
         return;
       }
-      const idSet = new Set(ids);
-      const nextDb: PortalDatabase = {
-        ...dbRef.current,
-        schedules: dbRef.current.schedules.filter((s) => !idSet.has(s.id)),
+      const isAdminUser = roleScope.caps.isAdmin;
+      const reqIdSet = new Set(ids);
+      const allowedIds = cur.schedules
+        .filter((s) => reqIdSet.has(s.id) && (isAdminUser || roleScope.isOwnSchedule(s)))
+        .map((s) => s.id);
+      if (allowedIds.length === 0) return;
+
+      const idSet = new Set(allowedIds);
+      const baseNextDb: PortalDatabase = {
+        ...cur,
+        schedules: cur.schedules.filter((s) => !idSet.has(s.id)),
       };
+      const auditEntry = buildAuditLogEntry(cur, {
+        action: 'delete',
+        entityType: 'schedule',
+        entityId: 'batch',
+        summary: `Menghapus ${allowedIds.length} jadwal mengajar`,
+      });
+      const nextDb = appendAuditLogToDb(baseNextDb, auditEntry);
       setDb(nextDb);
 
       if (authModeRef.current === 'credentials') {
@@ -3235,7 +4764,7 @@ export function usePortalStore() {
         return;
       }
 
-      const ops: BatchWriteOp[] = ids.map((id) => ({
+      const ops: BatchWriteOp[] = allowedIds.map((id) => ({
         type: 'delete',
         collectionName: 'schedules',
         docId: id,
@@ -3243,24 +4772,42 @@ export function usePortalStore() {
       void trackSyncWrite(async () => {
         try {
           await commitBatchChunked(ops);
+          await persistAuditLogAsync(auditEntry);
+          if (isAdminUser) {
+            await syncStaffScopesToFirestore(nextDb);
+          }
           await pushSnapshotToServer(nextDb, true);
         } catch (err) {
           reportFirestoreError(err, OperationType.DELETE, 'schedules');
         }
       });
     },
-    [pushSnapshotToServer, reportFirestoreError, trackSyncWrite]
+    [persistAuditLogAsync, pushSnapshotToServer, reportFirestoreError, syncStaffScopesToFirestore, trackSyncWrite]
   );
 
   const deleteSchedule = useCallback(
     (id: string) => {
-      if (!getRoleCapabilities(dbRef.current.session.userRole, dbRef.current.session.email).canManageSchedules) {
+      const cur = dbRef.current;
+      const roleScope = resolveUserRoleScope(cur);
+      if (!roleScope.caps.canManageSchedules) {
         return;
       }
-      const nextDb: PortalDatabase = {
-        ...dbRef.current,
-        schedules: dbRef.current.schedules.filter((s) => s.id !== id),
+      const isAdminUser = roleScope.caps.isAdmin;
+      const target = cur.schedules.find((s) => s.id === id);
+      if (!isAdminUser && (!target || !roleScope.isOwnSchedule(target))) return;
+      const baseNextDb: PortalDatabase = {
+        ...cur,
+        schedules: cur.schedules.filter((s) => s.id !== id),
       };
+      const auditEntry = buildAuditLogEntry(cur, {
+        action: 'delete',
+        entityType: 'schedule',
+        entityId: id,
+        summary: target
+          ? `Menghapus jadwal ${target.className} • ${target.subject} (${target.day})`
+          : `Menghapus jadwal mengajar (${id})`,
+      });
+      const nextDb = appendAuditLogToDb(baseNextDb, auditEntry);
       setDb(nextDb);
 
       if (authModeRef.current === 'credentials') {
@@ -3271,13 +4818,17 @@ export function usePortalStore() {
       void trackSyncWrite(async () => {
         try {
           await deleteDoc(doc(firestoreDb, 'schedules', id));
+          await persistAuditLogAsync(auditEntry);
+          if (isAdminUser) {
+            await syncStaffScopesToFirestore(nextDb);
+          }
           await pushSnapshotToServer(nextDb, true);
         } catch (err) {
           reportFirestoreError(err, OperationType.DELETE, `schedules/${id}`);
         }
       });
     },
-    [pushSnapshotToServer, reportFirestoreError, trackSyncWrite]
+    [persistAuditLogAsync, pushSnapshotToServer, reportFirestoreError, syncStaffScopesToFirestore, trackSyncWrite]
   );
 
   // Grades
@@ -3285,40 +4836,64 @@ export function usePortalStore() {
     (entries: GradeEntry[]) => {
       if (entries.length === 0) return;
       const cur = dbRef.current;
-      if (!getRoleCapabilities(cur.session.userRole, cur.session.email).canWriteGrades) {
+      const roleScope = resolveUserRoleScope(cur);
+      if (!roleScope.caps.canWriteGrades) {
         return;
       }
-      const isAdminUser = isSessionAdmin(cur.session);
+      const isAdminUser = roleScope.caps.isAdmin;
       const fallbackYear = cur.session.academicYear || cur.settings.academicYear || createDefaultSettings().academicYear;
       const fallbackSem: SemesterType = cur.session.semester || cur.settings.semester || 'Ganjil';
-      const sanitizedEntries = entries.map((entry, idx) => {
-        const safeId = toFirestoreSafeId(entry.id);
-        return normalizeGrade(
-          {
-            ...entry,
-            id: safeId,
-            academicYear: entry.academicYear || fallbackYear,
-            semester: entry.semester === 'Genap' ? 'Genap' : entry.semester === 'Ganjil' ? 'Ganjil' : fallbackSem,
-          },
-          idx,
-          fallbackYear
-        );
-      });
+      const existingMap = new Map(cur.grades.map((g) => [g.id, g]));
+      const sanitizedEntries = entries
+        .map((entry, idx) => {
+          const safeId = toFirestoreSafeId(entry.id);
+          return normalizeGrade(
+            {
+              ...entry,
+              id: safeId,
+              academicYear: entry.academicYear || fallbackYear,
+              semester: entry.semester === 'Genap' ? 'Genap' : entry.semester === 'Ganjil' ? 'Ganjil' : fallbackSem,
+            },
+            idx,
+            fallbackYear
+          );
+        })
+        .filter((entry) => {
+          if (isAdminUser) return true;
+          const existing = existingMap.get(entry.id);
+          if (!roleScope.canWriteGradeFor(entry.className, entry.subject)) return false;
+          if (existing && !roleScope.canWriteGradeFor(existing.className, existing.subject)) return false;
+          return true;
+        });
 
-      const updatedYears = addMissingAcademicYearsToMaster(
-        cur.settings.masterAcademicYears,
-        sanitizedEntries.map((g) => g.academicYear)
-      );
+      if (sanitizedEntries.length === 0) return;
+
+      const updatedYears = isAdminUser
+        ? addMissingAcademicYearsToMaster(
+            cur.settings.masterAcademicYears,
+            sanitizedEntries.map((g) => g.academicYear)
+          )
+        : null;
 
       const map = new Map(cur.grades.map((g) => [g.id, g]));
       sanitizedEntries.forEach((entry) => map.set(entry.id, entry));
-      const nextDb: PortalDatabase = {
+      const baseNextDb: PortalDatabase = {
         ...cur,
         grades: Array.from(map.values()),
         settings: updatedYears
           ? { ...cur.settings, masterAcademicYears: updatedYears }
           : cur.settings,
       };
+      const firstGrade = sanitizedEntries[0];
+      const auditEntry = buildAuditLogEntry(cur, {
+        action: 'update',
+        entityType: 'grade',
+        entityId: 'batch',
+        summary: `Menyimpan ${sanitizedEntries.length} nilai ${firstGrade.subject} (${firstGrade.examType}) kelas ${firstGrade.className}`,
+        academicYear: firstGrade.academicYear,
+        semester: firstGrade.semester,
+      });
+      const nextDb = appendAuditLogToDb(baseNextDb, auditEntry);
       setDb(nextDb);
 
       if (authModeRef.current === 'credentials') {
@@ -3360,23 +4935,29 @@ export function usePortalStore() {
             }
           }
           await commitBatchChunked(ops);
+          await persistAuditLogAsync(auditEntry);
           await pushSnapshotToServer(nextDb, true);
         } catch (err) {
           reportFirestoreError(err, OperationType.WRITE, 'grades');
         }
       });
     },
-    [pushSnapshotToServer, reportFirestoreError, trackSyncWrite]
+    [persistAuditLogAsync, pushSnapshotToServer, reportFirestoreError, trackSyncWrite]
   );
 
   const deleteGradesForStudents = useCallback(
     (studentIds: string[], className: string, subject: string) => {
-      if (!getRoleCapabilities(dbRef.current.session.userRole, dbRef.current.session.email).canWriteGrades) {
+      const cur = dbRef.current;
+      const roleScope = resolveUserRoleScope(cur);
+      if (!roleScope.caps.canWriteGrades) {
+        return;
+      }
+      if (!roleScope.caps.isAdmin && !roleScope.canWriteGradeFor(className, subject)) {
         return;
       }
       const stSet = new Set(studentIds);
-      const { academicYear, semester } = dbRef.current.session;
-      const toDelete = dbRef.current.grades.filter(
+      const { academicYear, semester } = cur.session;
+      const toDelete = cur.grades.filter(
         (g) =>
           stSet.has(g.studentId) &&
           g.className === className &&
@@ -3387,10 +4968,19 @@ export function usePortalStore() {
       if (toDelete.length === 0) return;
 
       const deleteIdSet = new Set(toDelete.map((g) => g.id));
-      const nextDb: PortalDatabase = {
-        ...dbRef.current,
-        grades: dbRef.current.grades.filter((g) => !deleteIdSet.has(g.id)),
+      const baseNextDb: PortalDatabase = {
+        ...cur,
+        grades: cur.grades.filter((g) => !deleteIdSet.has(g.id)),
       };
+      const auditEntry = buildAuditLogEntry(cur, {
+        action: 'delete',
+        entityType: 'grade',
+        entityId: 'batch',
+        summary: `Menghapus ${toDelete.length} nilai ${subject} kelas ${className}`,
+        academicYear,
+        semester,
+      });
+      const nextDb = appendAuditLogToDb(baseNextDb, auditEntry);
       setDb(nextDb);
 
       if (authModeRef.current === 'credentials') {
@@ -3406,39 +4996,855 @@ export function usePortalStore() {
       void trackSyncWrite(async () => {
         try {
           await commitBatchChunked(ops);
+          await persistAuditLogAsync(auditEntry);
           await pushSnapshotToServer(nextDb, true);
         } catch (err) {
           reportFirestoreError(err, OperationType.DELETE, 'grades');
         }
       });
     },
-    [pushSnapshotToServer, reportFirestoreError, trackSyncWrite]
+    [persistAuditLogAsync, pushSnapshotToServer, reportFirestoreError, trackSyncWrite]
+  );
+
+  const deleteGradesByIds = useCallback(
+    (ids: string[]) => {
+      if (ids.length === 0) return;
+      const cur = dbRef.current;
+      const roleScope = resolveUserRoleScope(cur);
+      if (!roleScope.caps.canWriteGrades) {
+        return;
+      }
+      const isAdminUser = roleScope.caps.isAdmin;
+      const idSet = new Set(ids.map((id) => toFirestoreSafeId(id)));
+      const existingToDelete = cur.grades.filter(
+        (g) => idSet.has(g.id) && (isAdminUser || roleScope.canWriteGradeFor(g.className, g.subject))
+      );
+      if (existingToDelete.length === 0) return;
+
+      const deleteSet = new Set(existingToDelete.map((g) => g.id));
+      const baseNextDb: PortalDatabase = {
+        ...cur,
+        grades: cur.grades.filter((g) => !deleteSet.has(g.id)),
+      };
+      const auditEntry = buildAuditLogEntry(cur, {
+        action: 'delete',
+        entityType: 'grade',
+        entityId: 'batch',
+        summary: `Menghapus ${existingToDelete.length} entri nilai siswa`,
+      });
+      const nextDb = appendAuditLogToDb(baseNextDb, auditEntry);
+      setDb(nextDb);
+
+      if (authModeRef.current === 'credentials') {
+        void trackSyncWrite(() => pushSnapshotToServer(nextDb), false);
+        return;
+      }
+
+      const ops: BatchWriteOp[] = existingToDelete.map((g) => ({
+        type: 'delete',
+        collectionName: 'grades',
+        docId: g.id,
+      }));
+      void trackSyncWrite(async () => {
+        try {
+          await commitBatchChunked(ops);
+          await persistAuditLogAsync(auditEntry);
+          await pushSnapshotToServer(nextDb, true);
+        } catch (err) {
+          reportFirestoreError(err, OperationType.DELETE, 'grades');
+        }
+      });
+    },
+    [persistAuditLogAsync, pushSnapshotToServer, reportFirestoreError, trackSyncWrite]
+  );
+
+  // Per-class custom Grade Matrices
+  const upsertGradeMatrix = useCallback(
+    (input: {
+      id?: string;
+      className: string;
+      subject: string;
+      examTypes: string[];
+      academicYear?: string;
+      semester?: SemesterType;
+      ownerEmail?: string;
+      ownerName?: string;
+    }): GradeMatrixConfig | null => {
+      const cur = dbRef.current;
+      const roleScope = resolveUserRoleScope(cur);
+      if (!roleScope.caps.canWriteGrades) return null;
+      const isAdminUser = roleScope.caps.isAdmin;
+      const cleanClass = clampStr(input.className.trim(), 64);
+      const cleanSubject = clampStr(input.subject.trim(), 120);
+      if (!cleanClass || !cleanSubject) return null;
+      if (!isAdminUser && !roleScope.canWriteGradeFor(cleanClass, cleanSubject)) return null;
+
+      const targetYear =
+        (input.academicYear || cur.session.academicYear || cur.settings.academicYear).trim();
+      const targetSem: SemesterType =
+        input.semester === 'Genap'
+          ? 'Genap'
+          : input.semester === 'Ganjil'
+          ? 'Ganjil'
+          : cur.session.semester || cur.settings.semester || 'Ganjil';
+
+      const sessionEmailLower = normalizeEmailId(cur.session.email) || DEFAULT_ADMIN_EMAIL;
+      const requestedOwner =
+        isAdminUser && input.ownerEmail && input.ownerEmail.includes('@')
+          ? normalizeEmailId(input.ownerEmail)
+          : sessionEmailLower;
+      const resolvedOwnerEmail =
+        requestedOwner && requestedOwner.includes('@') && requestedOwner.includes('.')
+          ? requestedOwner
+          : DEFAULT_ADMIN_EMAIL;
+      const matchedOwnerAcc = cur.accounts.find(
+        (a) => normalizeEmailId(a.email || a.id) === resolvedOwnerEmail
+      );
+      const resolvedOwnerName =
+        (input.ownerName || '').trim() ||
+        matchedOwnerAcc?.name ||
+        (resolvedOwnerEmail === sessionEmailLower ? cur.session.userName : '') ||
+        resolvedOwnerEmail;
+
+      const matrixId = makeGradeMatrixId(
+        targetYear,
+        targetSem,
+        cleanClass,
+        cleanSubject,
+        resolvedOwnerEmail
+      );
+      const existing = (cur.gradeMatrices || []).find((m) => m.id === matrixId);
+      const existsLocally = Boolean(existing);
+
+      const cleanConfig = normalizeGradeMatrix(
+        {
+          id: matrixId,
+          className: cleanClass,
+          subject: cleanSubject,
+          ownerEmail: existing?.ownerEmail || resolvedOwnerEmail,
+          ownerName: resolvedOwnerName,
+          examTypes: input.examTypes,
+          academicYear: targetYear,
+          semester: targetSem,
+          updatedAt: new Date().toISOString(),
+        },
+        0,
+        targetYear,
+        resolvedOwnerEmail,
+        resolvedOwnerName
+      );
+
+      const currentMatrices = cur.gradeMatrices || [];
+      const nextMatrices = existsLocally
+        ? currentMatrices.map((m) => (m.id === cleanConfig.id ? cleanConfig : m))
+        : [...currentMatrices, cleanConfig];
+
+      const baseNextDb: PortalDatabase = {
+        ...cur,
+        gradeMatrices: nextMatrices,
+      };
+      const auditEntry = buildAuditLogEntry(cur, {
+        action: existsLocally ? 'update' : 'create',
+        entityType: 'grade',
+        entityId: cleanConfig.id,
+        summary: `${existsLocally ? 'Memperbarui' : 'Membuat'} struktur matriks ${cleanClass} • ${cleanSubject} (${cleanConfig.examTypes.length} kolom)`,
+        academicYear: targetYear,
+        semester: targetSem,
+      });
+      const nextDb = appendAuditLogToDb(baseNextDb, auditEntry);
+      setDb(nextDb);
+
+      if (authModeRef.current === 'credentials') {
+        void trackSyncWrite(() => pushSnapshotToServer(nextDb), false);
+        return cleanConfig;
+      }
+
+      void trackSyncWrite(async () => {
+        try {
+          await upsertDocSafe(
+            'grade_matrices',
+            cleanConfig.id,
+            cleanConfig as unknown as Record<string, unknown>
+          );
+          await persistAuditLogAsync(auditEntry);
+          await pushSnapshotToServer(nextDb, true);
+        } catch (err) {
+          reportFirestoreError(
+            err,
+            existsLocally ? OperationType.UPDATE : OperationType.CREATE,
+            `grade_matrices/${cleanConfig.id}`
+          );
+        }
+      });
+
+      return cleanConfig;
+    },
+    [persistAuditLogAsync, pushSnapshotToServer, reportFirestoreError, trackSyncWrite]
+  );
+
+  const deleteGradeMatrix = useCallback(
+    (matrixId: string) => {
+      const cur = dbRef.current;
+      const roleScope = resolveUserRoleScope(cur);
+      if (!roleScope.caps.canWriteGrades) return;
+      const isAdminUser = roleScope.caps.isAdmin;
+      const target = (cur.gradeMatrices || []).find((m) => m.id === matrixId);
+      if (!target) return;
+      const sessionEmailLower = normalizeEmailId(cur.session.email);
+      if (
+        !isAdminUser &&
+        (target.ownerEmail.trim().toLowerCase() !== sessionEmailLower ||
+          !roleScope.canWriteGradeFor(target.className, target.subject))
+      ) {
+        return;
+      }
+
+      const baseNextDb: PortalDatabase = {
+        ...cur,
+        gradeMatrices: (cur.gradeMatrices || []).filter((m) => m.id !== matrixId),
+      };
+      const auditEntry = buildAuditLogEntry(cur, {
+        action: 'delete',
+        entityType: 'grade',
+        entityId: matrixId,
+        summary: `Mereset struktur matriks ${target.className} • ${target.subject} ke standar sekolah`,
+        academicYear: target.academicYear,
+        semester: target.semester,
+      });
+      const nextDb = appendAuditLogToDb(baseNextDb, auditEntry);
+      setDb(nextDb);
+
+      if (authModeRef.current === 'credentials') {
+        void trackSyncWrite(() => pushSnapshotToServer(nextDb), false);
+        return;
+      }
+
+      void trackSyncWrite(async () => {
+        try {
+          await deleteDoc(doc(firestoreDb, 'grade_matrices', matrixId));
+          await persistAuditLogAsync(auditEntry);
+          await pushSnapshotToServer(nextDb, true);
+        } catch (err) {
+          reportFirestoreError(err, OperationType.DELETE, `grade_matrices/${matrixId}`);
+        }
+      });
+    },
+    [persistAuditLogAsync, pushSnapshotToServer, reportFirestoreError, trackSyncWrite]
+  );
+
+  const renameGradeMatrixColumn = useCallback(
+    (params: {
+      className: string;
+      subject: string;
+      ownerEmail?: string;
+      oldName: string;
+      newName: string;
+      examTypes: string[];
+    }): boolean => {
+      const cur = dbRef.current;
+      const roleScope = resolveUserRoleScope(cur);
+      if (!roleScope.caps.canWriteGrades) return false;
+      const isAdminUser = roleScope.caps.isAdmin;
+      const cleanClass = clampStr(params.className.trim(), 64);
+      const cleanSubject = clampStr(params.subject.trim(), 120);
+      const oldName = params.oldName.trim();
+      const newName = clampStr(params.newName.trim(), 64);
+      if (!cleanClass || !cleanSubject || !oldName || !newName || oldName === newName) {
+        return false;
+      }
+      if (!isAdminUser && !roleScope.canWriteGradeFor(cleanClass, cleanSubject)) {
+        return false;
+      }
+
+      const targetYear = (cur.session.academicYear || cur.settings.academicYear).trim();
+      const targetSem: SemesterType =
+        cur.session.semester || cur.settings.semester || 'Ganjil';
+      const sessionEmailLower = normalizeEmailId(cur.session.email) || DEFAULT_ADMIN_EMAIL;
+      const resolvedOwnerEmail =
+        isAdminUser && params.ownerEmail && params.ownerEmail.includes('@')
+          ? normalizeEmailId(params.ownerEmail)
+          : sessionEmailLower;
+      const validOwnerEmail =
+        resolvedOwnerEmail && resolvedOwnerEmail.includes('@') && resolvedOwnerEmail.includes('.')
+          ? resolvedOwnerEmail
+          : DEFAULT_ADMIN_EMAIL;
+      const matchedOwnerAcc = cur.accounts.find(
+        (a) => normalizeEmailId(a.email || a.id) === validOwnerEmail
+      );
+      const resolvedOwnerName =
+        matchedOwnerAcc?.name ||
+        (validOwnerEmail === sessionEmailLower ? cur.session.userName : '') ||
+        validOwnerEmail;
+
+      const nextColsRaw = params.examTypes.map((c) => (c === oldName ? newName : c));
+      const matrixId = makeGradeMatrixId(
+        targetYear,
+        targetSem,
+        cleanClass,
+        cleanSubject,
+        validOwnerEmail
+      );
+      const existingMatrix = (cur.gradeMatrices || []).find((m) => m.id === matrixId);
+      const cleanMatrix = normalizeGradeMatrix(
+        {
+          id: matrixId,
+          className: cleanClass,
+          subject: cleanSubject,
+          ownerEmail: existingMatrix?.ownerEmail || validOwnerEmail,
+          ownerName: resolvedOwnerName,
+          examTypes: nextColsRaw,
+          academicYear: targetYear,
+          semester: targetSem,
+          updatedAt: new Date().toISOString(),
+        },
+        0,
+        targetYear,
+        validOwnerEmail,
+        resolvedOwnerName
+      );
+
+      const subjLower = cleanSubject.toLowerCase();
+      const nowIso = new Date().toISOString();
+      const oldGrades = cur.grades.filter(
+        (g) =>
+          g.academicYear === targetYear &&
+          g.semester === targetSem &&
+          g.className === cleanClass &&
+          g.subject.trim().toLowerCase() === subjLower &&
+          g.examType === oldName
+      );
+
+      const nextGradeMap = new Map(cur.grades.map((g) => [g.id, g]));
+      const upsertedGrades: GradeEntry[] = [];
+      const deletedGradeIds: string[] = [];
+
+      oldGrades.forEach((oldEntry) => {
+        const newId = makeGradeId(
+          targetYear,
+          targetSem,
+          cleanClass,
+          cleanSubject,
+          newName,
+          oldEntry.studentId
+        );
+        const existingTarget = nextGradeMap.get(newId);
+        const migrated: GradeEntry = {
+          ...oldEntry,
+          id: newId,
+          examType: newName,
+          score: oldEntry.score !== null ? oldEntry.score : existingTarget?.score ?? null,
+          note: oldEntry.note || existingTarget?.note || '',
+          marker:
+            oldEntry.marker !== 'neutral'
+              ? oldEntry.marker
+              : existingTarget?.marker || 'neutral',
+          updatedAt: nowIso,
+        };
+        if (oldEntry.id !== newId) {
+          nextGradeMap.delete(oldEntry.id);
+          deletedGradeIds.push(oldEntry.id);
+        }
+        nextGradeMap.set(newId, migrated);
+        upsertedGrades.push(migrated);
+      });
+
+      const currentMatrices = cur.gradeMatrices || [];
+      const nextMatrices = existingMatrix
+        ? currentMatrices.map((m) => (m.id === cleanMatrix.id ? cleanMatrix : m))
+        : [...currentMatrices, cleanMatrix];
+
+      const baseNextDb: PortalDatabase = {
+        ...cur,
+        gradeMatrices: nextMatrices,
+        grades: Array.from(nextGradeMap.values()),
+      };
+      const auditEntry = buildAuditLogEntry(cur, {
+        action: 'update',
+        entityType: 'grade',
+        entityId: cleanMatrix.id,
+        summary: `Mengubah nama kolom matriks "${oldName}" -> "${newName}" (${cleanClass} • ${cleanSubject})`,
+        academicYear: targetYear,
+        semester: targetSem,
+      });
+      const nextDb = appendAuditLogToDb(baseNextDb, auditEntry);
+      setDb(nextDb);
+
+      if (authModeRef.current === 'credentials') {
+        void trackSyncWrite(() => pushSnapshotToServer(nextDb), false);
+        return true;
+      }
+
+      void trackSyncWrite(async () => {
+        try {
+          const ops: BatchWriteOp[] = [];
+          const existingMtxSnap = await getDoc(doc(firestoreDb, 'grade_matrices', cleanMatrix.id));
+          ops.push({
+            type: existingMtxSnap.exists() ? 'update' : 'set',
+            collectionName: 'grade_matrices',
+            docId: cleanMatrix.id,
+            data: existingMtxSnap.exists()
+              ? { ...cleanMatrix, serverUpdatedAt: serverTimestamp() }
+              : {
+                  ...cleanMatrix,
+                  serverCreatedAt: serverTimestamp(),
+                  serverUpdatedAt: serverTimestamp(),
+                },
+          });
+
+          if (upsertedGrades.length > 0) {
+            const gradesSnap = await getDocs(collection(firestoreDb, 'grades'));
+            const existingGradeIds = new Set(gradesSnap.docs.map((d) => d.id));
+            upsertedGrades.forEach((g) => {
+              const exists = existingGradeIds.has(g.id);
+              ops.push({
+                type: exists ? 'update' : 'set',
+                collectionName: 'grades',
+                docId: g.id,
+                data: exists
+                  ? { ...g, serverUpdatedAt: serverTimestamp() }
+                  : { ...g, serverCreatedAt: serverTimestamp(), serverUpdatedAt: serverTimestamp() },
+              });
+            });
+          }
+
+          deletedGradeIds.forEach((gid) => {
+            ops.push({
+              type: 'delete',
+              collectionName: 'grades',
+              docId: gid,
+            });
+          });
+
+          await commitBatchChunked(ops);
+          await persistAuditLogAsync(auditEntry);
+          await pushSnapshotToServer(nextDb, true);
+        } catch (err) {
+          reportFirestoreError(err, OperationType.WRITE, 'renameGradeMatrixColumn');
+        }
+      });
+
+      return true;
+    },
+    [persistAuditLogAsync, pushSnapshotToServer, reportFirestoreError, trackSyncWrite]
+  );
+
+  const deleteGradeMatrixColumn = useCallback(
+    (params: {
+      className: string;
+      subject: string;
+      ownerEmail?: string;
+      columnName: string;
+      nextExamTypes: string[];
+      deleteScores?: boolean;
+    }): boolean => {
+      const cur = dbRef.current;
+      const roleScope = resolveUserRoleScope(cur);
+      if (!roleScope.caps.canWriteGrades) return false;
+      const isAdminUser = roleScope.caps.isAdmin;
+      const cleanClass = clampStr(params.className.trim(), 64);
+      const cleanSubject = clampStr(params.subject.trim(), 120);
+      const columnName = params.columnName.trim();
+      if (!cleanClass || !cleanSubject || !columnName || params.nextExamTypes.length === 0) {
+        return false;
+      }
+      if (!isAdminUser && !roleScope.canWriteGradeFor(cleanClass, cleanSubject)) {
+        return false;
+      }
+
+      const targetYear = (cur.session.academicYear || cur.settings.academicYear).trim();
+      const targetSem: SemesterType =
+        cur.session.semester || cur.settings.semester || 'Ganjil';
+      const sessionEmailLower = normalizeEmailId(cur.session.email) || DEFAULT_ADMIN_EMAIL;
+      const resolvedOwnerEmail =
+        isAdminUser && params.ownerEmail && params.ownerEmail.includes('@')
+          ? normalizeEmailId(params.ownerEmail)
+          : sessionEmailLower;
+      const validOwnerEmail =
+        resolvedOwnerEmail && resolvedOwnerEmail.includes('@') && resolvedOwnerEmail.includes('.')
+          ? resolvedOwnerEmail
+          : DEFAULT_ADMIN_EMAIL;
+      const matchedOwnerAcc = cur.accounts.find(
+        (a) => normalizeEmailId(a.email || a.id) === validOwnerEmail
+      );
+      const resolvedOwnerName =
+        matchedOwnerAcc?.name ||
+        (validOwnerEmail === sessionEmailLower ? cur.session.userName : '') ||
+        validOwnerEmail;
+
+      const matrixId = makeGradeMatrixId(
+        targetYear,
+        targetSem,
+        cleanClass,
+        cleanSubject,
+        validOwnerEmail
+      );
+      const existingMatrix = (cur.gradeMatrices || []).find((m) => m.id === matrixId);
+      const cleanMatrix = normalizeGradeMatrix(
+        {
+          id: matrixId,
+          className: cleanClass,
+          subject: cleanSubject,
+          ownerEmail: existingMatrix?.ownerEmail || validOwnerEmail,
+          ownerName: resolvedOwnerName,
+          examTypes: params.nextExamTypes,
+          academicYear: targetYear,
+          semester: targetSem,
+          updatedAt: new Date().toISOString(),
+        },
+        0,
+        targetYear,
+        validOwnerEmail,
+        resolvedOwnerName
+      );
+
+      const subjLower = cleanSubject.toLowerCase();
+      const toDeleteIds = params.deleteScores
+        ? cur.grades
+            .filter(
+              (g) =>
+                g.academicYear === targetYear &&
+                g.semester === targetSem &&
+                g.className === cleanClass &&
+                g.subject.trim().toLowerCase() === subjLower &&
+                g.examType === columnName
+            )
+            .map((g) => g.id)
+        : [];
+      const delSet = new Set(toDeleteIds);
+
+      const currentMatrices = cur.gradeMatrices || [];
+      const nextMatrices = existingMatrix
+        ? currentMatrices.map((m) => (m.id === cleanMatrix.id ? cleanMatrix : m))
+        : [...currentMatrices, cleanMatrix];
+
+      const baseNextDb: PortalDatabase = {
+        ...cur,
+        gradeMatrices: nextMatrices,
+        grades: delSet.size > 0 ? cur.grades.filter((g) => !delSet.has(g.id)) : cur.grades,
+      };
+      const auditEntry = buildAuditLogEntry(cur, {
+        action: 'update',
+        entityType: 'grade',
+        entityId: cleanMatrix.id,
+        summary: `Menghapus kolom matriks "${columnName}" pada ${cleanClass} • ${cleanSubject}`,
+        academicYear: targetYear,
+        semester: targetSem,
+      });
+      const nextDb = appendAuditLogToDb(baseNextDb, auditEntry);
+      setDb(nextDb);
+
+      if (authModeRef.current === 'credentials') {
+        void trackSyncWrite(() => pushSnapshotToServer(nextDb), false);
+        return true;
+      }
+
+      void trackSyncWrite(async () => {
+        try {
+          const ops: BatchWriteOp[] = [];
+          const existingMtxSnap = await getDoc(doc(firestoreDb, 'grade_matrices', cleanMatrix.id));
+          ops.push({
+            type: existingMtxSnap.exists() ? 'update' : 'set',
+            collectionName: 'grade_matrices',
+            docId: cleanMatrix.id,
+            data: existingMtxSnap.exists()
+              ? { ...cleanMatrix, serverUpdatedAt: serverTimestamp() }
+              : {
+                  ...cleanMatrix,
+                  serverCreatedAt: serverTimestamp(),
+                  serverUpdatedAt: serverTimestamp(),
+                },
+          });
+          toDeleteIds.forEach((gid) => {
+            ops.push({ type: 'delete', collectionName: 'grades', docId: gid });
+          });
+          await commitBatchChunked(ops);
+          await persistAuditLogAsync(auditEntry);
+          await pushSnapshotToServer(nextDb, true);
+        } catch (err) {
+          reportFirestoreError(err, OperationType.WRITE, 'deleteGradeMatrixColumn');
+        }
+      });
+
+      return true;
+    },
+    [persistAuditLogAsync, pushSnapshotToServer, reportFirestoreError, trackSyncWrite]
+  );
+
+  const moveGradesSubject = useCallback(
+    (params: {
+      sourceSubject: string;
+      targetSubject: string;
+      classNames: string[];
+      examTypes?: string[];
+      studentIds?: string[];
+      overwriteExisting?: boolean;
+      deleteSource?: boolean;
+    }): { movedCount: number; skippedConflict: number; deletedSourceCount: number } => {
+      const cur = dbRef.current;
+      const roleScope = resolveUserRoleScope(cur);
+      if (!roleScope.caps.canWriteGrades) {
+        return { movedCount: 0, skippedConflict: 0, deletedSourceCount: 0 };
+      }
+      const isAdminUser = roleScope.caps.isAdmin;
+      const cleanSource = clampStr(params.sourceSubject.trim(), 120);
+      const cleanTarget = clampStr(params.targetSubject.trim(), 120);
+      if (
+        !cleanSource ||
+        !cleanTarget ||
+        cleanSource.toLowerCase() === cleanTarget.toLowerCase()
+      ) {
+        return { movedCount: 0, skippedConflict: 0, deletedSourceCount: 0 };
+      }
+
+      const targetYear = (cur.session.academicYear || cur.settings.academicYear).trim();
+      const targetSem: SemesterType =
+        cur.session.semester || cur.settings.semester || 'Ganjil';
+      const sourceLower = cleanSource.toLowerCase();
+      const classSet = new Set(params.classNames);
+      const examSet =
+        params.examTypes && params.examTypes.length > 0 ? new Set(params.examTypes) : null;
+      const studentSet =
+        params.studentIds && params.studentIds.length > 0 ? new Set(params.studentIds) : null;
+      const overwriteExisting = Boolean(params.overwriteExisting);
+      const deleteSource = params.deleteSource !== false;
+
+      const matchedEntries = cur.grades.filter((g) => {
+        if (g.academicYear !== targetYear || g.semester !== targetSem) return false;
+        if (g.subject.trim().toLowerCase() !== sourceLower) return false;
+        if (classSet.size > 0 && !classSet.has(g.className)) return false;
+        if (examSet && !examSet.has(g.examType)) return false;
+        if (studentSet && !studentSet.has(g.studentId)) return false;
+        if (g.score === null && !String(g.note || '').trim()) return false;
+        if (
+          !isAdminUser &&
+          (!roleScope.canWriteGradeFor(g.className, g.subject) ||
+            !roleScope.canWriteGradeFor(g.className, cleanTarget))
+        ) {
+          return false;
+        }
+        return true;
+      });
+
+      if (matchedEntries.length === 0) {
+        return { movedCount: 0, skippedConflict: 0, deletedSourceCount: 0 };
+      }
+
+      const nowIso = new Date().toISOString();
+      const nextGradeMap = new Map(cur.grades.map((g) => [g.id, g]));
+      const upsertedGrades: GradeEntry[] = [];
+      const deletedGradeIds: string[] = [];
+      let skippedConflict = 0;
+
+      const movedExamsByClass = new Map<string, Set<string>>();
+
+      matchedEntries.forEach((oldEntry) => {
+        const newId = toFirestoreSafeId(
+          makeGradeId(
+            targetYear,
+            targetSem,
+            oldEntry.className,
+            cleanTarget,
+            oldEntry.examType,
+            oldEntry.studentId
+          )
+        );
+        const existingTarget = nextGradeMap.get(newId);
+        const hasExistingContent = Boolean(
+          existingTarget && (existingTarget.score !== null || String(existingTarget.note || '').trim())
+        );
+
+        if (hasExistingContent && !overwriteExisting) {
+          skippedConflict += 1;
+          return;
+        }
+
+        const migrated: GradeEntry = normalizeGrade(
+          {
+            ...oldEntry,
+            id: newId,
+            subject: cleanTarget,
+            academicYear: targetYear,
+            semester: targetSem,
+            updatedAt: nowIso,
+          },
+          0,
+          targetYear
+        );
+
+        nextGradeMap.set(newId, migrated);
+        upsertedGrades.push(migrated);
+
+        if (!isDailyGradeExamType(oldEntry.examType)) {
+          if (!movedExamsByClass.has(oldEntry.className)) {
+            movedExamsByClass.set(oldEntry.className, new Set());
+          }
+          movedExamsByClass.get(oldEntry.className)!.add(oldEntry.examType);
+        }
+
+        if (deleteSource && oldEntry.id !== newId) {
+          nextGradeMap.delete(oldEntry.id);
+          deletedGradeIds.push(oldEntry.id);
+        }
+      });
+
+      if (upsertedGrades.length === 0) {
+        return { movedCount: 0, skippedConflict, deletedSourceCount: 0 };
+      }
+
+      // If targetSubject already has a custom matrix for a class, ensure moved non-daily examTypes are visible there
+      const targetLower = cleanTarget.toLowerCase();
+      const updatedMatrices: GradeMatrixConfig[] = [];
+      const nextMatricesList = (cur.gradeMatrices || []).map((m) => {
+        if (
+          m.academicYear !== targetYear ||
+          m.semester !== targetSem ||
+          m.subject.trim().toLowerCase() !== targetLower
+        ) {
+          return m;
+        }
+        const movedExams = movedExamsByClass.get(m.className);
+        if (!movedExams || movedExams.size === 0) return m;
+        const missing = Array.from(movedExams).filter(
+          (ex) => !m.examTypes.some((c) => c.toLowerCase() === ex.toLowerCase())
+        );
+        if (missing.length === 0) return m;
+        const updated = {
+          ...m,
+          examTypes: [...m.examTypes, ...missing],
+          updatedAt: nowIso,
+        };
+        updatedMatrices.push(updated);
+        return updated;
+      });
+
+      const movedClassesSummary = Array.from(
+        new Set(upsertedGrades.map((g) => g.className))
+      )
+        .sort(compareClassNames)
+        .join(', ');
+
+      const baseNextDb: PortalDatabase = {
+        ...cur,
+        grades: Array.from(nextGradeMap.values()),
+        gradeMatrices: nextMatricesList,
+      };
+      const auditEntry = buildAuditLogEntry(cur, {
+        action: 'update',
+        entityType: 'grade',
+        entityId: 'move-subject',
+        summary: `${deleteSource ? 'Memindahkan' : 'Menyalin'} ${upsertedGrades.length} nilai dari "${cleanSource}" ke "${cleanTarget}" (${movedClassesSummary})`,
+        academicYear: targetYear,
+        semester: targetSem,
+      });
+      const nextDb = appendAuditLogToDb(baseNextDb, auditEntry);
+      setDb(nextDb);
+
+      if (authModeRef.current === 'credentials') {
+        void trackSyncWrite(() => pushSnapshotToServer(nextDb), false);
+        return {
+          movedCount: upsertedGrades.length,
+          skippedConflict,
+          deletedSourceCount: deletedGradeIds.length,
+        };
+      }
+
+      void trackSyncWrite(async () => {
+        try {
+          const ops: BatchWriteOp[] = [];
+          const gradesSnap = await getDocs(collection(firestoreDb, 'grades'));
+          const existingGradeIds = new Set(gradesSnap.docs.map((d) => d.id));
+          upsertedGrades.forEach((g) => {
+            const exists = existingGradeIds.has(g.id);
+            ops.push({
+              type: exists ? 'update' : 'set',
+              collectionName: 'grades',
+              docId: g.id,
+              data: exists
+                ? { ...g, serverUpdatedAt: serverTimestamp() }
+                : {
+                    ...g,
+                    serverCreatedAt: serverTimestamp(),
+                    serverUpdatedAt: serverTimestamp(),
+                  },
+            });
+          });
+          deletedGradeIds.forEach((gid) => {
+            ops.push({ type: 'delete', collectionName: 'grades', docId: gid });
+          });
+          updatedMatrices.forEach((m) => {
+            ops.push({
+              type: 'update',
+              collectionName: 'grade_matrices',
+              docId: m.id,
+              data: {
+                examTypes: m.examTypes,
+                updatedAt: m.updatedAt,
+                serverUpdatedAt: serverTimestamp(),
+              },
+            });
+          });
+          await commitBatchChunked(ops);
+          await persistAuditLogAsync(auditEntry);
+          await pushSnapshotToServer(nextDb, true);
+        } catch (err) {
+          reportFirestoreError(err, OperationType.WRITE, 'moveGradesSubject');
+        }
+      });
+
+      return {
+        movedCount: upsertedGrades.length,
+        skippedConflict,
+        deletedSourceCount: deletedGradeIds.length,
+      };
+    },
+    [persistAuditLogAsync, pushSnapshotToServer, reportFirestoreError, trackSyncWrite]
   );
 
   // Students
   const upsertStudent = useCallback(
     (student: Student) => {
       const cur = dbRef.current;
-      if (!getRoleCapabilities(cur.session.userRole, cur.session.email).canEditStudents) {
+      const roleScope = resolveUserRoleScope(cur);
+      if (!roleScope.caps.canEditStudents) {
         return;
       }
-      const isAdminUser = isSessionAdmin(cur.session);
+      const isAdminUser = roleScope.caps.isAdmin;
       const activeYear = (cur.session.academicYear || cur.settings.academicYear).trim();
       const activeSem: SemesterType = cur.session.semester === 'Genap' ? 'Genap' : 'Ganjil';
       const existingMatch = cur.students.find((s) => s.id === toFirestoreSafeId(student.id));
       const existsLocally = Boolean(existingMatch);
-      const targetYear = (student.academicYear || existingMatch?.academicYear || activeYear).trim();
+
+      if (!isAdminUser) {
+        if (!existsLocally || !existingMatch) return;
+        if (!roleScope.canEditStudentRecord(existingMatch)) return;
+      }
+
+      const targetYear = (existingMatch?.academicYear || student.academicYear || activeYear).trim();
       const targetSem: SemesterType =
-        student.semester || existingMatch?.semester || activeSem;
+        existingMatch?.semester || student.semester || activeSem;
       const safeId = existsLocally
         ? existingMatch!.id
         : makePeriodScopedId('st', targetYear, targetSem, student.id);
-      const cleanStudent = normalizeStudent({
-        ...student,
-        id: safeId,
-        academicYear: targetYear,
-        semester: targetSem,
-      });
+      const cleanStudent = normalizeStudent(
+        !isAdminUser && existingMatch
+          ? {
+              ...student,
+              id: safeId,
+              nis: existingMatch.nis,
+              nisn: existingMatch.nisn,
+              className: existingMatch.className,
+              homeroomTeacher: existingMatch.homeroomTeacher,
+              counselorTeacher: existingMatch.counselorTeacher,
+              academicYear: existingMatch.academicYear,
+              semester: existingMatch.semester,
+            }
+          : {
+              ...student,
+              id: safeId,
+              academicYear: student.academicYear || targetYear,
+              semester: student.semester || targetSem,
+            }
+      );
 
       const periodCfg = resolvePeriodMasterConfig(cur.settings, targetYear, targetSem);
       const needsClassAdd =
@@ -3457,13 +5863,22 @@ export function usePortalStore() {
           )
         : cur.settings;
 
-      const nextDb: PortalDatabase = {
+      const baseNextDb: PortalDatabase = {
         ...cur,
         students: existsLocally
           ? cur.students.map((s) => (s.id === safeId ? cleanStudent : s))
           : [...cur.students, cleanStudent],
         settings: nextSettings,
       };
+      const auditEntry = buildAuditLogEntry(cur, {
+        action: existsLocally ? 'update' : 'create',
+        entityType: 'student',
+        entityId: safeId,
+        summary: `${existsLocally ? 'Memperbarui' : 'Menambah'} siswa ${cleanStudent.name} (${cleanStudent.className})`,
+        academicYear: targetYear,
+        semester: targetSem,
+      });
+      const nextDb = appendAuditLogToDb(baseNextDb, auditEntry);
       setDb(nextDb);
 
       if (authModeRef.current === 'credentials') {
@@ -3504,6 +5919,10 @@ export function usePortalStore() {
             }
           }
           await commitBatchChunked(ops);
+          await persistAuditLogAsync(auditEntry);
+          if (isAdminUser) {
+            await syncStaffScopesToFirestore(nextDb);
+          }
           await pushSnapshotToServer(nextDb, true);
         } catch (err) {
           reportFirestoreError(
@@ -3514,7 +5933,7 @@ export function usePortalStore() {
         }
       });
     },
-    [pushSnapshotToServer, reportFirestoreError, trackSyncWrite]
+    [persistAuditLogAsync, pushSnapshotToServer, reportFirestoreError, syncStaffScopesToFirestore, trackSyncWrite]
   );
 
   const importStudentsBatch = useCallback(
@@ -3602,11 +6021,20 @@ export function usePortalStore() {
         activeSem
       );
 
-      const nextDb: PortalDatabase = {
+      const baseNextDb: PortalDatabase = {
         ...cur,
         students: nextStudents,
         settings: nextSettings,
       };
+      const auditEntry = buildAuditLogEntry(cur, {
+        action: 'import',
+        entityType: 'student',
+        entityId: 'batch',
+        summary: `Mengimpor data siswa (${added} baru, ${updated} diperbarui)`,
+        academicYear: activeYear,
+        semester: activeSem,
+      });
+      const nextDb = appendAuditLogToDb(baseNextDb, auditEntry);
       setDb(nextDb);
 
       if (authModeRef.current === 'credentials') {
@@ -3647,6 +6075,8 @@ export function usePortalStore() {
             });
           }
           await commitBatchChunked(ops);
+          await persistAuditLogAsync(auditEntry);
+          await syncStaffScopesToFirestore(nextDb);
           await pushSnapshotToServer(nextDb, true);
         } catch (err) {
           reportFirestoreError(err, OperationType.WRITE, 'students');
@@ -3655,7 +6085,7 @@ export function usePortalStore() {
 
       return { added, updated };
     },
-    [pushSnapshotToServer, reportFirestoreError, trackSyncWrite]
+    [persistAuditLogAsync, pushSnapshotToServer, reportFirestoreError, syncStaffScopesToFirestore, trackSyncWrite]
   );
 
   const deleteStudent = useCallback(
@@ -3689,12 +6119,21 @@ export function usePortalStore() {
           )
         : cur.settings;
 
-      const nextDb: PortalDatabase = {
+      const baseNextDb: PortalDatabase = {
         ...cur,
         students: cur.students.filter((s) => s.id !== studentId),
         grades: cur.grades.filter((g) => g.studentId !== studentId),
         settings: nextSettings,
       };
+      const auditEntry = buildAuditLogEntry(cur, {
+        action: 'delete',
+        entityType: 'student',
+        entityId: studentId,
+        summary: `Menghapus siswa ${targetStudent?.name || studentId}`,
+        academicYear: targetYear,
+        semester: targetSem,
+      });
+      const nextDb = appendAuditLogToDb(baseNextDb, auditEntry);
       setDb(nextDb);
 
       if (authModeRef.current === 'credentials') {
@@ -3727,13 +6166,15 @@ export function usePortalStore() {
       void trackSyncWrite(async () => {
         try {
           await commitBatchChunked(ops);
+          await persistAuditLogAsync(auditEntry);
+          await syncStaffScopesToFirestore(nextDb);
           await pushSnapshotToServer(nextDb, true);
         } catch (err) {
           reportFirestoreError(err, OperationType.DELETE, `students/${studentId}`);
         }
       });
     },
-    [pushSnapshotToServer, reportFirestoreError, trackSyncWrite]
+    [persistAuditLogAsync, pushSnapshotToServer, reportFirestoreError, syncStaffScopesToFirestore, trackSyncWrite]
   );
 
   const deleteStudentsBatch = useCallback(
@@ -3763,12 +6204,21 @@ export function usePortalStore() {
           )
         : cur.settings;
 
-      const nextDb: PortalDatabase = {
+      const baseNextDb: PortalDatabase = {
         ...cur,
         students: cur.students.filter((s) => !idSet.has(s.id)),
         grades: cur.grades.filter((g) => !idSet.has(g.studentId)),
         settings: nextSettings,
       };
+      const auditEntry = buildAuditLogEntry(cur, {
+        action: 'delete',
+        entityType: 'student',
+        entityId: 'batch',
+        summary: `Menghapus massal ${ids.length} data siswa`,
+        academicYear: activeYear,
+        semester: activeSem,
+      });
+      const nextDb = appendAuditLogToDb(baseNextDb, auditEntry);
       setDb(nextDb);
 
       if (authModeRef.current === 'credentials') {
@@ -3805,24 +6255,270 @@ export function usePortalStore() {
       void trackSyncWrite(async () => {
         try {
           await commitBatchChunked(ops);
+          await persistAuditLogAsync(auditEntry);
+          await syncStaffScopesToFirestore(nextDb);
           await pushSnapshotToServer(nextDb, true);
         } catch (err) {
           reportFirestoreError(err, OperationType.DELETE, 'students');
         }
       });
     },
-    [pushSnapshotToServer, reportFirestoreError, trackSyncWrite]
+    [persistAuditLogAsync, pushSnapshotToServer, reportFirestoreError, syncStaffScopesToFirestore, trackSyncWrite]
   );
 
-  // Teachers
+  // Teachers (optionally creates/updates linked login account + credentials atomically)
   const upsertTeacher = useCallback(
-    (teacher: Teacher) => {
+    async (
+      teacher: Teacher,
+      accountInput?: TeacherAccountSyncInput
+    ): Promise<{ ok: boolean; error?: string }> => {
       const cur = dbRef.current;
-      if (!isSessionAdmin(cur.session)) return;
-      const activeYear = (cur.session.academicYear || cur.settings.academicYear).trim();
-      const activeSem: SemesterType = cur.session.semester === 'Genap' ? 'Genap' : 'Ganjil';
-      const baseline = resolveBaselinePeriod(cur.settings);
-      const oldTeacher = cur.teachers.find((t) => t.id === toFirestoreSafeId(teacher.id));
+      if (!isSessionAdmin(cur.session)) {
+        return { ok: false, error: 'Hanya Admin yang dapat mengelola data guru dan akun.' };
+      }
+
+      const oldTeacherSnapshot = cur.teachers.find((t) => t.id === toFirestoreSafeId(teacher.id));
+      let accountSyncPlan: {
+        emailLower: string;
+        previousAccountId?: string;
+        existingAccount?: UserAccount;
+        resolvedUsername: string;
+        resolvedHasPassword: boolean;
+        resolvedRole: AccountRole;
+        resolvedAccountStatus: 'Aktif' | 'Nonaktif';
+        syncedCredentialRecord: CredentialSyncRecord | null;
+      } | null = null;
+
+      if (accountInput?.enabled) {
+        const cleanUsername = (accountInput.username || '').trim().toLowerCase();
+        const rawPassword = typeof accountInput.password === 'string' ? accountInput.password : '';
+        const rawEmailLower = normalizeEmailId(accountInput.email ?? teacher.email ?? '');
+
+        let existingAccount: UserAccount | undefined;
+        if (accountInput.previousAccountId) {
+          const prevKey = normalizeEmailId(accountInput.previousAccountId);
+          existingAccount = cur.accounts.find(
+            (a) => normalizeEmailId(a.id) === prevKey || normalizeEmailId(a.email) === prevKey
+          );
+        }
+        if (!existingAccount && rawEmailLower) {
+          existingAccount = cur.accounts.find(
+            (a) => normalizeEmailId(a.email || a.id) === rawEmailLower
+          );
+        }
+        if (!existingAccount) {
+          const matchIdx = findMatchingAccountIndexForTeacher(
+            cur.accounts,
+            oldTeacherSnapshot || teacher
+          );
+          if (matchIdx >= 0) existingAccount = cur.accounts[matchIdx];
+        }
+
+        const existingAccEmail = existingAccount
+          ? normalizeEmailId(existingAccount.email || existingAccount.id)
+          : '';
+
+        if (!rawEmailLower && !cleanUsername && !existingAccEmail) {
+          return {
+            ok: false,
+            error: 'Isi Username Login atau Email Google untuk membuat akun guru.',
+          };
+        }
+
+        if (cleanUsername && !/^[a-z0-9._-]{3,40}$/.test(cleanUsername)) {
+          return {
+            ok: false,
+            error:
+              'Username harus 3–40 karakter (huruf kecil, angka, titik, garis bawah, atau tanda hubung).',
+          };
+        }
+
+        const emailLower =
+          existingAccEmail === DEFAULT_ADMIN_EMAIL
+            ? DEFAULT_ADMIN_EMAIL
+            : rawEmailLower ||
+              (existingAccEmail && !existingAccEmail.endsWith('@akun.portal')
+                ? existingAccEmail
+                : cleanUsername
+                  ? `${cleanUsername}@akun.portal`
+                  : existingAccEmail);
+
+        if (!emailLower || !/^[^@]+@[^@]+\.[^@]+$/.test(emailLower)) {
+          return { ok: false, error: 'Alamat Email akun tidak valid.' };
+        }
+
+        if (rawPassword && rawPassword.length < 6) {
+          return { ok: false, error: 'Password minimal 6 karakter.' };
+        }
+
+        if (!rawEmailLower && !existingAccount?.hasPassword && !rawPassword) {
+          return {
+            ok: false,
+            error: 'Password minimal 6 karakter wajib diisi jika akun dibuat tanpa Email Google.',
+          };
+        }
+
+        if (cleanUsername && !existingAccount?.hasPassword && !rawPassword) {
+          return {
+            ok: false,
+            error: 'Isi password (min. 6 karakter) untuk mengaktifkan login dengan username.',
+          };
+        }
+
+        const duplicateEmail = cur.accounts.find(
+          (a) =>
+            normalizeEmailId(a.email || a.id) === emailLower &&
+            a.id !== existingAccount?.id
+        );
+        if (duplicateEmail) {
+          return {
+            ok: false,
+            error: `Email "${emailLower}" sudah digunakan oleh akun lain (${duplicateEmail.name}).`,
+          };
+        }
+
+        if (cleanUsername) {
+          const duplicateUser = cur.accounts.find(
+            (a) =>
+              (a.username || '').trim().toLowerCase() === cleanUsername &&
+              a.id !== existingAccount?.id
+          );
+          if (duplicateUser) {
+            return {
+              ok: false,
+              error: `Username "${cleanUsername}" sudah digunakan oleh akun lain (${duplicateUser.name}).`,
+            };
+          }
+        }
+
+        const isProtectedBootstrap =
+          emailLower === DEFAULT_ADMIN_EMAIL || existingAccEmail === DEFAULT_ADMIN_EMAIL;
+        const resolvedRole: AccountRole = isProtectedBootstrap
+          ? 'Admin'
+          : accountInput.role ||
+            existingAccount?.role ||
+            mapPositionToAccountRole(teacher.position) ||
+            'Guru Mapel';
+        const resolvedAccountStatus: 'Aktif' | 'Nonaktif' = isProtectedBootstrap
+          ? 'Aktif'
+          : accountInput.status ||
+            (teacher.status === 'Nonaktif' ? 'Nonaktif' : 'Aktif');
+
+        let resolvedUsername = cleanUsername || existingAccount?.username || '';
+        let resolvedHasPassword = Boolean(rawPassword || existingAccount?.hasPassword);
+        let syncedCredentialRecord: CredentialSyncRecord | null = null;
+
+        if (resolvedUsername || rawPassword) {
+          try {
+            if (
+              authModeRef.current === 'google' &&
+              auth.currentUser &&
+              (serverCredentialsCountRef.current === null ||
+                serverCredentialsCountRef.current === 0)
+            ) {
+              await syncAdminCredentialsWithCloud(auth.currentUser);
+            }
+            const token = await getActiveBearerToken();
+            if (!token) {
+              return {
+                ok: false,
+                error: 'Sesi login tidak ditemukan untuk menyimpan kredensial username/password.',
+              };
+            }
+            const prevIdForServer =
+              existingAccount && existingAccount.id !== emailLower
+                ? existingAccount.id
+                : undefined;
+            const res = await fetch('/api/accounts/credentials', {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${token}`,
+              },
+              body: JSON.stringify({
+                accountId: emailLower,
+                previousId: prevIdForServer,
+                username: resolvedUsername,
+                password: rawPassword,
+                email: emailLower,
+                name: teacher.name.trim(),
+                role: resolvedRole,
+                nip: teacher.nip.trim(),
+                status: resolvedAccountStatus,
+                signatureImage: existingAccount?.signatureImage || '',
+                schoolStampImage:
+                  resolvedRole === 'Kepala Sekolah'
+                    ? existingAccount?.schoolStampImage || ''
+                    : '',
+              }),
+            });
+            const json = (await res.json()) as {
+              ok?: boolean;
+              error?: string;
+              meta?: { username: string; hasPassword: boolean };
+              credentialRecord?: CredentialSyncRecord;
+            };
+            if (!res.ok || !json.ok) {
+              return {
+                ok: false,
+                error: json.error || 'Gagal menyimpan kredensial username/password.',
+              };
+            }
+            if (json.meta) {
+              resolvedUsername = json.meta.username;
+              resolvedHasPassword =
+                Boolean(json.meta.hasPassword) ||
+                (!rawPassword && Boolean(resolvedUsername) && Boolean(existingAccount?.hasPassword));
+              if (prevIdForServer && prevIdForServer !== emailLower) {
+                delete credentialsMetaRef.current[prevIdForServer];
+              }
+              credentialsMetaRef.current[emailLower] = {
+                username: resolvedUsername,
+                hasPassword: resolvedHasPassword,
+              };
+              if (json.meta.hasPassword && resolvedUsername) {
+                setServerHasCredentials(true);
+                serverCredentialsCountRef.current = Math.max(
+                  serverCredentialsCountRef.current || 0,
+                  1
+                );
+              }
+            }
+            if (
+              json.credentialRecord &&
+              json.credentialRecord.passwordHash &&
+              json.credentialRecord.salt
+            ) {
+              syncedCredentialRecord = json.credentialRecord;
+            }
+          } catch {
+            return {
+              ok: false,
+              error: 'Gagal terhubung ke server untuk menyimpan kredensial login.',
+            };
+          }
+        }
+
+        accountSyncPlan = {
+          emailLower,
+          previousAccountId:
+            existingAccount && existingAccount.id !== emailLower
+              ? existingAccount.id
+              : undefined,
+          existingAccount,
+          resolvedUsername,
+          resolvedHasPassword,
+          resolvedRole,
+          resolvedAccountStatus,
+          syncedCredentialRecord,
+        };
+      }
+
+      const latestCur = dbRef.current;
+      const activeYear = (latestCur.session.academicYear || latestCur.settings.academicYear).trim();
+      const activeSem: SemesterType = latestCur.session.semester === 'Genap' ? 'Genap' : 'Ganjil';
+      const baseline = resolveBaselinePeriod(latestCur.settings);
+      const oldTeacher = latestCur.teachers.find((t) => t.id === toFirestoreSafeId(teacher.id));
       const existsLocally = Boolean(oldTeacher);
       const targetYear = (teacher.academicYear || oldTeacher?.academicYear || activeYear).trim();
       const targetSem: SemesterType =
@@ -3837,7 +6533,7 @@ export function usePortalStore() {
         semester: targetSem,
       });
 
-      const periodCfg = resolvePeriodMasterConfig(cur.settings, targetYear, targetSem);
+      const periodCfg = resolvePeriodMasterConfig(latestCur.settings, targetYear, targetSem);
       const updatedMasterSubjects = addMissingSubjectsToMaster(
         periodCfg.masterSubjects,
         getTeacherSubjects(cleanTeacher)
@@ -3858,7 +6554,7 @@ export function usePortalStore() {
 
       const updatedSchedules: TeachingSchedule[] = [];
       const nextSchedules = nameRenamed
-        ? cur.schedules.map((s) => {
+        ? latestCur.schedules.map((s) => {
             if (
               s.academicYear === targetYear &&
               s.semester === targetSem &&
@@ -3870,11 +6566,11 @@ export function usePortalStore() {
             }
             return s;
           })
-        : cur.schedules;
+        : latestCur.schedules;
 
       const updatedStudents: Student[] = [];
       const nextStudents = nameRenamed
-        ? cur.students.map((st) => {
+        ? latestCur.students.map((st) => {
             if (!doesRecordBelongToPeriod(st, targetYear, targetSem, baseline)) return st;
             const matchesHomeroom = st.homeroomTeacher.trim().toLowerCase() === oldNameLower;
             const matchesCounselor = st.counselorTeacher.trim().toLowerCase() === oldNameLower;
@@ -3887,65 +6583,114 @@ export function usePortalStore() {
             updatedStudents.push(nextSt);
             return nextSt;
           })
-        : cur.students;
+        : latestCur.students;
 
       const settingsTeacherRenamed =
-        nameRenamed && cur.settings.teacherName.trim().toLowerCase() === oldNameLower;
+        nameRenamed && latestCur.settings.teacherName.trim().toLowerCase() === oldNameLower;
       const settingsPrincipalRenamed =
-        nameRenamed && cur.settings.principalName.trim().toLowerCase() === oldNameLower;
+        nameRenamed && latestCur.settings.principalName.trim().toLowerCase() === oldNameLower;
 
       const isBootstrap =
-        normalizeEmailId(cur.session.email) === DEFAULT_ADMIN_EMAIL;
-      const isAdminSession =
-        authModeRef.current === 'credentials' ||
-        isBootstrap ||
-        cur.session.userRole === 'Admin';
+        normalizeEmailId(latestCur.session.email) === DEFAULT_ADMIN_EMAIL;
 
-      let nextAccounts = cur.accounts;
+      let nextAccounts = latestCur.accounts;
       let syncedAccount: UserAccount | null = null;
-      const accIdx = findMatchingAccountIndexForTeacher(cur.accounts, cleanTeacher);
-      if (accIdx >= 0 && isAdminSession) {
-        const targetAcc = cur.accounts[accIdx];
-        const targetEmail = normalizeEmailId(targetAcc.email || targetAcc.id);
-        const mappedRole = mapPositionToAccountRole(cleanTeacher.position);
-        const nextRole: AccountRole =
-          targetEmail === DEFAULT_ADMIN_EMAIL
-            ? 'Admin'
-            : mappedRole || targetAcc.role;
-        const nextStatus: 'Aktif' | 'Nonaktif' =
-          targetEmail === DEFAULT_ADMIN_EMAIL
-            ? 'Aktif'
-            : cleanTeacher.status === 'Nonaktif'
-            ? 'Nonaktif'
-            : 'Aktif';
-        const nextName = cleanTeacher.name.trim() || targetAcc.name;
-        const nextNip = cleanTeacher.nip.trim();
+      let accountAuditEntry: AuditLogEntry | null = null;
 
-        if (
-          nextName !== targetAcc.name ||
-          nextNip !== targetAcc.nip ||
-          nextRole !== targetAcc.role ||
-          nextStatus !== targetAcc.status
-        ) {
-          syncedAccount = normalizeAccount(
-            {
-              ...targetAcc,
-              name: nextName,
-              nip: nextNip,
-              role: nextRole,
-              status: nextStatus,
-            },
-            ''
-          );
-          nextAccounts = cur.accounts.map((a, idx) =>
-            idx === accIdx ? syncedAccount! : a
-          );
+      if (accountSyncPlan) {
+        const {
+          emailLower,
+          previousAccountId,
+          existingAccount,
+          resolvedUsername,
+          resolvedHasPassword,
+          resolvedRole,
+          resolvedAccountStatus,
+        } = accountSyncPlan;
+
+        syncedAccount = normalizeAccount(
+          {
+            id: emailLower,
+            name: cleanTeacher.name,
+            email: emailLower,
+            username: resolvedUsername,
+            hasPassword: resolvedHasPassword,
+            role: resolvedRole,
+            nip: cleanTeacher.nip,
+            status: resolvedAccountStatus,
+            lastLogin: existingAccount?.lastLogin ?? '-',
+            signatureImage: existingAccount?.signatureImage || '',
+            schoolStampImage:
+              resolvedRole === 'Kepala Sekolah'
+                ? existingAccount?.schoolStampImage || ''
+                : '',
+          },
+          ''
+        );
+
+        const filteredAccounts =
+          previousAccountId && previousAccountId !== DEFAULT_ADMIN_EMAIL
+            ? latestCur.accounts.filter((a) => a.id !== previousAccountId)
+            : latestCur.accounts;
+        const alreadyAccount = filteredAccounts.some((a) => a.id === emailLower);
+        nextAccounts = alreadyAccount
+          ? filteredAccounts.map((a) => (a.id === emailLower ? syncedAccount! : a))
+          : [...filteredAccounts, syncedAccount];
+
+        accountAuditEntry = buildAuditLogEntry(latestCur, {
+          action: existingAccount ? 'update' : 'create',
+          entityType: 'account',
+          entityId: emailLower,
+          summary: `${existingAccount ? 'Memperbarui' : 'Menambah'} akun ${syncedAccount.name} (${syncedAccount.role})`,
+        });
+      } else {
+        let accIdx = findMatchingAccountIndexForTeacher(latestCur.accounts, cleanTeacher);
+        if (accIdx < 0 && oldTeacher) {
+          accIdx = findMatchingAccountIndexForTeacher(latestCur.accounts, oldTeacher);
+        }
+        if (accIdx >= 0) {
+          const targetAcc = latestCur.accounts[accIdx];
+          const targetEmail = normalizeEmailId(targetAcc.email || targetAcc.id);
+          const mappedRole = mapPositionToAccountRole(cleanTeacher.position);
+          const nextRole: AccountRole =
+            targetEmail === DEFAULT_ADMIN_EMAIL
+              ? 'Admin'
+              : mappedRole || targetAcc.role;
+          const nextStatus: 'Aktif' | 'Nonaktif' =
+            targetEmail === DEFAULT_ADMIN_EMAIL
+              ? 'Aktif'
+              : cleanTeacher.status === 'Nonaktif'
+                ? 'Nonaktif'
+                : 'Aktif';
+          const nextName = cleanTeacher.name.trim() || targetAcc.name;
+          const nextNip = cleanTeacher.nip.trim();
+
+          if (
+            nextName !== targetAcc.name ||
+            nextNip !== targetAcc.nip ||
+            nextRole !== targetAcc.role ||
+            nextStatus !== targetAcc.status
+          ) {
+            syncedAccount = normalizeAccount(
+              {
+                ...targetAcc,
+                name: nextName,
+                nip: nextNip,
+                role: nextRole,
+                status: nextStatus,
+              },
+              ''
+            );
+            nextAccounts = latestCur.accounts.map((a, idx) =>
+              idx === accIdx ? syncedAccount! : a
+            );
+          }
         }
       }
 
       const isCurrentAccountSynced =
         syncedAccount &&
-        normalizeEmailId(cur.session.accountId || cur.session.email) ===
+        normalizeEmailId(latestCur.session.accountId || latestCur.session.email) ===
           normalizeEmailId(syncedAccount.email || syncedAccount.id);
 
       const hasSettingsChanges = Boolean(
@@ -3955,7 +6700,7 @@ export function usePortalStore() {
           settingsPrincipalRenamed
       );
 
-      let nextSettings = cur.settings;
+      let nextSettings = latestCur.settings;
       if (hasSettingsChanges) {
         if (updatedMasterSubjects || updatedMasterClasses) {
           nextSettings = patchActivePeriodMasterFields(
@@ -3975,31 +6720,45 @@ export function usePortalStore() {
         };
       }
 
-      const nextDb: PortalDatabase = {
-        ...cur,
+      const baseNextDb: PortalDatabase = {
+        ...latestCur,
         teachers: existsLocally
-          ? cur.teachers.map((t) => (t.id === safeId ? cleanTeacher : t))
-          : [...cur.teachers, cleanTeacher],
+          ? latestCur.teachers.map((t) => (t.id === safeId ? cleanTeacher : t))
+          : [...latestCur.teachers, cleanTeacher],
         schedules: nextSchedules,
         students: nextStudents,
         accounts: nextAccounts,
         settings: nextSettings,
         session: isCurrentAccountSynced && syncedAccount
           ? {
-              ...cur.session,
+              ...latestCur.session,
+              accountId: syncedAccount.id,
+              username: syncedAccount.username || latestCur.session.username || '',
               userName: syncedAccount.name,
               userRole: isBootstrap ? 'Admin' : syncedAccount.role,
             }
-          : cur.session,
+          : latestCur.session,
       };
+      const auditEntry = buildAuditLogEntry(latestCur, {
+        action: existsLocally ? 'update' : 'create',
+        entityType: 'teacher',
+        entityId: safeId,
+        summary: `${existsLocally ? 'Memperbarui' : 'Menambah'} data guru ${cleanTeacher.name}`,
+        academicYear: targetYear,
+        semester: targetSem,
+      });
+      let nextDb = appendAuditLogToDb(baseNextDb, auditEntry);
+      if (accountAuditEntry) {
+        nextDb = appendAuditLogToDb(nextDb, accountAuditEntry);
+      }
       setDb(nextDb);
 
       if (authModeRef.current === 'credentials') {
-        void trackSyncWrite(() => pushSnapshotToServer(nextDb), false);
-        return;
+        await trackSyncWrite(() => pushSnapshotToServer(nextDb), false);
+        return { ok: true };
       }
 
-      void trackSyncWrite(async () => {
+      return trackSyncWrite(async () => {
         try {
           await upsertDocSafe(
             'teachers',
@@ -4045,27 +6804,102 @@ export function usePortalStore() {
               },
             });
           });
+          if (
+            accountSyncPlan?.previousAccountId &&
+            accountSyncPlan.previousAccountId !== accountSyncPlan.emailLower &&
+            accountSyncPlan.previousAccountId !== DEFAULT_ADMIN_EMAIL
+          ) {
+            batchOps.push({
+              type: 'delete',
+              collectionName: 'accounts',
+              docId: accountSyncPlan.previousAccountId,
+            });
+            batchOps.push({
+              type: 'delete',
+              collectionName: 'credential_sync',
+              docId: accountSyncPlan.previousAccountId,
+            });
+          }
+          if (syncedAccount) {
+            const accSnap = await getDoc(doc(firestoreDb, 'accounts', syncedAccount.id));
+            if (accSnap.exists()) {
+              const existingAccData = accSnap.data() as Record<string, unknown>;
+              const accPayload: Record<string, unknown> = {
+                ...syncedAccount,
+                serverUpdatedAt: serverTimestamp(),
+              };
+              if (existingAccData.serverCreatedAt !== undefined) {
+                accPayload.serverCreatedAt = existingAccData.serverCreatedAt;
+              }
+              batchOps.push({
+                type: 'set',
+                collectionName: 'accounts',
+                docId: syncedAccount.id,
+                data: accPayload,
+              });
+            } else {
+              batchOps.push({
+                type: 'set',
+                collectionName: 'accounts',
+                docId: syncedAccount.id,
+                data: {
+                  ...syncedAccount,
+                  serverCreatedAt: serverTimestamp(),
+                  serverUpdatedAt: serverTimestamp(),
+                },
+              });
+            }
+          }
+          if (accountSyncPlan?.syncedCredentialRecord && syncedAccount) {
+            const credSnap = await getDoc(doc(firestoreDb, 'credential_sync', syncedAccount.id));
+            batchOps.push({
+              type: credSnap.exists() ? 'update' : 'set',
+              collectionName: 'credential_sync',
+              docId: syncedAccount.id,
+              data: credSnap.exists()
+                ? {
+                    ...accountSyncPlan.syncedCredentialRecord,
+                    serverUpdatedAt: serverTimestamp(),
+                  }
+                : {
+                    ...accountSyncPlan.syncedCredentialRecord,
+                    serverCreatedAt: serverTimestamp(),
+                    serverUpdatedAt: serverTimestamp(),
+                  },
+            });
+          }
           if (batchOps.length > 0) {
             await commitBatchChunked(batchOps);
           }
-          if (syncedAccount) {
-            await upsertDocSafe(
-              'accounts',
-              syncedAccount.id,
-              syncedAccount as unknown as Record<string, unknown>
-            );
+          await persistAuditLogAsync(auditEntry);
+          if (accountAuditEntry) {
+            await persistAuditLogAsync(accountAuditEntry);
           }
+          await syncStaffScopesToFirestore(nextDb);
           await pushSnapshotToServer(nextDb, true);
+          return { ok: true };
         } catch (err) {
           reportFirestoreError(
             err,
             existsLocally ? OperationType.UPDATE : OperationType.CREATE,
             `teachers/${safeId}`
           );
+          return {
+            ok: false,
+            error: 'Gagal menyimpan data guru atau akun ke database.',
+          };
         }
       });
     },
-    [pushSnapshotToServer, reportFirestoreError, trackSyncWrite]
+    [
+      getActiveBearerToken,
+      persistAuditLogAsync,
+      pushSnapshotToServer,
+      reportFirestoreError,
+      syncAdminCredentialsWithCloud,
+      syncStaffScopesToFirestore,
+      trackSyncWrite,
+    ]
   );
 
   const batchUpdateTeachers = useCallback(
@@ -4114,11 +6948,20 @@ export function usePortalStore() {
             )
           : cur.settings;
 
-      const nextDb: PortalDatabase = {
+      const baseNextDb: PortalDatabase = {
         ...cur,
         teachers: nextTeachers,
         settings: nextSettings,
       };
+      const auditEntry = buildAuditLogEntry(cur, {
+        action: 'update',
+        entityType: 'teacher',
+        entityId: 'batch',
+        summary: `Memperbarui massal ${normalized.length} data guru`,
+        academicYear: activeYear,
+        semester: activeSem,
+      });
+      const nextDb = appendAuditLogToDb(baseNextDb, auditEntry);
       setDb(nextDb);
 
       if (authModeRef.current === 'credentials') {
@@ -4157,13 +7000,15 @@ export function usePortalStore() {
             }
           }
           await commitBatchChunked(ops);
+          await persistAuditLogAsync(auditEntry);
+          await syncStaffScopesToFirestore(nextDb);
           await pushSnapshotToServer(nextDb, true);
         } catch (err) {
           reportFirestoreError(err, OperationType.UPDATE, 'teachers');
         }
       });
     },
-    [pushSnapshotToServer, reportFirestoreError, trackSyncWrite]
+    [persistAuditLogAsync, pushSnapshotToServer, reportFirestoreError, syncStaffScopesToFirestore, trackSyncWrite]
   );
 
   const importTeachersBatch = useCallback(
@@ -4243,11 +7088,20 @@ export function usePortalStore() {
             )
           : cur.settings;
 
-      const nextDb: PortalDatabase = {
+      const baseNextDb: PortalDatabase = {
         ...cur,
         teachers: next,
         settings: nextSettings,
       };
+      const auditEntry = buildAuditLogEntry(cur, {
+        action: 'import',
+        entityType: 'teacher',
+        entityId: 'batch',
+        summary: `Mengimpor data guru (${added} baru, ${updated} diperbarui)`,
+        academicYear: activeYear,
+        semester: activeSem,
+      });
+      const nextDb = appendAuditLogToDb(baseNextDb, auditEntry);
       setDb(nextDb);
 
       if (authModeRef.current === 'credentials') {
@@ -4291,6 +7145,8 @@ export function usePortalStore() {
             }
           }
           await commitBatchChunked(ops);
+          await persistAuditLogAsync(auditEntry);
+          await syncStaffScopesToFirestore(nextDb);
           await pushSnapshotToServer(nextDb, true);
         } catch (err) {
           reportFirestoreError(err, OperationType.WRITE, 'teachers');
@@ -4299,7 +7155,7 @@ export function usePortalStore() {
 
       return { added, updated };
     },
-    [pushSnapshotToServer, reportFirestoreError, trackSyncWrite]
+    [persistAuditLogAsync, pushSnapshotToServer, reportFirestoreError, syncStaffScopesToFirestore, trackSyncWrite]
   );
 
   const deleteTeacher = useCallback(
@@ -4312,13 +7168,21 @@ export function usePortalStore() {
         ? { ...cur.settings.reportPrintPreferences, selectedTeacherId: '' }
         : cur.settings.reportPrintPreferences;
 
-      const nextDb: PortalDatabase = {
+      const targetTeacher = cur.teachers.find((t) => t.id === teacherId);
+      const baseNextDb: PortalDatabase = {
         ...cur,
         teachers: cur.teachers.filter((t) => t.id !== teacherId),
         settings: clearSelectedPreset
           ? { ...cur.settings, reportPrintPreferences: nextPrefs }
           : cur.settings,
       };
+      const auditEntry = buildAuditLogEntry(cur, {
+        action: 'delete',
+        entityType: 'teacher',
+        entityId: teacherId,
+        summary: `Menghapus data guru ${targetTeacher?.name || teacherId}`,
+      });
+      const nextDb = appendAuditLogToDb(baseNextDb, auditEntry);
       setDb(nextDb);
 
       if (authModeRef.current === 'credentials') {
@@ -4338,13 +7202,15 @@ export function usePortalStore() {
               });
             }
           }
+          await persistAuditLogAsync(auditEntry);
+          await syncStaffScopesToFirestore(nextDb);
           await pushSnapshotToServer(nextDb, true);
         } catch (err) {
           reportFirestoreError(err, OperationType.DELETE, `teachers/${teacherId}`);
         }
       });
     },
-    [pushSnapshotToServer, reportFirestoreError, trackSyncWrite]
+    [persistAuditLogAsync, pushSnapshotToServer, reportFirestoreError, syncStaffScopesToFirestore, trackSyncWrite]
   );
 
   const deleteTeachersBatch = useCallback(
@@ -4361,13 +7227,20 @@ export function usePortalStore() {
         ? { ...cur.settings.reportPrintPreferences, selectedTeacherId: '' }
         : cur.settings.reportPrintPreferences;
 
-      const nextDb: PortalDatabase = {
+      const baseNextDb: PortalDatabase = {
         ...cur,
         teachers: cur.teachers.filter((t) => !idSet.has(t.id)),
         settings: clearSelectedPreset
           ? { ...cur.settings, reportPrintPreferences: nextPrefs }
           : cur.settings,
       };
+      const auditEntry = buildAuditLogEntry(cur, {
+        action: 'delete',
+        entityType: 'teacher',
+        entityId: 'batch',
+        summary: `Menghapus massal ${ids.length} data guru`,
+      });
+      const nextDb = appendAuditLogToDb(baseNextDb, auditEntry);
       setDb(nextDb);
 
       if (authModeRef.current === 'credentials') {
@@ -4397,13 +7270,15 @@ export function usePortalStore() {
             }
           }
           await commitBatchChunked(ops);
+          await persistAuditLogAsync(auditEntry);
+          await syncStaffScopesToFirestore(nextDb);
           await pushSnapshotToServer(nextDb, true);
         } catch (err) {
           reportFirestoreError(err, OperationType.DELETE, 'teachers');
         }
       });
     },
-    [pushSnapshotToServer, reportFirestoreError, trackSyncWrite]
+    [persistAuditLogAsync, pushSnapshotToServer, reportFirestoreError, syncStaffScopesToFirestore, trackSyncWrite]
   );
 
   const syncTeachersFromAccounts = useCallback((): {
@@ -4524,11 +7399,20 @@ export function usePortalStore() {
           )
         : cur.settings;
 
-    const nextDb: PortalDatabase = {
+    const baseNextDb: PortalDatabase = {
       ...cur,
       teachers: [...otherTeachers, ...periodTeachers],
       settings: nextSettings,
     };
+    const auditEntry = buildAuditLogEntry(cur, {
+      action: 'sync',
+      entityType: 'teacher',
+      entityId: 'accounts-sync',
+      summary: `Sinkronisasi guru dari akun & jadwal (${added} baru, ${updated} diperbarui)`,
+      academicYear: activeYear,
+      semester: activeSem,
+    });
+    const nextDb = appendAuditLogToDb(baseNextDb, auditEntry);
     setDb(nextDb);
 
     if (authModeRef.current === 'credentials') {
@@ -4577,6 +7461,8 @@ export function usePortalStore() {
         if (ops.length > 0) {
           await commitBatchChunked(ops);
         }
+        await persistAuditLogAsync(auditEntry);
+        await syncStaffScopesToFirestore(nextDb);
         await pushSnapshotToServer(nextDb, true);
       } catch (err) {
         reportFirestoreError(err, OperationType.WRITE, 'teachers');
@@ -4584,7 +7470,7 @@ export function usePortalStore() {
     });
 
     return { added, updated, scheduleLinks };
-  }, [pushSnapshotToServer, reportFirestoreError, trackSyncWrite]);
+  }, [persistAuditLogAsync, pushSnapshotToServer, reportFirestoreError, syncStaffScopesToFirestore, trackSyncWrite]);
 
   useEffect(() => {
     if (!db.session.isLoggedIn || dataLoading || autoSyncedTeachersRef.current) return;
@@ -4767,7 +7653,7 @@ export function usePortalStore() {
         }
       }
 
-      const nextDb: PortalDatabase = {
+      const baseNextDb: PortalDatabase = {
         ...dbRef.current,
         teachers: nextTeachers,
         accounts: nextAccounts,
@@ -4781,6 +7667,13 @@ export function usePortalStore() {
             }
           : dbRef.current.session,
       };
+      const auditEntry = buildAuditLogEntry(baseNextDb, {
+        action: already ? 'update' : 'create',
+        entityType: 'account',
+        entityId: emailLower,
+        summary: `${already ? 'Memperbarui' : 'Menambah'} akun ${cleanAccount.name} (${cleanAccount.role})`,
+      });
+      const nextDb = appendAuditLogToDb(baseNextDb, auditEntry);
       setDb(nextDb);
 
       if (authModeRef.current === 'credentials') {
@@ -4875,6 +7768,10 @@ export function usePortalStore() {
             });
           }
           await commitBatchChunked(ops);
+          await persistAuditLogAsync(auditEntry);
+          if (isAdminSession) {
+            await syncStaffScopesToFirestore(nextDb);
+          }
           await pushSnapshotToServer(nextDb, true);
           return { ok: true };
         } catch (err) {
@@ -4883,7 +7780,7 @@ export function usePortalStore() {
         }
       });
     },
-    [getActiveBearerToken, pushSnapshotToServer, reportFirestoreError, syncAdminCredentialsWithCloud, trackSyncWrite]
+    [getActiveBearerToken, persistAuditLogAsync, pushSnapshotToServer, reportFirestoreError, syncAdminCredentialsWithCloud, syncStaffScopesToFirestore, trackSyncWrite]
   );
 
   const importAccountsBatch = useCallback(
@@ -4973,11 +7870,18 @@ export function usePortalStore() {
       });
       const nextTeachers = [...otherTeachers, ...periodTeachers];
 
-      const nextDb: PortalDatabase = {
+      const baseNextDb: PortalDatabase = {
         ...dbRef.current,
         teachers: nextTeachers,
         accounts: next,
       };
+      const auditEntry = buildAuditLogEntry(dbRef.current, {
+        action: 'import',
+        entityType: 'account',
+        entityId: 'batch',
+        summary: `Mengimpor akun pengguna (${added} baru, ${updated} diperbarui)`,
+      });
+      const nextDb = appendAuditLogToDb(baseNextDb, auditEntry);
       setDb(nextDb);
 
       if (authModeRef.current === 'credentials') {
@@ -5039,6 +7943,8 @@ export function usePortalStore() {
             });
           }
           await commitBatchChunked(ops);
+          await persistAuditLogAsync(auditEntry);
+          await syncStaffScopesToFirestore(nextDb);
           await pushSnapshotToServer(nextDb, true);
         } catch (err) {
           reportFirestoreError(err, OperationType.WRITE, 'accounts');
@@ -5047,7 +7953,7 @@ export function usePortalStore() {
 
       return { added, updated };
     },
-    [pushSnapshotToServer, reportFirestoreError, trackSyncWrite]
+    [persistAuditLogAsync, pushSnapshotToServer, reportFirestoreError, syncStaffScopesToFirestore, trackSyncWrite]
   );
 
   const deleteAccount = useCallback(
@@ -5055,10 +7961,17 @@ export function usePortalStore() {
       if (!isSessionAdmin(dbRef.current.session)) return;
       const normalized = normalizeEmailId(accountId);
       if (normalized === DEFAULT_ADMIN_EMAIL) return;
-      const nextDb: PortalDatabase = {
+      const baseNextDb: PortalDatabase = {
         ...dbRef.current,
         accounts: dbRef.current.accounts.filter((a) => a.id !== accountId),
       };
+      const auditEntry = buildAuditLogEntry(dbRef.current, {
+        action: 'delete',
+        entityType: 'account',
+        entityId: normalized,
+        summary: `Menghapus akun pengguna ${normalized}`,
+      });
+      const nextDb = appendAuditLogToDb(baseNextDb, auditEntry);
       setDb(nextDb);
       delete credentialsMetaRef.current[normalized];
 
@@ -5091,13 +8004,15 @@ export function usePortalStore() {
             ops.push({ type: 'delete', collectionName: 'credential_sync', docId: normalized });
           }
           await commitBatchChunked(ops);
+          await persistAuditLogAsync(auditEntry);
+          await syncStaffScopesToFirestore(nextDb);
           await pushSnapshotToServer(nextDb, true);
         } catch (err) {
           reportFirestoreError(err, OperationType.DELETE, `accounts/${accountId}`);
         }
       });
     },
-    [getActiveBearerToken, pushSnapshotToServer, reportFirestoreError, trackSyncWrite]
+    [getActiveBearerToken, persistAuditLogAsync, pushSnapshotToServer, reportFirestoreError, syncStaffScopesToFirestore, trackSyncWrite]
   );
 
   const deleteAccountsBatch = useCallback(
@@ -5117,10 +8032,17 @@ export function usePortalStore() {
       if (deletableIds.length === 0) return;
       const delSet = new Set(deletableIds);
 
-      const nextDb: PortalDatabase = {
+      const baseNextDb: PortalDatabase = {
         ...dbRef.current,
         accounts: dbRef.current.accounts.filter((a) => !delSet.has(a.id)),
       };
+      const auditEntry = buildAuditLogEntry(dbRef.current, {
+        action: 'delete',
+        entityType: 'account',
+        entityId: 'batch',
+        summary: `Menghapus massal ${deletableIds.length} akun pengguna`,
+      });
+      const nextDb = appendAuditLogToDb(baseNextDb, auditEntry);
       setDb(nextDb);
 
       void (async () => {
@@ -5162,13 +8084,15 @@ export function usePortalStore() {
             }
           });
           await commitBatchChunked(ops);
+          await persistAuditLogAsync(auditEntry);
+          await syncStaffScopesToFirestore(nextDb);
           await pushSnapshotToServer(nextDb, true);
         } catch (err) {
           reportFirestoreError(err, OperationType.DELETE, 'accounts');
         }
       });
     },
-    [getActiveBearerToken, pushSnapshotToServer, reportFirestoreError, trackSyncWrite]
+    [getActiveBearerToken, persistAuditLogAsync, pushSnapshotToServer, reportFirestoreError, syncStaffScopesToFirestore, trackSyncWrite]
   );
 
   // Settings
@@ -5246,7 +8170,7 @@ export function usePortalStore() {
         };
       }
 
-      const nextDb: PortalDatabase = {
+      const baseNextDb: PortalDatabase = {
         ...dbRef.current,
         settings: finalSettings,
         session: {
@@ -5255,6 +8179,17 @@ export function usePortalStore() {
           semester: finalSettings.semester,
         },
       };
+      const auditEntry = buildAuditLogEntry(dbRef.current, {
+        action: 'update',
+        entityType: 'settings',
+        entityId: 'global',
+        summary: periodChanged
+          ? `Mengubah periode aktif ke ${finalSettings.academicYear} (${finalSettings.semester}) & pengaturan`
+          : `Memperbarui pengaturan sistem (${finalSettings.effectiveDayMode === '6-hari' ? '6 Hari Kerja' : '5 Hari Kerja'})`,
+        academicYear: finalSettings.academicYear,
+        semester: finalSettings.semester,
+      });
+      const nextDb = appendAuditLogToDb(baseNextDb, auditEntry);
       setDb(nextDb);
 
       if (authModeRef.current === 'credentials') {
@@ -5265,13 +8200,17 @@ export function usePortalStore() {
       void trackSyncWrite(async () => {
         try {
           await upsertDocSafe('settings', 'global', finalSettings as unknown as Record<string, unknown>);
+          await persistAuditLogAsync(auditEntry);
+          if (periodChanged) {
+            await syncStaffScopesToFirestore(nextDb);
+          }
           await pushSnapshotToServer(nextDb, true);
         } catch (err) {
           reportFirestoreError(err, OperationType.UPDATE, 'settings/global');
         }
       });
     },
-    [pushSnapshotToServer, reportFirestoreError, trackSyncWrite]
+    [persistAuditLogAsync, pushSnapshotToServer, reportFirestoreError, syncStaffScopesToFirestore, trackSyncWrite]
   );
 
   const setActivePeriod = useCallback(
@@ -5805,7 +8744,7 @@ export function usePortalStore() {
           : {}),
       });
 
-      const nextDb: PortalDatabase = {
+      const baseNextDb: PortalDatabase = {
         ...cur,
         students: nextStudents,
         teachers: nextTeachers,
@@ -5819,6 +8758,15 @@ export function usePortalStore() {
             }
           : cur.session,
       };
+      const auditEntry = buildAuditLogEntry(cur, {
+        action: 'period_transfer',
+        entityType: 'period',
+        entityId: `${srcYear}-${tgtYear}`,
+        summary: `Tarik data periode ${srcYear} (${srcSem}) -> ${tgtYear} (${tgtSem})`,
+        academicYear: tgtYear,
+        semester: tgtSem,
+      });
+      const nextDb = appendAuditLogToDb(baseNextDb, auditEntry);
       setDb(nextDb);
 
       if (authModeRef.current === 'credentials') {
@@ -5842,6 +8790,8 @@ export function usePortalStore() {
                 },
           });
           await commitBatchChunked(ops);
+          await persistAuditLogAsync(auditEntry);
+          await syncStaffScopesToFirestore(nextDb);
           await pushSnapshotToServer(nextDb, true);
         } catch (err) {
           reportFirestoreError(err, OperationType.WRITE, 'pullDataBetweenPeriods');
@@ -5850,7 +8800,7 @@ export function usePortalStore() {
 
       return result;
     },
-    [pushSnapshotToServer, reportFirestoreError, trackSyncWrite]
+    [persistAuditLogAsync, pushSnapshotToServer, reportFirestoreError, syncStaffScopesToFirestore, trackSyncWrite]
   );
 
   const clearPeriodData = useCallback(
@@ -5877,12 +8827,20 @@ export function usePortalStore() {
       const delGrades = cur.grades.filter(
         (g) => g.academicYear === targetYear && g.semester === targetSem
       );
+      const delGradeMatrices = (cur.gradeMatrices || []).filter(
+        (m) => m.academicYear === targetYear && m.semester === targetSem
+      );
+      const delEvents = (cur.academicEvents || []).filter(
+        (ev) => ev.academicYear === targetYear && ev.semester === targetSem
+      );
 
       const stIdSet = new Set(delStudents.map((s) => s.id));
       const tchIdSet = new Set(delTeachers.map((t) => t.id));
       const schIdSet = new Set(delSchedules.map((s) => s.id));
       const jrnIdSet = new Set(delJournals.map((j) => j.id));
       const grdIdSet = new Set(delGrades.map((g) => g.id));
+      const mtxIdSet = new Set(delGradeMatrices.map((m) => m.id));
+      const evIdSet = new Set(delEvents.map((ev) => ev.id));
 
       const emptyCfg: PeriodMasterConfig = {
         academicYear: targetYear,
@@ -5916,23 +8874,36 @@ export function usePortalStore() {
           : {}),
       });
 
-      const nextDb: PortalDatabase = {
+      const deletedCount =
+        delStudents.length +
+        delTeachers.length +
+        delSchedules.length +
+        delJournals.length +
+        delGrades.length +
+        delGradeMatrices.length +
+        delEvents.length;
+
+      const baseNextDb: PortalDatabase = {
         ...cur,
         students: cur.students.filter((s) => !stIdSet.has(s.id)),
         teachers: cur.teachers.filter((t) => !tchIdSet.has(t.id)),
         schedules: cur.schedules.filter((s) => !schIdSet.has(s.id)),
         journals: cur.journals.filter((j) => !jrnIdSet.has(j.id)),
         grades: cur.grades.filter((g) => !grdIdSet.has(g.id)),
+        gradeMatrices: (cur.gradeMatrices || []).filter((m) => !mtxIdSet.has(m.id)),
+        academicEvents: (cur.academicEvents || []).filter((ev) => !evIdSet.has(ev.id)),
         settings: nextSettings,
       };
+      const auditEntry = buildAuditLogEntry(cur, {
+        action: 'delete',
+        entityType: 'period',
+        entityId: `${targetYear}-${targetSem}`,
+        summary: `Membersihkan ${deletedCount} data periode ${targetYear} (${targetSem})`,
+        academicYear: targetYear,
+        semester: targetSem,
+      });
+      const nextDb = appendAuditLogToDb(baseNextDb, auditEntry);
       setDb(nextDb);
-
-      const deletedCount =
-        delStudents.length +
-        delTeachers.length +
-        delSchedules.length +
-        delJournals.length +
-        delGrades.length;
 
       if (authModeRef.current === 'credentials') {
         await trackSyncWrite(() => pushSnapshotToServer(nextDb), false);
@@ -5967,6 +8938,16 @@ export function usePortalStore() {
               collectionName: 'grades',
               docId: g.id,
             })),
+            ...delGradeMatrices.map((m) => ({
+              type: 'delete' as const,
+              collectionName: 'grade_matrices',
+              docId: m.id,
+            })),
+            ...delEvents.map((ev) => ({
+              type: 'delete' as const,
+              collectionName: 'academic_events',
+              docId: ev.id,
+            })),
           ];
           const settingsSnap = await getDoc(doc(firestoreDb, 'settings', 'global'));
           ops.push({
@@ -5982,6 +8963,8 @@ export function usePortalStore() {
                 },
           });
           await commitBatchChunked(ops);
+          await persistAuditLogAsync(auditEntry);
+          await syncStaffScopesToFirestore(nextDb);
           await pushSnapshotToServer(nextDb, true);
         } catch (err) {
           reportFirestoreError(err, OperationType.DELETE, 'clearPeriodData');
@@ -5990,7 +8973,203 @@ export function usePortalStore() {
 
       return { deletedCount };
     },
-    [pushSnapshotToServer, reportFirestoreError, trackSyncWrite]
+    [persistAuditLogAsync, pushSnapshotToServer, reportFirestoreError, syncStaffScopesToFirestore, trackSyncWrite]
+  );
+
+  // Academic Calendar & Effective School Days
+  const upsertAcademicEvent = useCallback(
+    (event: AcademicCalendarEvent) => {
+      const cur = dbRef.current;
+      if (!isSessionAdmin(cur.session)) return;
+      const safeId = toFirestoreSafeId(event.id || `cal-${Date.now()}`);
+      const activeYear = (event.academicYear || cur.session.academicYear || cur.settings.academicYear).trim();
+      const activeSem: SemesterType =
+        event.semester === 'Genap'
+          ? 'Genap'
+          : event.semester === 'Ganjil'
+          ? 'Ganjil'
+          : cur.session.semester || cur.settings.semester || 'Ganjil';
+      const existing = (cur.academicEvents || []).find((ev) => ev.id === safeId);
+      const existsLocally = Boolean(existing);
+      const cleanEvent = normalizeAcademicEvent(
+        {
+          ...event,
+          id: safeId,
+          academicYear: activeYear,
+          semester: activeSem,
+          updatedAt: new Date().toISOString(),
+        },
+        0,
+        activeYear,
+        activeSem
+      );
+
+      const nextEvents = existsLocally
+        ? (cur.academicEvents || []).map((ev) => (ev.id === safeId ? cleanEvent : ev))
+        : [...(cur.academicEvents || []), cleanEvent];
+      nextEvents.sort((a, b) => a.startDate.localeCompare(b.startDate));
+
+      const baseNextDb: PortalDatabase = {
+        ...cur,
+        academicEvents: nextEvents,
+      };
+      const auditEntry = buildAuditLogEntry(cur, {
+        action: existsLocally ? 'update' : 'create',
+        entityType: 'calendar',
+        entityId: safeId,
+        summary: `${existsLocally ? 'Memperbarui' : 'Menambah'} agenda kalender "${cleanEvent.title}" (${cleanEvent.startDate})`,
+        academicYear: cleanEvent.academicYear,
+        semester: cleanEvent.semester,
+      });
+      const nextDb = appendAuditLogToDb(baseNextDb, auditEntry);
+      setDb(nextDb);
+
+      if (authModeRef.current === 'credentials') {
+        void trackSyncWrite(() => pushSnapshotToServer(nextDb), false);
+        return;
+      }
+
+      void trackSyncWrite(async () => {
+        try {
+          await upsertDocSafe(
+            'academic_events',
+            safeId,
+            cleanEvent as unknown as Record<string, unknown>
+          );
+          await persistAuditLogAsync(auditEntry);
+          await pushSnapshotToServer(nextDb, true);
+        } catch (err) {
+          reportFirestoreError(
+            err,
+            existsLocally ? OperationType.UPDATE : OperationType.CREATE,
+            `academic_events/${safeId}`
+          );
+        }
+      });
+    },
+    [persistAuditLogAsync, pushSnapshotToServer, reportFirestoreError, trackSyncWrite]
+  );
+
+  const importAcademicEventsBatch = useCallback(
+    (incoming: Omit<AcademicCalendarEvent, 'id' | 'updatedAt'>[]): number => {
+      const cur = dbRef.current;
+      if (!isSessionAdmin(cur.session) || incoming.length === 0) return 0;
+      const fallbackYear = (cur.session.academicYear || cur.settings.academicYear).trim();
+      const fallbackSem: SemesterType = cur.session.semester || cur.settings.semester || 'Ganjil';
+
+      const existingKeys = new Set(
+        (cur.academicEvents || []).map(
+          (ev) =>
+            `${ev.title.trim().toLowerCase()}|${ev.startDate}|${ev.endDate}|${ev.academicYear}|${ev.semester}`
+        )
+      );
+
+      const created: AcademicCalendarEvent[] = [];
+      incoming.forEach((raw, idx) => {
+        const clean = normalizeAcademicEvent(
+          {
+            ...raw,
+            id: `cal-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
+            updatedAt: new Date().toISOString(),
+          },
+          idx,
+          fallbackYear,
+          fallbackSem
+        );
+        const key = `${clean.title.trim().toLowerCase()}|${clean.startDate}|${clean.endDate}|${clean.academicYear}|${clean.semester}`;
+        if (existingKeys.has(key)) return;
+        existingKeys.add(key);
+        created.push(clean);
+      });
+
+      if (created.length === 0) return 0;
+
+      const nextEvents = [...(cur.academicEvents || []), ...created].sort((a, b) =>
+        a.startDate.localeCompare(b.startDate)
+      );
+      const baseNextDb: PortalDatabase = {
+        ...cur,
+        academicEvents: nextEvents,
+      };
+      const auditEntry = buildAuditLogEntry(cur, {
+        action: 'import',
+        entityType: 'calendar',
+        entityId: 'batch',
+        summary: `Menambahkan ${created.length} agenda/libur kalender akademik`,
+        academicYear: fallbackYear,
+        semester: fallbackSem,
+      });
+      const nextDb = appendAuditLogToDb(baseNextDb, auditEntry);
+      setDb(nextDb);
+
+      if (authModeRef.current === 'credentials') {
+        void trackSyncWrite(() => pushSnapshotToServer(nextDb), false);
+        return created.length;
+      }
+
+      const ops: BatchWriteOp[] = created.map((ev) => ({
+        type: 'set',
+        collectionName: 'academic_events',
+        docId: ev.id,
+        data: {
+          ...ev,
+          serverCreatedAt: serverTimestamp(),
+          serverUpdatedAt: serverTimestamp(),
+        },
+      }));
+      void trackSyncWrite(async () => {
+        try {
+          await commitBatchChunked(ops);
+          await persistAuditLogAsync(auditEntry);
+          await pushSnapshotToServer(nextDb, true);
+        } catch (err) {
+          reportFirestoreError(err, OperationType.WRITE, 'academic_events');
+        }
+      });
+
+      return created.length;
+    },
+    [persistAuditLogAsync, pushSnapshotToServer, reportFirestoreError, trackSyncWrite]
+  );
+
+  const deleteAcademicEvent = useCallback(
+    (eventId: string) => {
+      const cur = dbRef.current;
+      if (!isSessionAdmin(cur.session)) return;
+      const target = (cur.academicEvents || []).find((ev) => ev.id === eventId);
+      const baseNextDb: PortalDatabase = {
+        ...cur,
+        academicEvents: (cur.academicEvents || []).filter((ev) => ev.id !== eventId),
+      };
+      const auditEntry = buildAuditLogEntry(cur, {
+        action: 'delete',
+        entityType: 'calendar',
+        entityId: eventId,
+        summary: target
+          ? `Menghapus agenda kalender "${target.title}" (${target.startDate})`
+          : `Menghapus agenda kalender (${eventId})`,
+        academicYear: target?.academicYear,
+        semester: target?.semester,
+      });
+      const nextDb = appendAuditLogToDb(baseNextDb, auditEntry);
+      setDb(nextDb);
+
+      if (authModeRef.current === 'credentials') {
+        void trackSyncWrite(() => pushSnapshotToServer(nextDb), false);
+        return;
+      }
+
+      void trackSyncWrite(async () => {
+        try {
+          await deleteDoc(doc(firestoreDb, 'academic_events', eventId));
+          await persistAuditLogAsync(auditEntry);
+          await pushSnapshotToServer(nextDb, true);
+        } catch (err) {
+          reportFirestoreError(err, OperationType.DELETE, `academic_events/${eventId}`);
+        }
+      });
+    },
+    [persistAuditLogAsync, pushSnapshotToServer, reportFirestoreError, trackSyncWrite]
   );
 
   // Backup & Restore
@@ -6013,10 +9192,23 @@ export function usePortalStore() {
       const grades = Array.isArray(incoming.grades)
         ? incoming.grades.map((g, idx) => normalizeGrade(g, idx, baseSettings.academicYear))
         : [];
+      const gradeMatrices = Array.isArray(incoming.gradeMatrices)
+        ? incoming.gradeMatrices.map((m, idx) =>
+            normalizeGradeMatrix(m, idx, baseSettings.academicYear)
+          )
+        : [];
+      const academicEvents = Array.isArray(incoming.academicEvents)
+        ? incoming.academicEvents
+            .map((ev, idx) =>
+              normalizeAcademicEvent(ev, idx, baseSettings.academicYear, baseSettings.semester)
+            )
+            .sort((a, b) => a.startDate.localeCompare(b.startDate))
+        : [];
       const allYears = addMissingAcademicYearsToMaster(baseSettings.masterAcademicYears, [
         ...schedules.map((s) => s.academicYear),
         ...journals.map((j) => j.academicYear),
         ...grades.map((g) => g.academicYear),
+        ...gradeMatrices.map((m) => m.academicYear),
       ]);
       const mergedSettings = allYears
         ? { ...baseSettings, masterAcademicYears: allYears }
@@ -6027,13 +9219,15 @@ export function usePortalStore() {
             .map((a) => normalizeAccount(a, mergedSettings.defaultSchoolStampImage))
         : [];
 
-      const nextDb: PortalDatabase = {
+      const baseNextDb: PortalDatabase = {
         ...dbRef.current,
         students,
         teachers,
         schedules,
         journals,
         grades,
+        gradeMatrices,
+        academicEvents,
         accounts: incomingAccounts.length > 0 ? incomingAccounts : dbRef.current.accounts,
         settings: mergedSettings,
         session: {
@@ -6042,6 +9236,15 @@ export function usePortalStore() {
           semester: mergedSettings.semester,
         },
       };
+      const auditEntry = buildAuditLogEntry(dbRef.current, {
+        action: 'restore',
+        entityType: 'database',
+        entityId: 'backup',
+        summary: `Memulihkan backup database (${students.length} siswa, ${journals.length} jurnal, ${grades.length} nilai)`,
+        academicYear: mergedSettings.academicYear,
+        semester: mergedSettings.semester,
+      });
+      const nextDb = appendAuditLogToDb(baseNextDb, auditEntry);
       setDb(nextDb);
 
       if (authModeRef.current === 'credentials') {
@@ -6052,7 +9255,15 @@ export function usePortalStore() {
       void trackSyncWrite(async () => {
         try {
           const ops: BatchWriteOp[] = [];
-          const colNames = ['students', 'teachers', 'schedules', 'journals', 'grades'] as const;
+          const colNames = [
+            'students',
+            'teachers',
+            'schedules',
+            'journals',
+            'grades',
+            'grade_matrices',
+            'academic_events',
+          ] as const;
           for (const colName of colNames) {
             const snap = await getDocs(collection(firestoreDb, colName));
             snap.docs.forEach((d) => {
@@ -6100,6 +9311,22 @@ export function usePortalStore() {
               data: { ...g, serverCreatedAt: serverTimestamp(), serverUpdatedAt: serverTimestamp() },
             })
           );
+          gradeMatrices.forEach((m) =>
+            ops.push({
+              type: 'set',
+              collectionName: 'grade_matrices',
+              docId: m.id,
+              data: { ...m, serverCreatedAt: serverTimestamp(), serverUpdatedAt: serverTimestamp() },
+            })
+          );
+          academicEvents.forEach((ev) =>
+            ops.push({
+              type: 'set',
+              collectionName: 'academic_events',
+              docId: ev.id,
+              data: { ...ev, serverCreatedAt: serverTimestamp(), serverUpdatedAt: serverTimestamp() },
+            })
+          );
           const existingAccountsSnap = await getDocs(collection(firestoreDb, 'accounts'));
           const existingAccountsMap = new Map(
             existingAccountsSnap.docs.map((d) => [d.id, d.data() as Record<string, unknown>])
@@ -6144,25 +9371,29 @@ export function usePortalStore() {
           });
 
           await commitBatchChunked(ops);
+          await persistAuditLogAsync(auditEntry);
+          await syncStaffScopesToFirestore(nextDb);
           await pushSnapshotToServer(nextDb, true);
         } catch (err) {
           reportFirestoreError(err, OperationType.WRITE, 'restoreDatabase');
         }
       });
     },
-    [pushSnapshotToServer, reportFirestoreError, trackSyncWrite]
+    [persistAuditLogAsync, pushSnapshotToServer, reportFirestoreError, syncStaffScopesToFirestore, trackSyncWrite]
   );
 
   const resetAllData = useCallback(() => {
     if (!isSessionAdmin(dbRef.current.session)) return;
     const cleanSettings = createDefaultSettings();
-    const nextDb: PortalDatabase = {
+    const baseNextDb: PortalDatabase = {
       ...dbRef.current,
       students: [],
       teachers: [],
       schedules: [],
       journals: [],
       grades: [],
+      gradeMatrices: [],
+      academicEvents: [],
       settings: cleanSettings,
       session: {
         ...dbRef.current.session,
@@ -6170,6 +9401,15 @@ export function usePortalStore() {
         semester: cleanSettings.semester,
       },
     };
+    const auditEntry = buildAuditLogEntry(dbRef.current, {
+      action: 'reset',
+      entityType: 'database',
+      entityId: 'all',
+      summary: 'Mereset seluruh data portal ke kondisi awal',
+      academicYear: cleanSettings.academicYear,
+      semester: cleanSettings.semester,
+    });
+    const nextDb = appendAuditLogToDb(baseNextDb, auditEntry);
     setDb(nextDb);
 
     if (authModeRef.current === 'credentials') {
@@ -6180,7 +9420,15 @@ export function usePortalStore() {
     void trackSyncWrite(async () => {
       try {
         const ops: BatchWriteOp[] = [];
-        const colNames = ['students', 'teachers', 'schedules', 'journals', 'grades'] as const;
+        const colNames = [
+          'students',
+          'teachers',
+          'schedules',
+          'journals',
+          'grades',
+          'grade_matrices',
+          'academic_events',
+        ] as const;
         for (const colName of colNames) {
           const snap = await getDocs(collection(firestoreDb, colName));
           snap.docs.forEach((d) => {
@@ -6201,12 +9449,14 @@ export function usePortalStore() {
               },
         });
         await commitBatchChunked(ops);
+        await persistAuditLogAsync(auditEntry);
+        await syncStaffScopesToFirestore(nextDb);
         await pushSnapshotToServer(nextDb, true);
       } catch (err) {
         reportFirestoreError(err, OperationType.WRITE, 'resetAllData');
       }
     });
-  }, [pushSnapshotToServer, reportFirestoreError, trackSyncWrite]);
+  }, [persistAuditLogAsync, pushSnapshotToServer, reportFirestoreError, syncStaffScopesToFirestore, trackSyncWrite]);
 
   return {
     db,
@@ -6225,6 +9475,8 @@ export function usePortalStore() {
     logout,
     upsertJournal,
     importJournalsBatch,
+    importAttendanceBatch,
+    moveJournalsClass,
     deleteJournals,
     batchUpdateJournals,
     upsertSchedule,
@@ -6233,6 +9485,12 @@ export function usePortalStore() {
     deleteSchedules,
     upsertGradesBatch,
     deleteGradesForStudents,
+    deleteGradesByIds,
+    moveGradesSubject,
+    upsertGradeMatrix,
+    deleteGradeMatrix,
+    renameGradeMatrixColumn,
+    deleteGradeMatrixColumn,
     upsertStudent,
     importStudentsBatch,
     deleteStudent,
@@ -6251,6 +9509,9 @@ export function usePortalStore() {
     setActivePeriod,
     pullDataBetweenPeriods,
     clearPeriodData,
+    upsertAcademicEvent,
+    importAcademicEventsBatch,
+    deleteAcademicEvent,
     restoreDatabase,
     resetAllData,
   };

@@ -1,18 +1,32 @@
 import {
+  AcademicCalendarCategory,
+  AcademicCalendarEvent,
   AttendanceStatus,
+  CoverBlockTransform,
+  CoverElementId,
+  CoverLayoutSettings,
+  DayOfWeek,
+  EffectiveDayMode,
   GradeEntry,
+  GradeMatrixConfig,
   JournalEntry,
+  JournalStatus,
   KopLineKey,
   KopLineStyle,
   KopSuratSettings,
   KopTextAlign,
+  LessonBreakSlot,
+  LessonPeriodSlot,
   PeriodMasterConfig,
   PortalDatabase,
   PrintFontFamily,
   SemesterType,
+  SignatureLayoutPreset,
+  SignaturePositionSettings,
   Student,
   SystemSettings,
   Teacher,
+  TeachingSchedule,
 } from '../types';
 
 export const ATTENDANCE_STATUS_META: Record<
@@ -274,6 +288,16 @@ export function formatLongDateId(isoDate: string): string {
   return `${day} ${BULAN_ID[monthIdx] ?? parts[1]} ${year}`;
 }
 
+export function formatBirthPlaceDate(birthPlace?: string, birthDate?: string): string {
+  const place = (birthPlace || '').trim();
+  const rawDate = (birthDate || '').trim();
+  const formattedDate = rawDate && rawDate !== '-' ? formatLongDateId(rawDate) : '';
+  if (place && formattedDate) return `${place}, ${formattedDate}`;
+  if (place) return place;
+  if (formattedDate) return formattedDate;
+  return '-';
+}
+
 export function summarizeAttendanceCounts(journals: JournalEntry[]) {
   const counts: Record<AttendanceStatus, number> = { H: 0, S: 0, I: 0, A: 0, D: 0 };
   let totalRecords = 0;
@@ -301,6 +325,18 @@ export function summarizeJournalRow(journal: JournalEntry) {
     }
   });
   return { counts, total };
+}
+
+export function getJournalStatus(
+  journal: Pick<JournalEntry, 'status'> | null | undefined
+): JournalStatus {
+  return journal?.status === 'Direncanakan' ? 'Direncanakan' : 'Terlaksana';
+}
+
+export function isPlannedJournal(
+  journal: Pick<JournalEntry, 'status'> | null | undefined
+): boolean {
+  return getJournalStatus(journal) === 'Direncanakan';
 }
 
 export function normalizeSpecialClassMemberships(
@@ -444,6 +480,162 @@ export function makeGradeId(
 }
 
 export const DEFAULT_EXAM_TYPES = ['Tugas', 'UH 1', 'UH 2', 'PTS', 'PAS'];
+
+export function makeGradeMatrixId(
+  academicYear: string,
+  semester: string,
+  className: string,
+  subject: string,
+  ownerEmail: string
+): string {
+  const safe = (v: string) => toFirestoreSafeId(v);
+  const full = `mtx__${safe(academicYear)}__${safe(semester)}__${safe(className)}__${safe(subject)}__${safe(
+    ownerEmail.trim().toLowerCase()
+  )}`;
+  if (full.length <= 160) return full;
+  const hash = stableHashBase36(full);
+  return `${full.slice(0, 147)}_${hash}`;
+}
+
+export function resolveGradeMatrixColumns(params: {
+  gradeMatrices?: GradeMatrixConfig[];
+  grades?: GradeEntry[];
+  settings: Pick<SystemSettings, 'masterExamTypes'>;
+  academicYear: string;
+  semester: SemesterType;
+  className: string;
+  subject: string;
+  viewerEmail?: string;
+  preferredOwnerEmails?: string[];
+}): {
+  examTypes: string[];
+  isCustom: boolean;
+  config: GradeMatrixConfig | null;
+} {
+  const {
+    gradeMatrices = [],
+    grades = [],
+    settings,
+    academicYear,
+    semester,
+    className,
+    subject,
+    viewerEmail = '',
+    preferredOwnerEmails = [],
+  } = params;
+
+  const defaultCols =
+    Array.isArray(settings.masterExamTypes) && settings.masterExamTypes.length > 0
+      ? settings.masterExamTypes
+      : [...DEFAULT_EXAM_TYPES];
+
+  const cleanCls = (className || '').trim();
+  const cleanSubjLower = (subject || '').trim().toLowerCase();
+  if (!cleanCls || !cleanSubjLower) {
+    return { examTypes: [...defaultCols], isCustom: false, config: null };
+  }
+
+  const matching = gradeMatrices
+    .filter(
+      (m) =>
+        m.academicYear === academicYear &&
+        m.semester === semester &&
+        m.className === cleanCls &&
+        m.subject.trim().toLowerCase() === cleanSubjLower &&
+        Array.isArray(m.examTypes) &&
+        m.examTypes.length > 0
+    )
+    .sort((a, b) => (b.updatedAt || '').localeCompare(a.updatedAt || ''));
+
+  const viewerLower = viewerEmail.trim().toLowerCase();
+  const preferredSet = new Set(
+    preferredOwnerEmails.map((e) => (e || '').trim().toLowerCase()).filter(Boolean)
+  );
+
+  const chosen =
+    (viewerLower ? matching.find((m) => m.ownerEmail.trim().toLowerCase() === viewerLower) : undefined) ||
+    (preferredSet.size > 0
+      ? matching.find((m) => preferredSet.has(m.ownerEmail.trim().toLowerCase()))
+      : undefined) ||
+    matching[0] ||
+    null;
+
+  if (chosen) {
+    const seen = new Set<string>();
+    const cleanCols: string[] = [];
+    chosen.examTypes.forEach((col) => {
+      const clean = String(col || '').trim();
+      const lower = clean.toLowerCase();
+      if (clean && !seen.has(lower)) {
+        seen.add(lower);
+        cleanCols.push(clean);
+      }
+    });
+    if (cleanCols.length > 0) {
+      return { examTypes: cleanCols, isCustom: true, config: chosen };
+    }
+  }
+
+  // Fallback to school default + any non-daily saved examType for this class/subject
+  const seen = new Set<string>();
+  const merged: string[] = [];
+  const push = (col: string) => {
+    const clean = String(col || '').trim();
+    const lower = clean.toLowerCase();
+    if (!clean || seen.has(lower)) return;
+    seen.add(lower);
+    merged.push(clean);
+  };
+  defaultCols.forEach(push);
+  grades.forEach((g) => {
+    if (
+      g.academicYear === academicYear &&
+      g.semester === semester &&
+      g.className === cleanCls &&
+      g.subject.trim().toLowerCase() === cleanSubjLower &&
+      !isDailyGradeExamType(g.examType) &&
+      (g.score !== null || g.note.trim() !== '' || g.marker !== 'neutral')
+    ) {
+      push(g.examType);
+    }
+  });
+
+  return { examTypes: merged, isCustom: false, config: null };
+}
+
+export const DAILY_GRADE_PREFIX = 'Harian · ';
+
+export function makeDailyGradeExamType(date: string, label = ''): string {
+  const iso = normalizeDateToISO(date, getTodayISO());
+  const cleanLabel = label.replace(/·/g, '-').replace(/\s+/g, ' ').trim();
+  const base = `${DAILY_GRADE_PREFIX}${iso}`;
+  if (!cleanLabel) return base;
+  return `${base} · ${cleanLabel}`.slice(0, 64).trim();
+}
+
+export function parseDailyGradeExamType(
+  examType: string
+): { isDaily: true; date: string; label: string } | null {
+  const raw = String(examType || '').trim();
+  const match = raw.match(/^Harian · (\d{4}-\d{2}-\d{2})(?: · (.*))?$/);
+  if (!match) return null;
+  return {
+    isDaily: true,
+    date: match[1],
+    label: (match[2] || '').trim(),
+  };
+}
+
+export function isDailyGradeExamType(examType: string): boolean {
+  return parseDailyGradeExamType(examType) !== null;
+}
+
+export function formatDailyGradeLabel(examType: string): string {
+  const parsed = parseDailyGradeExamType(examType);
+  if (!parsed) return examType;
+  const dateLabel = formatShortDateId(parsed.date);
+  return parsed.label ? `Harian · ${dateLabel} · ${parsed.label}` : `Harian · ${dateLabel}`;
+}
 
 export function makePeriodKey(academicYear: string, semester: SemesterType | string): string {
   const safeYear = toFirestoreSafeId(academicYear || '');
@@ -704,6 +896,7 @@ export function collectAllAcademicYears(db: {
   journals?: { academicYear?: string }[];
   schedules?: { academicYear?: string }[];
   grades?: { academicYear?: string }[];
+  gradeMatrices?: { academicYear?: string }[];
 }): string[] {
   const set = new Set<string>();
   (db.settings.masterAcademicYears || []).forEach((yr) => {
@@ -735,6 +928,10 @@ export function collectAllAcademicYears(db: {
   });
   (db.grades || []).forEach((g) => {
     const clean = (g.academicYear || '').trim();
+    if (clean) set.add(clean);
+  });
+  (db.gradeMatrices || []).forEach((m) => {
+    const clean = (m.academicYear || '').trim();
     if (clean) set.add(clean);
   });
   return Array.from(set).sort((a, b) => a.localeCompare(b));
@@ -909,11 +1106,13 @@ export async function compositeSignatureMediaToPng(params: {
   stampLeftPx: number;
   stampTopPx: number;
   stampSizePx: number;
+  stampWidthPx?: number;
   sigSrc?: string | null;
   sigLeftPx: number;
   sigTopPx: number;
   sigHeightPx: number;
   sigMaxWidthPx: number;
+  sigWidthPx?: number;
   alignCenter?: boolean;
   boxWidthPx?: number;
   boxHeightPx?: number;
@@ -942,14 +1141,19 @@ export async function compositeSignatureMediaToPng(params: {
   let sigDrawW = 0;
   let sigDrawH = params.sigHeightPx;
   if (sigInfo) {
-    const fitted = fitContainDimensions(
-      sigInfo.width,
-      sigInfo.height,
-      params.sigMaxWidthPx,
-      params.sigHeightPx
-    );
-    sigDrawW = fitted.width;
-    sigDrawH = fitted.height;
+    if (params.sigWidthPx && params.sigWidthPx > 0) {
+      sigDrawW = params.sigWidthPx;
+      sigDrawH = params.sigHeightPx;
+    } else {
+      const fitted = fitContainDimensions(
+        sigInfo.width,
+        sigInfo.height,
+        params.sigMaxWidthPx,
+        params.sigHeightPx
+      );
+      sigDrawW = fitted.width;
+      sigDrawH = fitted.height;
+    }
   }
 
   const sigBaseX = params.alignCenter ? (boxW - sigDrawW) / 2 : 0;
@@ -958,17 +1162,24 @@ export async function compositeSignatureMediaToPng(params: {
 
   let stampDrawW = 0;
   let stampDrawH = 0;
+  const stampTargetW =
+    params.stampWidthPx && params.stampWidthPx > 0 ? params.stampWidthPx : params.stampSizePx;
   if (stampInfo) {
-    const fitted = fitContainDimensions(
-      stampInfo.width,
-      stampInfo.height,
-      params.stampSizePx,
-      params.stampSizePx
-    );
-    stampDrawW = fitted.width;
-    stampDrawH = fitted.height;
+    if (params.stampWidthPx && params.stampWidthPx > 0 && params.stampWidthPx !== params.stampSizePx) {
+      stampDrawW = params.stampWidthPx;
+      stampDrawH = params.stampSizePx;
+    } else {
+      const fitted = fitContainDimensions(
+        stampInfo.width,
+        stampInfo.height,
+        stampTargetW,
+        params.stampSizePx
+      );
+      stampDrawW = fitted.width;
+      stampDrawH = fitted.height;
+    }
   }
-  const stampDrawX = params.stampLeftPx + (params.stampSizePx - stampDrawW) / 2;
+  const stampDrawX = params.stampLeftPx + (stampTargetW - stampDrawW) / 2;
   const stampDrawY = params.stampTopPx + (params.stampSizePx - stampDrawH) / 2;
 
   const minX = Math.min(0, stampEl ? stampDrawX : 0, sigEl ? sigDrawX : 0);
@@ -1466,6 +1677,68 @@ export function getTeacherClassesForSubject(
   return [...rawList].filter(Boolean).sort(compareClassNames);
 }
 
+export function formatSpecialClassTag(
+  cls: string,
+  specialClassMemberships?: Record<string, string[]>
+): string {
+  const trimmed = (cls || '').trim();
+  if (!trimmed) return '';
+  if (
+    specialClassMemberships &&
+    isSpecialClass(trimmed, specialClassMemberships) &&
+    !/\(khusus\)/i.test(trimmed)
+  ) {
+    return `${trimmed} (Khusus)`;
+  }
+  return trimmed;
+}
+
+export function compactClassList(classes: string[]): string {
+  const unique = Array.from(new Set(classes.map((c) => c.trim()).filter(Boolean))).sort(
+    compareClassNames
+  );
+  if (unique.length === 0) return '';
+
+  const parsed = unique.map((raw) => {
+    const match = raw.match(/^(.*?)(\d+)$/);
+    if (!match) {
+      return { raw, prefix: null as string | null, num: null as number | null };
+    }
+    return { raw, prefix: match[1], num: Number(match[2]) };
+  });
+
+  const result: string[] = [];
+  let i = 0;
+  while (i < parsed.length) {
+    const cur = parsed[i];
+    if (cur.prefix === null || cur.num === null) {
+      result.push(cur.raw);
+      i += 1;
+      continue;
+    }
+
+    let j = i;
+    while (
+      j + 1 < parsed.length &&
+      parsed[j + 1].prefix === cur.prefix &&
+      parsed[j + 1].num === (parsed[j].num as number) + 1
+    ) {
+      j += 1;
+    }
+
+    const runLen = j - i + 1;
+    if (runLen >= 3) {
+      result.push(`${cur.prefix}${cur.num}-${parsed[j].num}`);
+      i = j + 1;
+    } else {
+      result.push(cur.raw);
+      i += 1;
+    }
+  }
+
+  return result.join(', ');
+}
+
 export function formatTeacherAssignmentsSummary(
   teacher: Pick<Teacher, 'subject' | 'subjects' | 'subjectClasses'>,
   specialClassMemberships?: Record<string, string[]>
@@ -1476,12 +1749,24 @@ export function formatTeacherAssignmentsSummary(
   }
   return subjects
     .map((subj) => {
-      const classes = getTeacherClassesForSubject(teacher, subj).map((cls) =>
-        specialClassMemberships && isSpecialClass(cls, specialClassMemberships)
-          ? `${cls} (Khusus)`
-          : cls
-      );
-      return classes.length > 0 ? `${subj} (${classes.join(', ')})` : subj;
+      const classes = getTeacherClassesForSubject(teacher, subj);
+      if (classes.length === 0) return subj;
+      const compacted = compactClassList(classes);
+      const formatted = compacted
+        .split(', ')
+        .map((token) =>
+          specialClassMemberships &&
+          classes.some(
+            (orig) =>
+              orig.trim().toLowerCase() === token.trim().toLowerCase() &&
+              isSpecialClass(orig, specialClassMemberships)
+          ) &&
+          !/\(khusus\)/i.test(token)
+            ? `${token} (Khusus)`
+            : token
+        )
+        .join(', ');
+      return `${subj} (${formatted})`;
     })
     .join('; ');
 }
@@ -1549,6 +1834,91 @@ export function getSubjectsAssignedToClassFromTeachers(
     subjects.forEach(pushUnique);
   });
   return list;
+}
+
+export function resolveSubjectsForClassAndTeacher(params: {
+  className: string;
+  teachers: Teacher[];
+  activeTeacher?: Teacher | null;
+  schedules?: TeachingSchedule[];
+  academicYear?: string;
+  semester?: SemesterType;
+  teacherNames?: string[];
+  availableSubjects?: string[];
+  isGuruBk?: boolean;
+}): { matchedSubjects: string[]; autoSubject: string | null } {
+  const targetCls = (params.className || '').trim();
+  const targetLower = targetCls.toLowerCase();
+  if (!targetLower) {
+    return { matchedSubjects: [], autoSubject: null };
+  }
+
+  const available = params.availableSubjects || [];
+  const canonicalize = (subj: string): string => {
+    const clean = subj.trim();
+    if (!clean) return '';
+    const found = available.find((s) => s.trim().toLowerCase() === clean.toLowerCase());
+    return found || clean;
+  };
+
+  const seen = new Set<string>();
+  const matchedSubjects: string[] = [];
+  const pushSubj = (raw: string) => {
+    const clean = canonicalize(raw);
+    if (!clean || isNonTeachingSubjectLabel(clean)) return;
+    const lower = clean.toLowerCase();
+    if (seen.has(lower)) return;
+    seen.add(lower);
+    matchedSubjects.push(clean);
+  };
+
+  const teacherNamesLower = new Set<string>(
+    [params.activeTeacher?.name, ...(params.teacherNames || [])]
+      .map((n) => (n || '').trim().toLowerCase())
+      .filter(Boolean)
+  );
+
+  const matchingSchedules = (params.schedules || []).filter((sc) => {
+    if (sc.className.trim().toLowerCase() !== targetLower) return false;
+    if (params.academicYear && sc.academicYear !== params.academicYear) return false;
+    if (params.semester && sc.semester !== params.semester) return false;
+    if (teacherNamesLower.size > 0) {
+      return teacherNamesLower.has((sc.teacherName || '').trim().toLowerCase());
+    }
+    return true;
+  });
+
+  if (params.activeTeacher) {
+    const tSubjs = getTeacherSubjects(params.activeTeacher).filter(
+      (s) => !isNonTeachingSubjectLabel(s)
+    );
+    const exactTeacherSubjs = tSubjs.filter((subj) =>
+      getTeacherClassesForSubject(params.activeTeacher!, subj).some(
+        (cls) => cls.trim().toLowerCase() === targetLower
+      )
+    );
+    exactTeacherSubjs.forEach(pushSubj);
+    matchingSchedules.forEach((sc) => pushSubj(sc.subject));
+
+    if (matchedSubjects.length === 0) {
+      const unrestricted = tSubjs.filter(
+        (subj) => getTeacherClassesForSubject(params.activeTeacher!, subj).length === 0
+      );
+      unrestricted.forEach(pushSubj);
+    }
+  } else if (teacherNamesLower.size > 0) {
+    matchingSchedules.forEach((sc) => pushSubj(sc.subject));
+  } else {
+    getSubjectsAssignedToClassFromTeachers(params.teachers, targetCls, null).forEach(pushSubj);
+    matchingSchedules.forEach((sc) => pushSubj(sc.subject));
+  }
+
+  if (matchedSubjects.length === 0 && params.isGuruBk) {
+    pushSubj('Bimbingan Konseling');
+  }
+
+  const autoSubject = matchedSubjects.length === 1 ? matchedSubjects[0] : null;
+  return { matchedSubjects, autoSubject };
 }
 
 export function getTeachersAssignedToSubject(
@@ -1744,6 +2114,340 @@ export function renameSubjectInTeacher(
 }
 
 
+export const ACADEMIC_EVENT_CATEGORY_META: Record<
+  AcademicCalendarCategory,
+  { label: string; badgeClass: string; dotClass: string; defaultIsHoliday: boolean }
+> = {
+  libur_nasional: {
+    label: 'Libur Nasional / Tanggal Merah',
+    badgeClass: 'bg-rose-100 text-rose-700 border-rose-200',
+    dotClass: 'bg-rose-500',
+    defaultIsHoliday: true,
+  },
+  libur_sekolah: {
+    label: 'Libur Sekolah / Cuti Bersama',
+    badgeClass: 'bg-orange-100 text-orange-700 border-orange-200',
+    dotClass: 'bg-orange-500',
+    defaultIsHoliday: true,
+  },
+  ujian: {
+    label: 'Agenda PTS / PAS / Ujian',
+    badgeClass: 'bg-amber-100 text-amber-800 border-amber-200',
+    dotClass: 'bg-amber-500',
+    defaultIsHoliday: false,
+  },
+  rapat: {
+    label: 'Rapat Dewan Guru / Dinas',
+    badgeClass: 'bg-violet-100 text-violet-700 border-violet-200',
+    dotClass: 'bg-violet-500',
+    defaultIsHoliday: false,
+  },
+  kegiatan: {
+    label: 'Kegiatan Akademik / Sekolah',
+    badgeClass: 'bg-indigo-100 text-indigo-700 border-indigo-200',
+    dotClass: 'bg-indigo-500',
+    defaultIsHoliday: false,
+  },
+};
+
+export interface HolidayPresetItem {
+  month: number; // 1-12
+  day: number;   // 1-31
+  title: string;
+  category: AcademicCalendarCategory;
+  isHoliday: boolean;
+}
+
+export const FIXED_INDONESIAN_HOLIDAY_PRESETS: HolidayPresetItem[] = [
+  { month: 1, day: 1, title: 'Tahun Baru Masehi', category: 'libur_nasional', isHoliday: true },
+  { month: 5, day: 1, title: 'Hari Buruh Internasional', category: 'libur_nasional', isHoliday: true },
+  { month: 6, day: 1, title: 'Hari Lahir Pancasila', category: 'libur_nasional', isHoliday: true },
+  { month: 8, day: 17, title: 'Hari Kemerdekaan RI', category: 'libur_nasional', isHoliday: true },
+  { month: 12, day: 25, title: 'Hari Raya Natal', category: 'libur_nasional', isHoliday: true },
+];
+
+export function resolveYearForSemesterMonth(
+  academicYear: string,
+  semester: SemesterType,
+  month: number
+): number {
+  const match = (academicYear || '').trim().match(/^(\d{4})\/(\d{4})$/);
+  const nowYear = new Date().getFullYear();
+  if (!match) return nowYear;
+  const startYear = Number(match[1]);
+  const endYear = Number(match[2]);
+  if (semester === 'Ganjil') {
+    return month >= 7 ? startYear : startYear;
+  }
+  return month <= 6 ? endYear : endYear;
+}
+
+export function getPresetCalendarEventsForPeriod(
+  academicYear: string,
+  semester: SemesterType
+): Omit<AcademicCalendarEvent, 'id' | 'updatedAt'>[] {
+  const results: Omit<AcademicCalendarEvent, 'id' | 'updatedAt'>[] = [];
+  const match = (academicYear || '').trim().match(/^(\d{4})\/(\d{4})$/);
+  const startYear = match ? Number(match[1]) : new Date().getFullYear();
+  const endYear = match ? Number(match[2]) : startYear + 1;
+  const targetYear = semester === 'Ganjil' ? startYear : endYear;
+
+  FIXED_INDONESIAN_HOLIDAY_PRESETS.forEach((p) => {
+    const inGanjil = p.month >= 7;
+    if ((semester === 'Ganjil' && !inGanjil) || (semester === 'Genap' && inGanjil)) {
+      return;
+    }
+    const iso = `${targetYear}-${String(p.month).padStart(2, '0')}-${String(p.day).padStart(2, '0')}`;
+    results.push({
+      title: `${p.title} ${targetYear}`,
+      startDate: iso,
+      endDate: iso,
+      category: p.category,
+      isHoliday: p.isHoliday,
+      academicYear,
+      semester,
+      description: 'Hari libur nasional standar kalender Indonesia',
+    });
+  });
+
+  if (semester === 'Ganjil') {
+    results.push({
+      title: `Penilaian Tengah Semester (PTS) Ganjil ${startYear}`,
+      startDate: `${startYear}-09-21`,
+      endDate: `${startYear}-09-25`,
+      category: 'ujian',
+      isHoliday: false,
+      academicYear,
+      semester,
+      description: 'Estimasi pekan PTS Semester Ganjil (dapat disesuaikan tanggalnya)',
+    });
+    results.push({
+      title: `Penilaian Akhir Semester (PAS) Ganjil ${startYear}`,
+      startDate: `${startYear}-12-01`,
+      endDate: `${startYear}-12-08`,
+      category: 'ujian',
+      isHoliday: false,
+      academicYear,
+      semester,
+      description: 'Estimasi pekan PAS Semester Ganjil',
+    });
+  } else {
+    results.push({
+      title: `Penilaian Tengah Semester (PTS) Genap ${endYear}`,
+      startDate: `${endYear}-03-09`,
+      endDate: `${endYear}-03-13`,
+      category: 'ujian',
+      isHoliday: false,
+      academicYear,
+      semester,
+      description: 'Estimasi pekan PTS Semester Genap (dapat disesuaikan tanggalnya)',
+    });
+    results.push({
+      title: `Penilaian Akhir Tahun (PAT) ${endYear}`,
+      startDate: `${endYear}-06-02`,
+      endDate: `${endYear}-06-10`,
+      category: 'ujian',
+      isHoliday: false,
+      academicYear,
+      semester,
+      description: 'Estimasi pekan PAT / SAS Semester Genap',
+    });
+  }
+
+  return results;
+}
+
+export function getEventsForDate(
+  events: AcademicCalendarEvent[] | undefined,
+  isoDate: string,
+  academicYear?: string,
+  semester?: SemesterType
+): AcademicCalendarEvent[] {
+  if (!events || events.length === 0 || !isoDate) return [];
+  const normDate = normalizeDateToISO(isoDate, isoDate);
+  return events.filter((ev) => {
+    if (academicYear && ev.academicYear && ev.academicYear !== academicYear) return false;
+    if (semester && ev.semester && ev.semester !== semester) return false;
+    const start = normalizeDateToISO(ev.startDate, ev.startDate);
+    const end = normalizeDateToISO(ev.endDate || ev.startDate, ev.startDate);
+    const lo = start <= end ? start : end;
+    const hi = start <= end ? end : start;
+    return normDate >= lo && normDate <= hi;
+  });
+}
+
+export function isHolidayDate(
+  events: AcademicCalendarEvent[] | undefined,
+  isoDate: string,
+  academicYear?: string,
+  semester?: SemesterType,
+  effectiveDayMode: EffectiveDayMode = '5-hari'
+): { isHoliday: boolean; isWeekend: boolean; reason: string; events: AcademicCalendarEvent[] } {
+  const matched = getEventsForDate(events, isoDate, academicYear, semester);
+  const parts = isoDate.split('-').map(Number);
+  let isWeekend = false;
+  if (parts.length === 3 && !parts.some(Number.isNaN)) {
+    const dt = new Date(parts[0], parts[1] - 1, parts[2]);
+    const day = dt.getDay();
+    isWeekend = effectiveDayMode === '6-hari' ? day === 0 : day === 0 || day === 6;
+  }
+  const holidayEvents = matched.filter((ev) => ev.isHoliday);
+  if (holidayEvents.length > 0) {
+    return {
+      isHoliday: true,
+      isWeekend,
+      reason: holidayEvents.map((e) => e.title).join(' · '),
+      events: matched,
+    };
+  }
+  if (isWeekend) {
+    return {
+      isHoliday: true,
+      isWeekend: true,
+      reason: 'Akhir Pekan',
+      events: matched,
+    };
+  }
+  return {
+    isHoliday: false,
+    isWeekend: false,
+    reason: '',
+    events: matched,
+  };
+}
+
+export function getDefaultSemesterDateRange(
+  academicYear: string,
+  semester: SemesterType
+): { startDate: string; endDate: string } {
+  const match = (academicYear || '').trim().match(/^(\d{4})\/(\d{4})$/);
+  const now = new Date();
+  const startY = match ? Number(match[1]) : now.getMonth() >= 6 ? now.getFullYear() : now.getFullYear() - 1;
+  const endY = match ? Number(match[2]) : startY + 1;
+  if (semester === 'Ganjil') {
+    return { startDate: `${startY}-07-01`, endDate: `${startY}-12-31` };
+  }
+  return { startDate: `${endY}-01-01`, endDate: `${endY}-06-30` };
+}
+
+export interface EffectiveSchoolDaysSummary {
+  startDate: string;
+  endDate: string;
+  totalCalendarDays: number;
+  weekendDays: number;
+  schoolWeekdays: number;
+  holidayWeekdayCount: number;
+  examDaysCount: number;
+  meetingDaysCount: number;
+  effectiveDays: number;
+  effectivePercent: number;
+  holidayDates: string[];
+  eventsInRange: AcademicCalendarEvent[];
+}
+
+export function calculateEffectiveSchoolDays(params: {
+  startDate: string;
+  endDate: string;
+  events: AcademicCalendarEvent[] | undefined;
+  academicYear?: string;
+  semester?: SemesterType;
+  effectiveDayMode?: EffectiveDayMode;
+}): EffectiveSchoolDaysSummary {
+  const mode: EffectiveDayMode = params.effectiveDayMode === '6-hari' ? '6-hari' : '5-hari';
+  const startIso = normalizeDateToISO(params.startDate, '');
+  const endIso = normalizeDateToISO(params.endDate, '');
+  if (!startIso || !endIso || startIso > endIso) {
+    return {
+      startDate: startIso,
+      endDate: endIso,
+      totalCalendarDays: 0,
+      weekendDays: 0,
+      schoolWeekdays: 0,
+      holidayWeekdayCount: 0,
+      examDaysCount: 0,
+      meetingDaysCount: 0,
+      effectiveDays: 0,
+      effectivePercent: 0,
+      holidayDates: [],
+      eventsInRange: [],
+    };
+  }
+
+  const [sy, sm, sd] = startIso.split('-').map(Number);
+  const [ey, em, ed] = endIso.split('-').map(Number);
+  const cursor = new Date(sy, sm - 1, sd);
+  const endObj = new Date(ey, em - 1, ed);
+
+  const periodEvents = (params.events || []).filter((ev) => {
+    if (params.academicYear && ev.academicYear && ev.academicYear !== params.academicYear) return false;
+    if (params.semester && ev.semester && ev.semester !== params.semester) return false;
+    const evStart = normalizeDateToISO(ev.startDate, ev.startDate);
+    const evEnd = normalizeDateToISO(ev.endDate || ev.startDate, ev.startDate);
+    return evEnd >= startIso && evStart <= endIso;
+  });
+
+  let totalCalendarDays = 0;
+  let weekendDays = 0;
+  let schoolWeekdays = 0;
+  let holidayWeekdayCount = 0;
+  let examDaysCount = 0;
+  let meetingDaysCount = 0;
+  const holidayDates: string[] = [];
+
+  // Safety guard max 400 days (~13 months)
+  while (cursor <= endObj && totalCalendarDays < 400) {
+    totalCalendarDays += 1;
+    const y = cursor.getFullYear();
+    const m = String(cursor.getMonth() + 1).padStart(2, '0');
+    const d = String(cursor.getDate()).padStart(2, '0');
+    const iso = `${y}-${m}-${d}`;
+    const dow = cursor.getDay();
+    const isWeekend = mode === '6-hari' ? dow === 0 : dow === 0 || dow === 6;
+
+    if (isWeekend) {
+      weekendDays += 1;
+    } else {
+      schoolWeekdays += 1;
+      const dayEvents = periodEvents.filter((ev) => {
+        const s = normalizeDateToISO(ev.startDate, ev.startDate);
+        const e = normalizeDateToISO(ev.endDate || ev.startDate, ev.startDate);
+        return iso >= (s <= e ? s : e) && iso <= (s <= e ? e : s);
+      });
+      if (dayEvents.some((ev) => ev.isHoliday)) {
+        holidayWeekdayCount += 1;
+        holidayDates.push(iso);
+      } else {
+        if (dayEvents.some((ev) => ev.category === 'ujian')) {
+          examDaysCount += 1;
+        }
+        if (dayEvents.some((ev) => ev.category === 'rapat')) {
+          meetingDaysCount += 1;
+        }
+      }
+    }
+    cursor.setDate(cursor.getDate() + 1);
+  }
+
+  const effectiveDays = Math.max(0, schoolWeekdays - holidayWeekdayCount);
+  const effectivePercent =
+    schoolWeekdays > 0 ? Math.round((effectiveDays / schoolWeekdays) * 1000) / 10 : 0;
+
+  return {
+    startDate: startIso,
+    endDate: endIso,
+    totalCalendarDays,
+    weekendDays,
+    schoolWeekdays,
+    holidayWeekdayCount,
+    examDaysCount,
+    meetingDaysCount,
+    effectiveDays,
+    effectivePercent,
+    holidayDates,
+    eventsInRange: periodEvents,
+  };
+}
+
 export const DEFAULT_ADMIN_EMAIL = 'rifairwansani@sma1kudus.sch.id';
 
 export function createDefaultSettings(): SystemSettings {
@@ -1751,6 +2455,7 @@ export function createDefaultSettings(): SystemSettings {
   return {
     academicYear: period.academicYear,
     semester: period.semester,
+    effectiveDayMode: '5-hari',
     signatureLocation: 'Kudus',
     principalTitle: 'Kepala Sekolah',
     principalName: '',
@@ -1800,6 +2505,12 @@ export function createDefaultSettings(): SystemSettings {
       startDate: '',
       endDate: '',
       signerAccountId: '',
+      showCover: true,
+      coverTitle: 'JURNAL PEMBELAJARAN\nPRESENSI DAFTAR NILAI\nSISWA',
+      coverTeacherLabel: 'Pengajar:',
+      coverSemesterStyle: 'GASAL',
+      coverExtraLines: '',
+      coverLayout: normalizeCoverLayout(),
       showKop: true,
       showTtdKepsek: true,
       showTtdGuru: true,
@@ -1828,6 +2539,8 @@ export function createDefaultSettings(): SystemSettings {
     masterExamTypes: ['Tugas', 'UH 1', 'UH 2', 'PTS', 'PAS'],
     masterAcademicYears: period.masterAcademicYears,
     specialClassMemberships: {},
+    lessonPeriodSlots: DEFAULT_LESSON_PERIOD_SLOTS.map((slot) => ({ ...slot })),
+    lessonBreakSlots: DEFAULT_LESSON_BREAK_SLOTS.map((brk) => ({ ...brk })),
   };
 }
 
@@ -1840,6 +2553,9 @@ export function createEmptyDatabase(): PortalDatabase {
     accounts: [],
     journals: [],
     grades: [],
+    gradeMatrices: [],
+    academicEvents: [],
+    auditLogs: [],
     settings,
     session: {
       isLoggedIn: false,
@@ -1849,3 +2565,373 @@ export function createEmptyDatabase(): PortalDatabase {
     },
   };
 }
+
+export const COVER_ELEMENT_IDS: CoverElementId[] = [
+  'header',
+  'title',
+  'period',
+  'teacher',
+  'assignments',
+  'footer',
+  'wave',
+  'lines',
+];
+
+export const DEFAULT_COVER_LAYOUT: CoverLayoutSettings = {
+  header: { x: 46, y: 0, scale: 1, widthPct: 52 },
+  title: { x: 4, y: 15, scale: 1, widthPct: 86 },
+  period: { x: 4, y: 36, scale: 1, widthPct: 78 },
+  teacher: { x: 4, y: 47, scale: 1, widthPct: 80 },
+  assignments: { x: 4, y: 58, scale: 1, widthPct: 82 },
+  footer: { x: 24, y: 85, scale: 1, widthPct: 72 },
+  wave: { x: 0, y: 78, scale: 1 },
+  lines: { x: 75, y: 90, scale: 1 },
+};
+
+const clampCoverNum = (val: unknown, fallback: number, min: number, max: number): number => {
+  const n = typeof val === 'number' ? val : Number(val);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.round(Math.max(min, Math.min(max, n)) * 100) / 100;
+};
+
+export function normalizeCoverLayout(
+  raw?: Partial<CoverLayoutSettings> | null
+): CoverLayoutSettings {
+  const out = {} as CoverLayoutSettings;
+  COVER_ELEMENT_IDS.forEach((id) => {
+    const def = DEFAULT_COVER_LAYOUT[id];
+    const src = raw?.[id] as Partial<CoverBlockTransform> | undefined;
+    const item: CoverBlockTransform = {
+      x: clampCoverNum(src?.x, def.x, 0, 92),
+      y: clampCoverNum(src?.y, def.y, 0, 94),
+      scale: clampCoverNum(src?.scale, def.scale, 0.45, 2.4),
+    };
+    if (typeof def.widthPct === 'number') {
+      item.widthPct = clampCoverNum(src?.widthPct, def.widthPct, 20, 96);
+    }
+    out[id] = item;
+  });
+  return out;
+}
+
+export function areCoverLayoutsEqual(
+  a?: Partial<CoverLayoutSettings> | null,
+  b?: Partial<CoverLayoutSettings> | null
+): boolean {
+  const na = normalizeCoverLayout(a);
+  const nb = normalizeCoverLayout(b);
+  return COVER_ELEMENT_IDS.every((id) => {
+    const ba = na[id];
+    const bb = nb[id];
+    return (
+      Math.abs(ba.x - bb.x) < 0.05 &&
+      Math.abs(ba.y - bb.y) < 0.05 &&
+      Math.abs(ba.scale - bb.scale) < 0.01 &&
+      Math.abs((ba.widthPct ?? 0) - (bb.widthPct ?? 0)) < 0.05
+    );
+  });
+}
+
+export const DEFAULT_LESSON_PERIOD_SLOTS: LessonPeriodSlot[] = [
+  { period: 1, startTime: '07:00', endTime: '07:45' },
+  { period: 2, startTime: '07:45', endTime: '08:30' },
+  { period: 3, startTime: '08:30', endTime: '09:15' },
+  { period: 4, startTime: '09:15', endTime: '10:00' },
+  { period: 5, startTime: '10:20', endTime: '11:05' },
+  { period: 6, startTime: '11:05', endTime: '11:50' },
+  { period: 7, startTime: '12:30', endTime: '13:15' },
+  { period: 8, startTime: '13:15', endTime: '14:00' },
+  { period: 9, startTime: '14:00', endTime: '14:45' },
+  { period: 10, startTime: '14:45', endTime: '15:30' },
+];
+
+export const DEFAULT_LESSON_BREAK_SLOTS: LessonBreakSlot[] = [
+  {
+    id: 'brk-1',
+    afterPeriod: 4,
+    label: 'Istirahat 1',
+    timeRange: '10:00 - 10:20',
+  },
+  {
+    id: 'brk-2',
+    afterPeriod: 6,
+    label: 'Istirahat 2 / Ishoma',
+    timeRange: '11:50 - 12:30',
+    fridayTimeRange: '11:30 - 13:00',
+  },
+];
+
+function sanitizeClockToken(raw: unknown): string {
+  const s = typeof raw === 'string' ? raw.trim() : '';
+  const m = s.match(/^(\d{1,2})[:.](\d{2})$/);
+  if (!m) return '';
+  const h = Number(m[1]);
+  const min = Number(m[2]);
+  if (!Number.isInteger(h) || !Number.isInteger(min) || h < 0 || h > 23 || min < 0 || min > 59) {
+    return '';
+  }
+  return `${String(h).padStart(2, '0')}:${String(min).padStart(2, '0')}`;
+}
+
+export function normalizeLessonPeriodSlots(raw: unknown): LessonPeriodSlot[] {
+  if (!Array.isArray(raw) || raw.length === 0) {
+    return DEFAULT_LESSON_PERIOD_SLOTS.map((slot) => ({ ...slot }));
+  }
+  const byPeriod = new Map<number, LessonPeriodSlot>();
+  raw.forEach((item) => {
+    if (!item || typeof item !== 'object') return;
+    const rec = item as Partial<LessonPeriodSlot>;
+    const periodNum = Number(rec.period);
+    if (!Number.isInteger(periodNum) || periodNum < 1 || periodNum > 16) return;
+    const def = DEFAULT_LESSON_PERIOD_SLOTS.find((d) => d.period === periodNum);
+    const startTime = sanitizeClockToken(rec.startTime) || def?.startTime || '07:00';
+    const endTime = sanitizeClockToken(rec.endTime) || def?.endTime || '07:45';
+    const fridayStartTime = sanitizeClockToken(rec.fridayStartTime);
+    const fridayEndTime = sanitizeClockToken(rec.fridayEndTime);
+    const clean: LessonPeriodSlot = {
+      period: periodNum,
+      startTime,
+      endTime,
+    };
+    if (fridayStartTime && fridayEndTime) {
+      clean.fridayStartTime = fridayStartTime;
+      clean.fridayEndTime = fridayEndTime;
+    }
+    byPeriod.set(periodNum, clean);
+  });
+  if (byPeriod.size === 0) {
+    return DEFAULT_LESSON_PERIOD_SLOTS.map((slot) => ({ ...slot }));
+  }
+  return Array.from(byPeriod.values())
+    .sort((a, b) => a.period - b.period)
+    .slice(0, 16);
+}
+
+export function normalizeLessonBreakSlots(raw: unknown): LessonBreakSlot[] {
+  if (raw === undefined || raw === null) {
+    return DEFAULT_LESSON_BREAK_SLOTS.map((brk) => ({ ...brk }));
+  }
+  if (!Array.isArray(raw)) {
+    return DEFAULT_LESSON_BREAK_SLOTS.map((brk) => ({ ...brk }));
+  }
+  const seenIds = new Set<string>();
+  const out: LessonBreakSlot[] = [];
+  raw.slice(0, 12).forEach((item, idx) => {
+    if (!item || typeof item !== 'object') return;
+    const rec = item as Partial<LessonBreakSlot>;
+    const afterPeriod = Number(rec.afterPeriod);
+    if (!Number.isInteger(afterPeriod) || afterPeriod < 1 || afterPeriod > 15) return;
+    const label = String(rec.label || `Istirahat ${idx + 1}`).trim().slice(0, 80) || `Istirahat ${idx + 1}`;
+    const timeRange = String(rec.timeRange || '').trim().slice(0, 40);
+    if (!timeRange) return;
+    let id = String(rec.id || `brk-${idx + 1}`).trim().slice(0, 48) || `brk-${idx + 1}`;
+    if (seenIds.has(id)) id = `${id}-${idx + 1}`;
+    seenIds.add(id);
+    const fridayTimeRange = String(rec.fridayTimeRange || '').trim().slice(0, 40);
+    const clean: LessonBreakSlot = {
+      id,
+      afterPeriod,
+      label,
+      timeRange,
+    };
+    if (fridayTimeRange) {
+      clean.fridayTimeRange = fridayTimeRange;
+    }
+    out.push(clean);
+  });
+  return out.sort((a, b) => a.afterPeriod - b.afterPeriod);
+}
+
+export function parseJamKeNumbers(jamKe: string): number[] {
+  const cleaned = String(jamKe || '').trim();
+  if (!cleaned || cleaned === '-') return [];
+  const numbers = new Set<number>();
+  const tokens = cleaned
+    .split(/[,;&]+/)
+    .map((t) => t.trim())
+    .filter(Boolean);
+
+  for (const token of tokens) {
+    const rangeMatch = token.match(/^(\d+)\s*[-–—]\s*(\d+)$/);
+    if (rangeMatch) {
+      const start = parseInt(rangeMatch[1], 10);
+      const end = parseInt(rangeMatch[2], 10);
+      if (start >= 1 && end >= start && end - start <= 16) {
+        for (let n = start; n <= end; n++) {
+          if (n <= 16) numbers.add(n);
+        }
+        continue;
+      }
+    }
+    const singleMatch = token.match(/(\d+)/);
+    if (singleMatch) {
+      const num = parseInt(singleMatch[1], 10);
+      if (num >= 1 && num <= 16) numbers.add(num);
+    }
+  }
+  return Array.from(numbers).sort((a, b) => a - b);
+}
+
+export function getPeriodTimeLabelMap(
+  day: DayOfWeek | '',
+  lessonPeriodSlots?: LessonPeriodSlot[]
+): Record<number, string> {
+  const slots = normalizeLessonPeriodSlots(lessonPeriodSlots);
+  const isFriday = day === 'Jumat';
+  const map: Record<number, string> = {};
+  slots.forEach((slot) => {
+    const start = isFriday && slot.fridayStartTime ? slot.fridayStartTime : slot.startTime;
+    const end = isFriday && slot.fridayEndTime ? slot.fridayEndTime : slot.endTime;
+    if (start && end) {
+      map[slot.period] = `${start} - ${end}`;
+    }
+  });
+  return map;
+}
+
+export function resolveSchoolTimeRange(
+  jamKe: string,
+  day: DayOfWeek | '',
+  lessonPeriodSlots?: LessonPeriodSlot[]
+): string {
+  const nums = parseJamKeNumbers(jamKe);
+  if (nums.length === 0) return '';
+  const slots = normalizeLessonPeriodSlots(lessonPeriodSlots);
+  const slotMap = new Map<number, LessonPeriodSlot>();
+  slots.forEach((s) => slotMap.set(s.period, s));
+  const isFriday = day === 'Jumat';
+
+  const getBounds = (period: number): { start: string; end: string } | null => {
+    const slot = slotMap.get(period);
+    if (!slot) return null;
+    const start = isFriday && slot.fridayStartTime ? slot.fridayStartTime : slot.startTime;
+    const end = isFriday && slot.fridayEndTime ? slot.fridayEndTime : slot.endTime;
+    return start && end ? { start, end } : null;
+  };
+
+  const segments: Array<{ start: number; end: number }> = [];
+  let segStart = nums[0];
+  let segEnd = nums[0];
+  for (let i = 1; i < nums.length; i++) {
+    if (nums[i] === segEnd + 1) {
+      segEnd = nums[i];
+    } else {
+      segments.push({ start: segStart, end: segEnd });
+      segStart = nums[i];
+      segEnd = nums[i];
+    }
+  }
+  segments.push({ start: segStart, end: segEnd });
+
+  const ranges: string[] = [];
+  segments.forEach((seg) => {
+    const first = getBounds(seg.start);
+    const last = getBounds(seg.end);
+    if (first && last) {
+      ranges.push(`${first.start} - ${last.end}`);
+    } else if (first) {
+      ranges.push(`${first.start} - ${first.end}`);
+    } else if (last) {
+      ranges.push(`${last.start} - ${last.end}`);
+    }
+  });
+  return ranges.join(', ');
+}
+
+export interface ScheduleConflictItem {
+  conflictType: 'both' | 'teacher' | 'class';
+  existingSchedule: TeachingSchedule;
+  overlappingPeriods: number[];
+}
+
+export function detectScheduleConflicts(params: {
+  schedules: TeachingSchedule[];
+  candidate: {
+    id?: string | null;
+    day: DayOfWeek | '';
+    jamKe: string;
+    className: string;
+    teacherName: string;
+    academicYear: string;
+    semester: SemesterType;
+  };
+}): ScheduleConflictItem[] {
+  const { schedules, candidate } = params;
+  if (!candidate.day || !candidate.jamKe.trim()) return [];
+  const candidatePeriods = new Set(parseJamKeNumbers(candidate.jamKe));
+  if (candidatePeriods.size === 0) return [];
+
+  const candTeacher = candidate.teacherName.trim().toLowerCase();
+  const candClass = candidate.className.trim().toLowerCase();
+  if (!candTeacher && !candClass) return [];
+
+  const conflicts: ScheduleConflictItem[] = [];
+  schedules.forEach((sch) => {
+    if (candidate.id && sch.id === candidate.id) return;
+    if (sch.academicYear !== candidate.academicYear || sch.semester !== candidate.semester) return;
+    if (sch.day !== candidate.day) return;
+
+    const existingTeacher = sch.teacherName.trim().toLowerCase();
+    const existingClass = sch.className.trim().toLowerCase();
+    const sameTeacher = Boolean(candTeacher && existingTeacher && candTeacher === existingTeacher);
+    const sameClass = Boolean(candClass && existingClass && candClass === existingClass);
+    if (!sameTeacher && !sameClass) return;
+
+    const overlappingPeriods = parseJamKeNumbers(sch.jamKe).filter((p) => candidatePeriods.has(p));
+    if (overlappingPeriods.length === 0) return;
+
+    conflicts.push({
+      conflictType: sameTeacher && sameClass ? 'both' : sameTeacher ? 'teacher' : 'class',
+      existingSchedule: sch,
+      overlappingPeriods,
+    });
+  });
+
+  return conflicts;
+}
+
+export function getSignaturePresetCoords(
+  preset: SignatureLayoutPreset | '',
+  current?: Pick<SignaturePositionSettings, 'principalX' | 'principalY' | 'teacherX' | 'teacherY'>
+): { principalX: number; principalY: number; teacherX: number; teacherY: number } {
+  switch (preset) {
+    case 'kanan-kiri':
+      return { principalX: 62, principalY: 0, teacherX: 4, teacherY: 0 };
+    case 'tengah':
+      return { principalX: 20, principalY: 0, teacherX: 54, teacherY: 0 };
+    case 'kiri':
+      return { principalX: 4, principalY: 0, teacherX: 4, teacherY: 130 };
+    case 'kanan':
+      return { principalX: 62, principalY: 0, teacherX: 62, teacherY: 130 };
+    case 'kiri-kanan':
+      return { principalX: 4, principalY: 0, teacherX: 62, teacherY: 0 };
+    case 'bebas':
+    default:
+      return {
+        principalX: current?.principalX ?? 8,
+        principalY: current?.principalY ?? 0,
+        teacherX: current?.teacherX ?? 62,
+        teacherY: current?.teacherY ?? 0,
+      };
+  }
+}
+
+export function sanitizeSignaturePositionSettings(
+  sigPos: SignaturePositionSettings
+): SignaturePositionSettings {
+  const next: SignaturePositionSettings = { ...sigPos };
+  const optionalKeys: (keyof SignaturePositionSettings)[] = [
+    'principalSignatureWidth',
+    'teacherSignatureWidth',
+    'stampWidth',
+    'principalBlockWidth',
+    'teacherBlockWidth',
+  ];
+  for (const k of optionalKeys) {
+    if (next[k] === undefined || next[k] === null || Number(next[k]) <= 0) {
+      delete next[k];
+    }
+  }
+  return next;
+}
+

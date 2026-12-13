@@ -71,6 +71,75 @@ service cloud.firestore {
       return request.auth != null && request.auth.uid == userId;
     }
 
+    // --- Server-Side Staff Scope Helpers (/staff_scopes/{emailLower}) ---
+    function scopeExists(emailLower) {
+      return exists(/databases/$(database)/documents/staff_scopes/$(emailLower));
+    }
+
+    function scopeData(emailLower) {
+      return get(/databases/$(database)/documents/staff_scopes/$(emailLower)).data;
+    }
+
+    function hasAllowedPair(scope, cls, subj) {
+      return !('allowedPairs' in scope)
+        || scope.allowedPairs.size() == 0
+        || (subj.lower() + '::' + cls) in scope.allowedPairs
+        || (subj.lower() + '::*') in scope.allowedPairs;
+    }
+
+    function isOwnScheduleData(data) {
+      return isGuruMapel()
+        && scopeExists(authEmail())
+        && (data.teacherName == ''
+            || scopeData(authEmail()).teacherName == ''
+            || data.teacherName.lower() == scopeData(authEmail()).teacherName
+            || (hasActiveAccount() && data.teacherName.lower() == accountData(authEmail()).name.lower()))
+        && data.subject.lower() in scopeData(authEmail()).allowedSubjects
+        && (scopeData(authEmail()).allowedClasses.size() == 0
+            || data.className in scopeData(authEmail()).allowedClasses)
+        && hasAllowedPair(scopeData(authEmail()), data.className, data.subject);
+    }
+
+    function canWriteJournalData(data) {
+      return isAdmin()
+        || (isGuruMapel()
+            && scopeExists(authEmail())
+            && data.subject.lower() in scopeData(authEmail()).allowedSubjects
+            && (scopeData(authEmail()).allowedClasses.size() == 0
+                || data.className in scopeData(authEmail()).allowedClasses)
+            && hasAllowedPair(scopeData(authEmail()), data.className, data.subject))
+        || (isWaliKelas()
+            && scopeExists(authEmail())
+            && data.className in scopeData(authEmail()).homeroomClasses)
+        || (isGuruBk()
+            && scopeExists(authEmail())
+            && data.className in scopeData(authEmail()).counselingClasses);
+    }
+
+    function canWriteGradeData(data) {
+      return isAdmin()
+        || (isGuruMapel()
+            && scopeExists(authEmail())
+            && data.subject.lower() in scopeData(authEmail()).allowedSubjects
+            && (scopeData(authEmail()).allowedClasses.size() == 0
+                || data.className in scopeData(authEmail()).allowedClasses)
+            && hasAllowedPair(scopeData(authEmail()), data.className, data.subject))
+        || (isWaliKelas()
+            && scopeExists(authEmail())
+            && data.className in scopeData(authEmail()).homeroomClasses
+            && data.subject.lower() in scopeData(authEmail()).allowedSubjects
+            && hasAllowedPair(scopeData(authEmail()), data.className, data.subject));
+    }
+
+    function canEditStudentInScope(existingData) {
+      return (isWaliKelas()
+          && ((scopeExists(authEmail()) && existingData.className in scopeData(authEmail()).homeroomClasses)
+              || (hasActiveAccount() && existingData.homeroomTeacher.lower() == accountData(authEmail()).name.lower())))
+        || (isGuruBk()
+            && ((scopeExists(authEmail()) && existingData.className in scopeData(authEmail()).counselingClasses)
+                || (hasActiveAccount() && existingData.counselorTeacher.lower() == accountData(authEmail()).name.lower())));
+    }
+
     // --- Validation Primitives ---
     function isValidId(id) {
       return id is string
@@ -95,6 +164,12 @@ service cloud.firestore {
 
     function isReqStr(val, maxLen) {
       return val is string && val.size() >= 1 && val.size() <= maxLen;
+    }
+
+    function isBoundedStringList(arr, maxLen, itemMax) {
+      return arr is list
+        && arr.size() <= maxLen
+        && (arr.size() == 0 || (arr[0] is string && arr[0].size() <= itemMax));
     }
 
     function validServerTimestampsOnCreate(data) {
@@ -262,7 +337,7 @@ service cloud.firestore {
         && data.keys().hasOnly([
           'id', 'date', 'jamKe', 'className', 'subject', 'topic',
           'activity', 'academicYear', 'semester', 'attendance', 'createdAt',
-          'serverCreatedAt', 'serverUpdatedAt'
+          'status', 'serverCreatedAt', 'serverUpdatedAt'
         ])
         && isValidId(data.id)
         && isReqStr(data.date, 32)
@@ -275,6 +350,7 @@ service cloud.firestore {
         && data.semester in ['Ganjil', 'Genap']
         && data.attendance is map
         && data.attendance.size() <= 250
+        && (!('status' in data) || data.status in ['Terlaksana', 'Direncanakan'])
         && isStr(data.createdAt, 64);
     }
 
@@ -301,6 +377,94 @@ service cloud.firestore {
         && isStr(data.updatedAt, 64);
     }
 
+    function isValidGradeMatrix(data) {
+      return data.keys().hasAll([
+          'id', 'className', 'subject', 'ownerEmail', 'ownerName',
+          'examTypes', 'academicYear', 'semester', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'className', 'subject', 'ownerEmail', 'ownerName',
+          'examTypes', 'academicYear', 'semester', 'updatedAt',
+          'serverCreatedAt', 'serverUpdatedAt'
+        ])
+        && isValidId(data.id)
+        && isReqStr(data.className, 64)
+        && isReqStr(data.subject, 120)
+        && isValidEmailId(data.ownerEmail)
+        && isStr(data.ownerName, 160)
+        && isBoundedStringList(data.examTypes, 40, 64)
+        && data.examTypes.size() >= 1
+        && isStr(data.academicYear, 32)
+        && data.semester in ['Ganjil', 'Genap']
+        && isStr(data.updatedAt, 64);
+    }
+
+    function isValidAcademicEvent(data) {
+      return data.keys().hasAll([
+          'id', 'title', 'startDate', 'endDate', 'category', 'isHoliday',
+          'academicYear', 'semester', 'description', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'title', 'startDate', 'endDate', 'category', 'isHoliday',
+          'academicYear', 'semester', 'description', 'updatedAt',
+          'serverCreatedAt', 'serverUpdatedAt'
+        ])
+        && isValidId(data.id)
+        && isReqStr(data.title, 160)
+        && isReqStr(data.startDate, 32)
+        && isReqStr(data.endDate, 32)
+        && data.category in ['libur_nasional', 'libur_sekolah', 'ujian', 'rapat', 'kegiatan']
+        && data.isHoliday is bool
+        && isStr(data.academicYear, 32)
+        && data.semester in ['Ganjil', 'Genap']
+        && isStr(data.description, 400)
+        && isStr(data.updatedAt, 64);
+    }
+
+    function isValidAuditLog(data) {
+      return data.keys().hasAll([
+          'id', 'timestamp', 'actorEmail', 'actorName', 'actorRole',
+          'action', 'entityType', 'entityId', 'summary', 'academicYear', 'semester'
+        ])
+        && data.keys().hasOnly([
+          'id', 'timestamp', 'actorEmail', 'actorName', 'actorRole',
+          'action', 'entityType', 'entityId', 'summary', 'academicYear', 'semester',
+          'serverCreatedAt', 'serverUpdatedAt'
+        ])
+        && isValidId(data.id)
+        && isReqStr(data.timestamp, 64)
+        && isValidEmailId(data.actorEmail)
+        && isReqStr(data.actorName, 160)
+        && data.actorRole in ['Admin', 'Guru Mapel', 'Wali Kelas', 'Guru BK', 'Kepala Sekolah']
+        && data.action in ['create', 'update', 'delete', 'import', 'sync', 'period_transfer', 'restore', 'reset']
+        && data.entityType in ['journal', 'schedule', 'grade', 'student', 'teacher', 'account', 'settings', 'calendar', 'period', 'database']
+        && isReqStr(data.entityId, 160)
+        && isReqStr(data.summary, 400)
+        && isStr(data.academicYear, 32)
+        && data.semester in ['Ganjil', 'Genap'];
+    }
+
+    function isValidStaffScope(data) {
+      return data.keys().hasAll([
+          'email', 'teacherName', 'role', 'allowedSubjects', 'allowedClasses',
+          'homeroomClasses', 'counselingClasses', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'email', 'teacherName', 'role', 'allowedSubjects', 'allowedClasses',
+          'homeroomClasses', 'counselingClasses', 'allowedPairs', 'updatedAt',
+          'serverCreatedAt', 'serverUpdatedAt'
+        ])
+        && isValidEmailId(data.email)
+        && isStr(data.teacherName, 160)
+        && data.role in ['Admin', 'Guru Mapel', 'Wali Kelas', 'Guru BK', 'Kepala Sekolah']
+        && isBoundedStringList(data.allowedSubjects, 40, 120)
+        && isBoundedStringList(data.allowedClasses, 80, 64)
+        && isBoundedStringList(data.homeroomClasses, 40, 64)
+        && isBoundedStringList(data.counselingClasses, 40, 64)
+        && (!('allowedPairs' in data) || isBoundedStringList(data.allowedPairs, 250, 200))
+        && isStr(data.updatedAt, 64);
+    }
+
     function isValidSettings(data) {
       return data.keys().hasAll([
           'academicYear', 'semester', 'signatureLocation', 'principalTitle',
@@ -311,7 +475,7 @@ service cloud.firestore {
           'masterSubjects', 'masterExamTypes', 'masterAcademicYears'
         ])
         && data.keys().hasOnly([
-          'academicYear', 'semester', 'baselineAcademicYear', 'baselineSemester',
+          'academicYear', 'semester', 'effectiveDayMode', 'baselineAcademicYear', 'baselineSemester',
           'signatureLocation', 'principalTitle',
           'principalName', 'principalNip', 'principalSignatureImage',
           'defaultSchoolStampImage', 'teacherName', 'teacherNip', 'schoolName',
@@ -319,10 +483,12 @@ service cloud.firestore {
           'reportPrintPreferences', 'kopSurat', 'masterClasses',
           'masterSubjects', 'masterExamTypes', 'masterAcademicYears',
           'specialClassMemberships', 'periodConfigs',
+          'lessonPeriodSlots', 'lessonBreakSlots',
           'serverCreatedAt', 'serverUpdatedAt'
         ])
         && isReqStr(data.academicYear, 32)
         && data.semester in ['Ganjil', 'Genap']
+        && (!('effectiveDayMode' in data) || data.effectiveDayMode in ['5-hari', '6-hari'])
         && (!('baselineAcademicYear' in data) || isStr(data.baselineAcademicYear, 32))
         && (!('baselineSemester' in data) || data.baselineSemester in ['Ganjil', 'Genap'])
         && isStr(data.signatureLocation, 120)
@@ -351,6 +517,16 @@ service cloud.firestore {
         && (!('periodConfigs' in data) || (
           data.periodConfigs is map
           && data.periodConfigs.size() <= 60
+        ))
+        && (!('lessonPeriodSlots' in data) || (
+          data.lessonPeriodSlots is list
+          && data.lessonPeriodSlots.size() <= 20
+          && (data.lessonPeriodSlots.size() == 0 || data.lessonPeriodSlots[0] is map)
+        ))
+        && (!('lessonBreakSlots' in data) || (
+          data.lessonBreakSlots is list
+          && data.lessonBreakSlots.size() <= 12
+          && (data.lessonBreakSlots.size() == 0 || data.lessonBreakSlots[0] is map)
         ));
     }
 
@@ -419,6 +595,22 @@ service cloud.firestore {
       allow delete: if isAdmin() && isValidEmailId(accountId);
     }
 
+    match /staff_scopes/{scopeId} {
+      allow get: if isAdmin() || (isStaff() && authEmail() == scopeId);
+      allow list: if isAdmin();
+      allow create: if isAdmin()
+        && isValidEmailId(scopeId)
+        && isValidStaffScope(request.resource.data)
+        && request.resource.data.email == scopeId
+        && validServerTimestampsOnCreate(request.resource.data);
+      allow update: if isAdmin()
+        && isValidEmailId(scopeId)
+        && isValidStaffScope(request.resource.data)
+        && request.resource.data.email == scopeId
+        && validServerTimestampsOnUpdate(request.resource.data, resource.data);
+      allow delete: if isAdmin() && isValidEmailId(scopeId);
+    }
+
     match /students/{studentId} {
       allow read: if isStaff();
       allow create: if isAdmin()
@@ -426,19 +618,19 @@ service cloud.firestore {
         && isValidStudent(request.resource.data)
         && request.resource.data.id == studentId
         && validServerTimestampsOnCreate(request.resource.data);
-      allow update: if (isAdmin()
-          || ((isWaliKelas() || isGuruBk())
-              && request.resource.data.nis == resource.data.nis
-              && request.resource.data.nisn == resource.data.nisn
-              && request.resource.data.className == resource.data.className
-              && request.resource.data.homeroomTeacher == resource.data.homeroomTeacher
-              && request.resource.data.counselorTeacher == resource.data.counselorTeacher
-              && (!('academicYear' in resource.data) || request.resource.data.academicYear == resource.data.academicYear)
-              && (!('semester' in resource.data) || request.resource.data.semester == resource.data.semester)))
-        && isValidId(studentId)
+      allow update: if isValidId(studentId)
         && isValidStudent(request.resource.data)
         && request.resource.data.id == resource.data.id
-        && validServerTimestampsOnUpdate(request.resource.data, resource.data);
+        && validServerTimestampsOnUpdate(request.resource.data, resource.data)
+        && (isAdmin()
+            || (canEditStudentInScope(resource.data)
+                && request.resource.data.nis == resource.data.nis
+                && request.resource.data.nisn == resource.data.nisn
+                && request.resource.data.className == resource.data.className
+                && request.resource.data.homeroomTeacher == resource.data.homeroomTeacher
+                && request.resource.data.counselorTeacher == resource.data.counselorTeacher
+                && (!('academicYear' in resource.data) || request.resource.data.academicYear == resource.data.academicYear)
+                && (!('semester' in resource.data) || request.resource.data.semester == resource.data.semester)));
       allow delete: if isAdmin() && isValidId(studentId);
     }
 
@@ -459,48 +651,104 @@ service cloud.firestore {
 
     match /schedules/{scheduleId} {
       allow read: if isStaff();
-      allow create: if (isAdmin() || isGuruMapel())
-        && isValidId(scheduleId)
+      allow create: if isValidId(scheduleId)
         && isValidSchedule(request.resource.data)
         && request.resource.data.id == scheduleId
-        && validServerTimestampsOnCreate(request.resource.data);
-      allow update: if (isAdmin() || isGuruMapel())
-        && isValidId(scheduleId)
+        && validServerTimestampsOnCreate(request.resource.data)
+        && (isAdmin() || isOwnScheduleData(request.resource.data));
+      allow update: if isValidId(scheduleId)
         && isValidSchedule(request.resource.data)
         && request.resource.data.id == resource.data.id
-        && validServerTimestampsOnUpdate(request.resource.data, resource.data);
-      allow delete: if (isAdmin() || isGuruMapel()) && isValidId(scheduleId);
+        && validServerTimestampsOnUpdate(request.resource.data, resource.data)
+        && (isAdmin()
+            || (isOwnScheduleData(resource.data) && isOwnScheduleData(request.resource.data)));
+      allow delete: if isValidId(scheduleId)
+        && (isAdmin() || isOwnScheduleData(resource.data));
     }
 
     match /journals/{journalId} {
       allow read: if isStaff();
-      allow create: if (isAdmin() || isGuruMapel() || isWaliKelas() || isGuruBk())
-        && isValidId(journalId)
+      allow create: if isValidId(journalId)
         && isValidJournal(request.resource.data)
         && request.resource.data.id == journalId
-        && validServerTimestampsOnCreate(request.resource.data);
-      allow update: if (isAdmin() || isGuruMapel() || isWaliKelas() || isGuruBk())
-        && isValidId(journalId)
+        && validServerTimestampsOnCreate(request.resource.data)
+        && canWriteJournalData(request.resource.data);
+      allow update: if isValidId(journalId)
         && isValidJournal(request.resource.data)
         && request.resource.data.id == resource.data.id
         && request.resource.data.createdAt == resource.data.createdAt
-        && validServerTimestampsOnUpdate(request.resource.data, resource.data);
-      allow delete: if (isAdmin() || isGuruMapel() || isWaliKelas() || isGuruBk()) && isValidId(journalId);
+        && validServerTimestampsOnUpdate(request.resource.data, resource.data)
+        && canWriteJournalData(resource.data)
+        && canWriteJournalData(request.resource.data);
+      allow delete: if isValidId(journalId)
+        && canWriteJournalData(resource.data);
     }
 
     match /grades/{gradeId} {
       allow read: if isStaff();
-      allow create: if (isAdmin() || isGuruMapel() || isWaliKelas())
-        && isValidId(gradeId)
+      allow create: if isValidId(gradeId)
         && isValidGrade(request.resource.data)
         && request.resource.data.id == gradeId
-        && validServerTimestampsOnCreate(request.resource.data);
-      allow update: if (isAdmin() || isGuruMapel() || isWaliKelas())
-        && isValidId(gradeId)
+        && validServerTimestampsOnCreate(request.resource.data)
+        && canWriteGradeData(request.resource.data);
+      allow update: if isValidId(gradeId)
         && isValidGrade(request.resource.data)
         && request.resource.data.id == resource.data.id
+        && validServerTimestampsOnUpdate(request.resource.data, resource.data)
+        && canWriteGradeData(resource.data)
+        && canWriteGradeData(request.resource.data);
+      allow delete: if isValidId(gradeId)
+        && canWriteGradeData(resource.data);
+    }
+
+    match /grade_matrices/{matrixId} {
+      allow read: if isStaff();
+      allow create: if isValidId(matrixId)
+        && isValidGradeMatrix(request.resource.data)
+        && request.resource.data.id == matrixId
+        && validServerTimestampsOnCreate(request.resource.data)
+        && canWriteGradeData(request.resource.data)
+        && (isAdmin() || request.resource.data.ownerEmail == authEmail());
+      allow update: if isValidId(matrixId)
+        && isValidGradeMatrix(request.resource.data)
+        && request.resource.data.id == resource.data.id
+        && request.resource.data.ownerEmail == resource.data.ownerEmail
+        && validServerTimestampsOnUpdate(request.resource.data, resource.data)
+        && canWriteGradeData(resource.data)
+        && canWriteGradeData(request.resource.data)
+        && (isAdmin() || resource.data.ownerEmail == authEmail());
+      allow delete: if isValidId(matrixId)
+        && canWriteGradeData(resource.data)
+        && (isAdmin() || resource.data.ownerEmail == authEmail());
+    }
+
+    match /academic_events/{eventId} {
+      allow read: if isStaff();
+      allow create: if isAdmin()
+        && isValidId(eventId)
+        && isValidAcademicEvent(request.resource.data)
+        && request.resource.data.id == eventId
+        && validServerTimestampsOnCreate(request.resource.data);
+      allow update: if isAdmin()
+        && isValidId(eventId)
+        && isValidAcademicEvent(request.resource.data)
+        && request.resource.data.id == resource.data.id
         && validServerTimestampsOnUpdate(request.resource.data, resource.data);
-      allow delete: if (isAdmin() || isGuruMapel() || isWaliKelas()) && isValidId(gradeId);
+      allow delete: if isAdmin() && isValidId(eventId);
+    }
+
+    match /audit_logs/{logId} {
+      allow get, list: if isAdmin()
+        || isPrincipal()
+        || (isStaff() && resource.data.actorEmail == authEmail());
+      allow create: if isStaff()
+        && !isPrincipal()
+        && isValidId(logId)
+        && isValidAuditLog(request.resource.data)
+        && request.resource.data.id == logId
+        && (isAdmin() || request.resource.data.actorEmail == authEmail())
+        && validServerTimestampsOnCreate(request.resource.data);
+      allow update, delete: if false;
     }
 
     match /settings/{settingId} {

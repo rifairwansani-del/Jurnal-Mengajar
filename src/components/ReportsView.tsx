@@ -4,12 +4,16 @@ import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import {
   BarChart3,
+  BookOpen,
+  CalendarDays,
   CheckCircle2,
   ChevronDown,
+  Eye,
   FileDown,
   FileSpreadsheet,
   FileText,
   FileType2,
+  Layers,
   Move,
   Printer,
   RotateCcw,
@@ -20,6 +24,9 @@ import {
 } from 'lucide-react';
 import {
   AttendanceStatus,
+  CoverBlockTransform,
+  CoverElementId,
+  CoverLayoutSettings,
   PaperOrientation,
   PaperSizeId,
   PortalDatabase,
@@ -42,17 +49,26 @@ import {
   resolvePrincipalStampImage,
   splitAttendanceColumnsIntoChunks,
 } from '../utils/exportHelpers';
+import { buildCoverDocumentData, drawPdfCoverPage } from '../utils/coverHelpers';
 import {
+  ACADEMIC_EVENT_CATEGORY_META,
+  areCoverLayoutsEqual,
+  calculateEffectiveSchoolDays,
   collectAllAcademicYears,
   compareClassNames,
   compareStudentsByClassAndAbsent,
+  COVER_ELEMENT_IDS,
+  DEFAULT_COVER_LAYOUT,
   DEFAULT_KOP_LINE_SPACING,
+  findTeachersForClassAndSubject,
   fitContainDimensions,
+  formatBirthPlaceDate,
   formatCompactDateId,
   formatLongDateId,
   formatShortDateId,
   formatTeacherAssignmentsSummary,
   getAllTeacherClasses,
+  getDefaultSemesterDateRange,
   getPeriodScopedDatabase,
   getPrintFontCss,
   getStudentsForClass,
@@ -62,11 +78,15 @@ import {
   getTodayISO,
   imageUrlToPngWithMeta,
   isNonTeachingSubjectLabel,
+  isPlannedJournal,
   isSpecialClass,
   KOP_LINE_KEYS,
   makeGradeId,
+  normalizeCoverLayout,
   normalizeKopLineSpacing,
+  parseDailyGradeExamType,
   PngImageInfo,
+  resolveGradeMatrixColumns,
   resolveKopLineStyle,
   summarizeJournalRow,
 } from '../utils/portalHelpers';
@@ -115,10 +135,17 @@ const REPORT_TYPE_OPTIONS: {
     officialTitle: 'LAPORAN MONITORING KETIDAKHADIRAN (S/I/A/D)',
   },
   {
+    id: 'grades_daily',
+    label: 'Nilai Harian',
+    category: 'Akademik',
+    description: 'Daftar nilai harian per tanggal & rata-rata',
+    officialTitle: 'REKAPITULASI NILAI HARIAN SISWA',
+  },
+  {
     id: 'grades',
     label: 'Rekap Nilai Mapel',
     category: 'Akademik',
-    description: 'Matriks skor ujian & status KKM',
+    description: 'Matriks nilai harian, ujian & status KKM',
     officialTitle: 'REKAPITULASI MATRIKS NILAI MATA PELAJARAN',
   },
   {
@@ -220,6 +247,7 @@ export function ReportsView({
   );
   const { students, teachers, schedules, journals, grades, accounts, settings, session } =
     scopedReportDb;
+  const gradeMatrices = scopedReportDb.gradeMatrices || [];
   const roleScope = useMemo(() => resolveUserRoleScope(scopedReportDb), [scopedReportDb]);
   const { caps } = roleScope;
   const canSelectAnyTeacherOrSigner = caps.isAdmin || caps.isPrincipal;
@@ -327,6 +355,14 @@ export function ReportsView({
     [teachers, selectedTeacherId]
   );
 
+  const filterTeacher = useMemo(
+    () =>
+      activeTeacher && (canSelectAnyTeacherOrSigner || caps.isGuruMapel)
+        ? activeTeacher
+        : null,
+    [activeTeacher, canSelectAnyTeacherOrSigner, caps.isGuruMapel]
+  );
+
   useEffect(() => {
     const allowedSet = new Set(caps.allowedReportTypes);
     setSelectedReportTypes((prev) => {
@@ -371,16 +407,21 @@ export function ReportsView({
     const matched = roleScope.matchedTeacher;
     autoMatchedGuruOnceRef.current = true;
     if (matched) {
-      const tSubjects = getTeacherSubjects(matched).filter((s) =>
-        subjectOptions.some((opt) => opt.toLowerCase() === s.toLowerCase())
-      );
-      const clsSet = new Set(classOptions);
-      const tClasses = getAllTeacherClasses(matched)
-        .filter((c) => clsSet.has(c))
-        .sort(compareClassNames);
       setSelectedTeacherId(matched.id);
-      if (tSubjects.length > 0) setSelectedSubjects(tSubjects);
-      if (tClasses.length > 0) setSelectedClasses(tClasses);
+      if (caps.isGuruMapel) {
+        const tSubjects = getTeacherSubjects(matched).filter((s) =>
+          subjectOptions.some((opt) => opt.toLowerCase() === s.toLowerCase())
+        );
+        const clsSet = new Set(classOptions);
+        const tClasses = getAllTeacherClasses(matched)
+          .filter((c) => clsSet.has(c))
+          .sort(compareClassNames);
+        if (tSubjects.length > 0) setSelectedSubjects(tSubjects);
+        if (tClasses.length > 0) setSelectedClasses(tClasses);
+      } else {
+        setSelectedClasses(classOptions);
+        setSelectedSubjects(subjectOptions);
+      }
     }
   }, [
     selectedTeacherId,
@@ -410,7 +451,7 @@ export function ReportsView({
     const matchedTeacher = selectedTeacherId
       ? teachers.find((t) => t.id === selectedTeacherId)
       : roleScope.matchedTeacher;
-    if (matchedTeacher) {
+    if (matchedTeacher && (canSelectAnyTeacherOrSigner || caps.isGuruMapel)) {
       const clsSet = new Set(classOptions);
       const tClasses = getAllTeacherClasses(matchedTeacher)
         .filter((c) => clsSet.has(c))
@@ -424,7 +465,17 @@ export function ReportsView({
       setSelectedClasses(classOptions);
       setSelectedSubjects(subjectOptions);
     }
-  }, [reportAcademicYear, reportSemester, classOptions, subjectOptions, teachers, selectedTeacherId, roleScope.matchedTeacher]);
+  }, [
+    reportAcademicYear,
+    reportSemester,
+    classOptions,
+    subjectOptions,
+    teachers,
+    selectedTeacherId,
+    roleScope.matchedTeacher,
+    canSelectAnyTeacherOrSigner,
+    caps.isGuruMapel,
+  ]);
 
   // Multi-select dropdown states
   const [reportDropdownOpen, setReportDropdownOpen] = useState(false);
@@ -435,8 +486,26 @@ export function ReportsView({
   const subjectDropdownRef = useRef<HTMLDivElement | null>(null);
   const previewRef = useRef<HTMLDivElement | null>(null);
   const sigCanvasRef = useRef<HTMLDivElement | null>(null);
+  const coverCanvasRef = useRef<HTMLDivElement | null>(null);
 
   // Real-Time Preview Switches (initialized from persisted settings)
+  const [showCover, setShowCover] = useState<boolean>(() => savedPrefs?.showCover ?? true);
+  const [coverTitle, setCoverTitle] = useState<string>(
+    () => savedPrefs?.coverTitle ?? 'JURNAL PEMBELAJARAN\nPRESENSI DAFTAR NILAI\nSISWA'
+  );
+  const [coverTeacherLabel, setCoverTeacherLabel] = useState<string>(
+    () => savedPrefs?.coverTeacherLabel ?? ''
+  );
+  const [coverSemesterStyle, setCoverSemesterStyle] = useState<'GASAL' | 'GANJIL'>(
+    () => savedPrefs?.coverSemesterStyle ?? 'GASAL'
+  );
+  const [coverExtraLines, setCoverExtraLines] = useState<string>(
+    () => savedPrefs?.coverExtraLines ?? ''
+  );
+  const [coverLayout, setCoverLayout] = useState<CoverLayoutSettings>(() =>
+    normalizeCoverLayout(savedPrefs?.coverLayout)
+  );
+  const [selectedCoverBlock, setSelectedCoverBlock] = useState<CoverElementId | null>(null);
   const [showKop, setShowKop] = useState<boolean>(() => savedPrefs?.showKop ?? true);
   const [showTtdKepsek, setShowTtdKepsek] = useState<boolean>(
     () => savedPrefs?.showTtdKepsek ?? true
@@ -496,8 +565,10 @@ export function ReportsView({
   const resetAllSheetOrientations = () => {
     setSheetOrientations({});
   };
-  const [sigPos, setSigPos] = useState<SignaturePositionSettings>(
-    () => settings.signaturePosition
+  const [sigPos, setSigPos] = useState<SignaturePositionSettings>(() =>
+    !caps.isAdmin && savedPrefs?.signaturePosition
+      ? savedPrefs.signaturePosition
+      : settings.signaturePosition
   );
   const [kopLeftSize, setKopLeftSize] = useState<number>(() =>
     Math.max(28, Math.min(150, settings.kopSurat.logoLeftSize ?? 72))
@@ -510,9 +581,9 @@ export function ReportsView({
   );
   const [isGeneratingPdf, setIsGeneratingPdf] = useState(false);
   const [isExportingWord, setIsExportingWord] = useState(false);
-  const [filterPanelExpanded, setFilterPanelExpanded] = useState(false);
-  const [sigPosExpanded, setSigPosExpanded] = useState(false);
-  const [kopLogoExpanded, setKopLogoExpanded] = useState(false);
+  const [activeReportTab, setActiveReportTab] = useState<
+    'scope' | 'period' | 'signature' | 'preview'
+  >('scope');
 
   const prevSettingsRef = useRef(settings);
   const prevClassOptionsRef = useRef<string[]>(classOptions);
@@ -611,6 +682,27 @@ export function ReportsView({
     if (selectedTeacherId === (prevPrefs.selectedTeacherId ?? '')) {
       setSelectedTeacherId(nextPrefs.selectedTeacherId ?? '');
     }
+    if (showCover === (prevPrefs.showCover ?? true)) setShowCover(nextPrefs.showCover ?? true);
+    if (
+      coverTitle ===
+      (prevPrefs.coverTitle ?? 'JURNAL PEMBELAJARAN\nPRESENSI DAFTAR NILAI\nSISWA')
+    ) {
+      setCoverTitle(
+        nextPrefs.coverTitle ?? 'JURNAL PEMBELAJARAN\nPRESENSI DAFTAR NILAI\nSISWA'
+      );
+    }
+    if (coverTeacherLabel === (prevPrefs.coverTeacherLabel ?? '')) {
+      setCoverTeacherLabel(nextPrefs.coverTeacherLabel ?? '');
+    }
+    if (coverSemesterStyle === (prevPrefs.coverSemesterStyle ?? 'GASAL')) {
+      setCoverSemesterStyle(nextPrefs.coverSemesterStyle ?? 'GASAL');
+    }
+    if (coverExtraLines === (prevPrefs.coverExtraLines ?? '')) {
+      setCoverExtraLines(nextPrefs.coverExtraLines ?? '');
+    }
+    if (areCoverLayoutsEqual(coverLayout, prevPrefs.coverLayout)) {
+      setCoverLayout(normalizeCoverLayout(nextPrefs.coverLayout));
+    }
     if (showKop === prevPrefs.showKop) setShowKop(nextPrefs.showKop);
     if (showTtdKepsek === prevPrefs.showTtdKepsek) setShowTtdKepsek(nextPrefs.showTtdKepsek);
     if (showTtdGuru === prevPrefs.showTtdGuru) setShowTtdGuru(nextPrefs.showTtdGuru);
@@ -627,7 +719,11 @@ export function ReportsView({
     if (paperSize === prevPrefs.paperSize) setPaperSize(nextPrefs.paperSize);
     if (fontFamily === prevPrefs.fontFamily) setFontFamily(nextPrefs.fontFamily);
     if (JSON.stringify(sigPos) === JSON.stringify(prev.signaturePosition)) {
-      setSigPos(settings.signaturePosition);
+      setSigPos(
+        !caps.isAdmin && savedPrefs?.signaturePosition
+          ? savedPrefs.signaturePosition
+          : settings.signaturePosition
+      );
     }
 
     const prevLeft = Math.max(28, Math.min(150, prev.kopSurat.logoLeftSize ?? 72));
@@ -656,6 +752,12 @@ export function ReportsView({
     endDate,
     signerAccountId,
     selectedTeacherId,
+    showCover,
+    coverTitle,
+    coverTeacherLabel,
+    coverSemesterStyle,
+    coverExtraLines,
+    coverLayout,
     showKop,
     showTtdKepsek,
     showTtdGuru,
@@ -670,7 +772,10 @@ export function ReportsView({
     kopLineSpacing,
   ]);
 
-  // Interactive drag & resize state for signature blocks, signature images, and stamp
+  // Interactive drag & resize state for signature blocks, signature images, stamp, and cover blocks
+  type ResizeHandleDir = 'nw' | 'n' | 'ne' | 'e' | 'se' | 's' | 'sw' | 'w';
+  type SigElementKey = 'kepsek-sig' | 'guru-sig' | 'stamp' | 'kepsek-block' | 'guru-block';
+
   type SigInteraction =
     | {
         kind: 'block';
@@ -679,6 +784,18 @@ export function ReportsView({
         startClientY: number;
         initX: number;
         initY: number;
+        canvasWidth: number;
+      }
+    | {
+        kind: 'resize-block-width';
+        target: 'kepsek' | 'guru';
+        dir: 'e' | 'w';
+        startClientX: number;
+        startClientY: number;
+        initWidth: number;
+        initX: number;
+        canvasWidth: number;
+        alignCenter: boolean;
       }
     | {
         kind: 'move-kepsek-sig' | 'move-guru-sig' | 'move-stamp';
@@ -689,15 +806,41 @@ export function ReportsView({
       }
     | {
         kind: 'resize-kepsek-sig' | 'resize-guru-sig' | 'resize-stamp';
+        dir: ResizeHandleDir;
         startClientX: number;
         startClientY: number;
-        initSize: number;
+        initHeight: number;
+        initWidth: number;
+        hasExplicitWidth: boolean;
+        initOffsetX: number;
+        initOffsetY: number;
+        alignCenter: boolean;
+      }
+    | {
+        kind: 'move-cover';
+        elementId: CoverElementId;
+        startClientX: number;
+        startClientY: number;
+        initX: number;
+        initY: number;
+      }
+    | {
+        kind: 'resize-cover-scale';
+        elementId: CoverElementId;
+        startClientX: number;
+        startClientY: number;
+        initScale: number;
+      }
+    | {
+        kind: 'resize-cover-width';
+        elementId: CoverElementId;
+        startClientX: number;
+        startClientY: number;
+        initWidthPct: number;
       };
 
   const [activeInteraction, setActiveInteraction] = useState<SigInteraction | null>(null);
-  const [selectedMedia, setSelectedMedia] = useState<'kepsek-sig' | 'guru-sig' | 'stamp' | null>(
-    null
-  );
+  const [selectedMedia, setSelectedMedia] = useState<SigElementKey | null>(null);
 
   const findAccountForTeacher = (teacher: Teacher) => {
     const tEmail = (teacher.email || '').trim().toLowerCase();
@@ -767,9 +910,9 @@ export function ReportsView({
   }, [draftTeacherPrint]);
 
   const teacherAssignmentOutOfSync = useMemo(() => {
-    if (!activeTeacher) return false;
-    const tSubjs = getTeacherSubjects(activeTeacher);
-    const tCls = getAllTeacherClasses(activeTeacher).sort(compareClassNames);
+    if (!filterTeacher) return false;
+    const tSubjs = getTeacherSubjects(filterTeacher);
+    const tCls = getAllTeacherClasses(filterTeacher).sort(compareClassNames);
     const expectedSubjs = tSubjs.length > 0 ? tSubjs : subjectOptions;
     const expectedCls = tCls.length > 0 ? tCls : classOptions;
     const sameSubjs =
@@ -779,7 +922,7 @@ export function ReportsView({
       expectedCls.length === selectedClasses.length &&
       expectedCls.every((c) => selectedClasses.includes(c));
     return !sameSubjs || !sameCls;
-  }, [activeTeacher, selectedSubjects, selectedClasses, subjectOptions, classOptions]);
+  }, [filterTeacher, selectedSubjects, selectedClasses, subjectOptions, classOptions]);
 
   const activeSigner = useMemo(() => {
     if (signerAccountId && signerAccountId !== '__AUTO__') {
@@ -806,15 +949,25 @@ export function ReportsView({
   }, [scopedReportDb, signerAccountId, activeTeacher, accounts]);
 
   const updateSigPos = (patch: Partial<SignaturePositionSettings>) => {
-    setSigPos((prev) => ({
-      ...prev,
-      ...patch,
-    }));
+    setSigPos((prev) => {
+      const merged: SignaturePositionSettings = {
+        ...prev,
+        ...patch,
+      };
+      if (merged.principalSignatureWidth === undefined) delete merged.principalSignatureWidth;
+      if (merged.teacherSignatureWidth === undefined) delete merged.teacherSignatureWidth;
+      if (merged.stampWidth === undefined) delete merged.stampWidth;
+      if (merged.principalBlockWidth === undefined) delete merged.principalBlockWidth;
+      if (merged.teacherBlockWidth === undefined) delete merged.teacherBlockWidth;
+      return merged;
+    });
   };
 
   const hasUnsavedChanges = useMemo(() => {
     const prefs = savedPrefs;
-    const savedSig = settings.signaturePosition;
+    const savedSig = caps.isAdmin
+      ? settings.signaturePosition
+      : prefs.signaturePosition ?? settings.signaturePosition;
     const allowedReportSet = new Set(caps.allowedReportTypes);
     const savedReportTypes = (prefs.selectedReportTypes || []).filter((r) => allowedReportSet.has(r));
     const reportTypesChanged =
@@ -850,6 +1003,13 @@ export function ReportsView({
       endDate !== prefs.endDate ||
       signerAccountId !== prefs.signerAccountId ||
       selectedTeacherId !== (prefs.selectedTeacherId ?? '') ||
+      showCover !== (prefs.showCover ?? true) ||
+      coverTitle !==
+        (prefs.coverTitle ?? 'JURNAL PEMBELAJARAN\nPRESENSI DAFTAR NILAI\nSISWA') ||
+      coverTeacherLabel !== (prefs.coverTeacherLabel ?? '') ||
+      coverSemesterStyle !== (prefs.coverSemesterStyle ?? 'GASAL') ||
+      coverExtraLines !== (prefs.coverExtraLines ?? '') ||
+      !areCoverLayoutsEqual(coverLayout, prefs.coverLayout) ||
       showKop !== prefs.showKop ||
       showTtdKepsek !== prefs.showTtdKepsek ||
       showTtdGuru !== prefs.showTtdGuru ||
@@ -859,9 +1019,6 @@ export function ReportsView({
         serializeSheetOrientations(prefs.sheetOrientations, prefs.orientation) ||
       paperSize !== prefs.paperSize ||
       fontFamily !== prefs.fontFamily;
-    if (!caps.isAdmin) {
-      return prefsChanged;
-    }
     const sigChanged =
       sigPos.preset !== savedSig.preset ||
       sigPos.principalX !== savedSig.principalX ||
@@ -872,15 +1029,23 @@ export function ReportsView({
       sigPos.stampTarget !== savedSig.stampTarget ||
       (sigPos.principalSignatureSize ?? savedSig.signatureSize ?? 60) !==
         (savedSig.principalSignatureSize ?? savedSig.signatureSize ?? 60) ||
+      (sigPos.principalSignatureWidth ?? 0) !== (savedSig.principalSignatureWidth ?? 0) ||
       (sigPos.teacherSignatureSize ?? savedSig.signatureSize ?? 60) !==
         (savedSig.teacherSignatureSize ?? savedSig.signatureSize ?? 60) ||
+      (sigPos.teacherSignatureWidth ?? 0) !== (savedSig.teacherSignatureWidth ?? 0) ||
       (sigPos.stampSize ?? 70) !== (savedSig.stampSize ?? 70) ||
+      (sigPos.stampWidth ?? 0) !== (savedSig.stampWidth ?? 0) ||
+      (sigPos.principalBlockWidth ?? 220) !== (savedSig.principalBlockWidth ?? 220) ||
+      (sigPos.teacherBlockWidth ?? 220) !== (savedSig.teacherBlockWidth ?? 220) ||
       (sigPos.principalSigOffsetX ?? 0) !== (savedSig.principalSigOffsetX ?? 0) ||
       (sigPos.principalSigOffsetY ?? 0) !== (savedSig.principalSigOffsetY ?? 0) ||
       (sigPos.teacherSigOffsetX ?? 0) !== (savedSig.teacherSigOffsetX ?? 0) ||
       (sigPos.teacherSigOffsetY ?? 0) !== (savedSig.teacherSigOffsetY ?? 0) ||
       (sigPos.stampOffsetX ?? 0) !== (savedSig.stampOffsetX ?? 0) ||
       (sigPos.stampOffsetY ?? 0) !== (savedSig.stampOffsetY ?? 0);
+    if (!caps.isAdmin) {
+      return prefsChanged || sigChanged;
+    }
     const savedKopLeft = Math.max(28, Math.min(150, settings.kopSurat.logoLeftSize ?? 72));
     const savedKopRight = Math.max(28, Math.min(150, settings.kopSurat.logoRightSize ?? 72));
     const savedKopLineSpacing = normalizeKopLineSpacing(settings.kopSurat.lineSpacing);
@@ -908,6 +1073,12 @@ export function ReportsView({
     endDate,
     signerAccountId,
     selectedTeacherId,
+    showCover,
+    coverTitle,
+    coverTeacherLabel,
+    coverSemesterStyle,
+    coverExtraLines,
+    coverLayout,
     showKop,
     showTtdKepsek,
     showTtdGuru,
@@ -957,6 +1128,12 @@ export function ReportsView({
       endDate,
       signerAccountId: signerAccountId === '__AUTO__' ? '' : signerAccountId,
       selectedTeacherId,
+      showCover,
+      coverTitle,
+      coverTeacherLabel,
+      coverSemesterStyle,
+      coverExtraLines,
+      coverLayout,
       showKop,
       showTtdKepsek,
       showTtdGuru,
@@ -968,10 +1145,13 @@ export function ReportsView({
     };
 
     if (!caps.isAdmin) {
-      saveUserPrintPreferences(session.email, nextPrintPrefs);
+      saveUserPrintPreferences(session.email, {
+        ...nextPrintPrefs,
+        signaturePosition: sigPos,
+      });
       onToast(
         'success',
-        'Pengaturan cetak pribadi Anda berhasil disimpan di perangkat ini (tanpa mengubah pengaturan global sekolah).'
+        'Pengaturan cetak & posisi TTD pribadi Anda berhasil disimpan di perangkat ini.'
       );
       return;
     }
@@ -979,6 +1159,7 @@ export function ReportsView({
     const safeLeftSize = Math.max(28, Math.min(150, kopLeftSize));
     const safeRightSize = Math.max(28, Math.min(150, kopRightSize));
     const safeLineSpacing = normalizeKopLineSpacing(kopLineSpacing);
+    const { signaturePosition: _omitLocalSig, ...cleanAdminPrefs } = nextPrintPrefs;
     onUpdateSettings((prev) => ({
       ...prev,
       kopSurat: {
@@ -988,7 +1169,7 @@ export function ReportsView({
         lineSpacing: safeLineSpacing,
       },
       signaturePosition: sigPos,
-      reportPrintPreferences: nextPrintPrefs,
+      reportPrintPreferences: cleanAdminPrefs,
     }));
     onToast('success', 'Pengaturan cetak laporan resmi berhasil disimpan permanen.');
   };
@@ -1028,6 +1209,14 @@ export function ReportsView({
         ? prefs.selectedTeacherId ?? ''
         : roleScope.matchedTeacher?.id || ''
     );
+    setShowCover(prefs.showCover ?? true);
+    setCoverTitle(
+      prefs.coverTitle ?? 'JURNAL PEMBELAJARAN\nPRESENSI DAFTAR NILAI\nSISWA'
+    );
+    setCoverTeacherLabel(prefs.coverTeacherLabel ?? '');
+    setCoverSemesterStyle(prefs.coverSemesterStyle ?? 'GASAL');
+    setCoverExtraLines(prefs.coverExtraLines ?? '');
+    setCoverLayout(normalizeCoverLayout(prefs.coverLayout));
     setShowKop(prefs.showKop);
     setShowTtdKepsek(prefs.showTtdKepsek);
     setShowTtdGuru(prefs.showTtdGuru);
@@ -1036,7 +1225,11 @@ export function ReportsView({
     setSheetOrientations({ ...(prefs.sheetOrientations || {}) });
     setPaperSize(prefs.paperSize);
     setFontFamily(prefs.fontFamily);
-    setSigPos(settings.signaturePosition);
+    setSigPos(
+      caps.isAdmin
+        ? settings.signaturePosition
+        : prefs.signaturePosition ?? settings.signaturePosition
+    );
     setKopLeftSize(Math.max(28, Math.min(150, settings.kopSurat.logoLeftSize ?? 72)));
     setKopRightSize(Math.max(28, Math.min(150, settings.kopSurat.logoRightSize ?? 72)));
     setKopLineSpacing(normalizeKopLineSpacing(settings.kopSurat.lineSpacing));
@@ -1128,23 +1321,70 @@ export function ReportsView({
     `;
   }, [orientation, effectivePaperSize]);
 
-  // Free drag handler inside signature zone (always active even from preset layout)
+  const measureLiveSigCoords = (el: HTMLElement) => {
+    const canvas = el.closest('[data-sig-canvas="true"]') as HTMLElement | null;
+    const canvasRect = canvas?.getBoundingClientRect() || sigCanvasRef.current?.getBoundingClientRect();
+    const canvasWidth = Math.max(canvasRect?.width || 800, 1);
+
+    if (sigPos.preset === 'bebas') {
+      return {
+        canvasWidth,
+        principalX: sigPos.principalX,
+        principalY: sigPos.principalY,
+        teacherX: sigPos.teacherX,
+        teacherY: sigPos.teacherY,
+        switched: false,
+      };
+    }
+
+    const fallback = getPresetCoords(sigPos.preset);
+    if (!canvas || !canvasRect) {
+      return { canvasWidth, ...fallback, switched: true };
+    }
+
+    const kBlock = canvas.querySelector('[data-sig-block="kepsek"]') as HTMLElement | null;
+    const gBlock = canvas.querySelector('[data-sig-block="guru"]') as HTMLElement | null;
+
+    const kX = kBlock
+      ? Math.max(0, Math.min(88, Math.round(((kBlock.getBoundingClientRect().left - canvasRect.left) / canvasWidth) * 100)))
+      : fallback.principalX;
+    const kY = kBlock
+      ? Math.max(0, Math.min(320, Math.round(kBlock.getBoundingClientRect().top - canvasRect.top)))
+      : fallback.principalY;
+    const gX = gBlock
+      ? Math.max(0, Math.min(88, Math.round(((gBlock.getBoundingClientRect().left - canvasRect.left) / canvasWidth) * 100)))
+      : fallback.teacherX;
+    const gY = gBlock
+      ? Math.max(0, Math.min(320, Math.round(gBlock.getBoundingClientRect().top - canvasRect.top)))
+      : fallback.teacherY;
+
+    return {
+      canvasWidth,
+      principalX: kX,
+      principalY: kY,
+      teacherX: gX,
+      teacherY: gY,
+      switched: true,
+    };
+  };
+
+  // Free drag handler inside signature zone (seamlessly transitions from preset layout without jump)
   const handleSigPointerDown = (
     target: 'kepsek' | 'guru',
     e: React.PointerEvent<HTMLDivElement>
   ) => {
-    const activeCoords =
-      sigPos.preset === 'bebas'
-        ? {
-            principalX: sigPos.principalX,
-            principalY: sigPos.principalY,
-            teacherX: sigPos.teacherX,
-            teacherY: sigPos.teacherY,
-          }
-        : getPresetCoords(sigPos.preset);
+    e.stopPropagation();
+    setSelectedMedia(target === 'kepsek' ? 'kepsek-block' : 'guru-block');
+    const coords = measureLiveSigCoords(e.currentTarget);
 
-    if (sigPos.preset !== 'bebas') {
-      updateSigPos({ preset: 'bebas', ...activeCoords });
+    if (coords.switched) {
+      updateSigPos({
+        preset: 'bebas',
+        principalX: coords.principalX,
+        principalY: coords.principalY,
+        teacherX: coords.teacherX,
+        teacherY: coords.teacherY,
+      });
     }
 
     setActiveInteraction({
@@ -1152,8 +1392,43 @@ export function ReportsView({
       target,
       startClientX: e.clientX,
       startClientY: e.clientY,
-      initX: target === 'kepsek' ? activeCoords.principalX : activeCoords.teacherX,
-      initY: target === 'kepsek' ? activeCoords.principalY : activeCoords.teacherY,
+      initX: target === 'kepsek' ? coords.principalX : coords.teacherX,
+      initY: target === 'kepsek' ? coords.principalY : coords.teacherY,
+      canvasWidth: coords.canvasWidth,
+    });
+  };
+
+  const startBlockWidthResize = (
+    target: 'kepsek' | 'guru',
+    dir: 'e' | 'w',
+    e: React.PointerEvent<HTMLElement>
+  ) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setSelectedMedia(target === 'kepsek' ? 'kepsek-block' : 'guru-block');
+    const coords = measureLiveSigCoords(e.currentTarget);
+    const curW = target === 'kepsek'
+      ? Math.max(150, Math.min(420, sigPos.principalBlockWidth ?? 220))
+      : Math.max(150, Math.min(420, sigPos.teacherBlockWidth ?? 220));
+    if (dir === 'w' && coords.switched) {
+      updateSigPos({
+        preset: 'bebas',
+        principalX: coords.principalX,
+        principalY: coords.principalY,
+        teacherX: coords.teacherX,
+        teacherY: coords.teacherY,
+      });
+    }
+    setActiveInteraction({
+      kind: 'resize-block-width',
+      target,
+      dir,
+      startClientX: e.clientX,
+      startClientY: e.clientY,
+      initWidth: curW,
+      initX: target === 'kepsek' ? coords.principalX : coords.teacherX,
+      canvasWidth: coords.canvasWidth,
+      alignCenter: sigPos.preset === 'tengah',
     });
   };
 
@@ -1166,7 +1441,8 @@ export function ReportsView({
       | 'resize-guru-sig'
       | 'resize-stamp',
     mediaKey: 'kepsek-sig' | 'guru-sig' | 'stamp',
-    e: React.PointerEvent<HTMLElement>
+    e: React.PointerEvent<HTMLElement>,
+    dir: ResizeHandleDir = 'se'
   ) => {
     e.preventDefault();
     e.stopPropagation();
@@ -1197,28 +1473,139 @@ export function ReportsView({
         initY: sigPos.stampOffsetY ?? 0,
       });
     } else if (kind === 'resize-kepsek-sig') {
+      const boxRect = e.currentTarget.closest('[data-sig-media-item="true"]')?.getBoundingClientRect();
+      const curH = sigPos.principalSignatureSize ?? sigPos.signatureSize ?? 60;
+      const explicitW = sigPos.principalSignatureWidth;
       setActiveInteraction({
         kind,
+        dir,
         startClientX: e.clientX,
         startClientY: e.clientY,
-        initSize: sigPos.principalSignatureSize ?? sigPos.signatureSize ?? 60,
+        initHeight: curH,
+        initWidth: explicitW && explicitW > 0 ? explicitW : Math.max(20, Math.round(boxRect?.width || curH * 1.6)),
+        hasExplicitWidth: Boolean(explicitW && explicitW > 0),
+        initOffsetX: sigPos.principalSigOffsetX ?? 0,
+        initOffsetY: sigPos.principalSigOffsetY ?? 0,
+        alignCenter: sigPos.preset === 'tengah',
       });
     } else if (kind === 'resize-guru-sig') {
+      const boxRect = e.currentTarget.closest('[data-sig-media-item="true"]')?.getBoundingClientRect();
+      const curH = sigPos.teacherSignatureSize ?? sigPos.signatureSize ?? 60;
+      const explicitW = sigPos.teacherSignatureWidth;
       setActiveInteraction({
         kind,
+        dir,
         startClientX: e.clientX,
         startClientY: e.clientY,
-        initSize: sigPos.teacherSignatureSize ?? sigPos.signatureSize ?? 60,
+        initHeight: curH,
+        initWidth: explicitW && explicitW > 0 ? explicitW : Math.max(20, Math.round(boxRect?.width || curH * 1.6)),
+        hasExplicitWidth: Boolean(explicitW && explicitW > 0),
+        initOffsetX: sigPos.teacherSigOffsetX ?? 0,
+        initOffsetY: sigPos.teacherSigOffsetY ?? 0,
+        alignCenter: sigPos.preset === 'tengah',
       });
     } else {
+      const curH = sigPos.stampSize ?? 70;
+      const explicitW = sigPos.stampWidth;
       setActiveInteraction({
         kind: 'resize-stamp',
+        dir,
         startClientX: e.clientX,
         startClientY: e.clientY,
-        initSize: sigPos.stampSize ?? 70,
+        initHeight: curH,
+        initWidth: explicitW && explicitW > 0 ? explicitW : curH,
+        hasExplicitWidth: Boolean(explicitW && explicitW > 0 && explicitW !== curH),
+        initOffsetX: sigPos.stampOffsetX ?? 0,
+        initOffsetY: sigPos.stampOffsetY ?? 0,
+        alignCenter: sigPos.preset === 'tengah',
       });
     }
   };
+
+  const COVER_ELEMENT_LABELS: Record<CoverElementId, { label: string; resizableWidth: boolean }> = {
+    header: { label: 'Logo & Nama Sekolah', resizableWidth: true },
+    title: { label: 'Judul Utama Cover', resizableWidth: true },
+    period: { label: 'Semester & Tahun Ajaran', resizableWidth: true },
+    teacher: { label: 'Nama Pengajar', resizableWidth: true },
+    assignments: { label: 'Daftar Mapel & Kelas', resizableWidth: true },
+    footer: { label: 'Identitas & Alamat Bawah', resizableWidth: true },
+    wave: { label: 'Ornamen Gelombang Ungu', resizableWidth: false },
+    lines: { label: 'Ornamen Garis Geometris', resizableWidth: false },
+  };
+
+  const updateCoverBlock = (elementId: CoverElementId, patch: Partial<CoverBlockTransform>) => {
+    setCoverLayout((prev) => {
+      const cur = prev[elementId];
+      const next: CoverBlockTransform = {
+        x: Math.max(0, Math.min(92, Math.round((patch.x ?? cur.x) * 10) / 10)),
+        y: Math.max(0, Math.min(94, Math.round((patch.y ?? cur.y) * 10) / 10)),
+        scale: Math.max(0.45, Math.min(2.4, Math.round((patch.scale ?? cur.scale) * 100) / 100)),
+      };
+      if (typeof cur.widthPct === 'number' || typeof patch.widthPct === 'number') {
+        next.widthPct = Math.max(
+          20,
+          Math.min(96, Math.round((patch.widthPct ?? cur.widthPct ?? 75) * 10) / 10)
+        );
+      }
+      return {
+        ...prev,
+        [elementId]: next,
+      };
+    });
+  };
+
+  const resetCoverLayout = () => {
+    setCoverLayout(normalizeCoverLayout());
+    onToast('info', 'Tata letak dan ukuran elemen halaman cover dikembalikan ke posisi awal.');
+  };
+
+  const startCoverInteraction = (
+    kind: 'move-cover' | 'resize-cover-scale' | 'resize-cover-width',
+    elementId: CoverElementId,
+    e: React.PointerEvent<HTMLElement>
+  ) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setSelectedCoverBlock(elementId);
+    const cur = coverLayout[elementId];
+    if (kind === 'move-cover') {
+      setActiveInteraction({
+        kind,
+        elementId,
+        startClientX: e.clientX,
+        startClientY: e.clientY,
+        initX: cur.x,
+        initY: cur.y,
+      });
+    } else if (kind === 'resize-cover-scale') {
+      setActiveInteraction({
+        kind,
+        elementId,
+        startClientX: e.clientX,
+        startClientY: e.clientY,
+        initScale: cur.scale,
+      });
+    } else {
+      setActiveInteraction({
+        kind,
+        elementId,
+        startClientX: e.clientX,
+        startClientY: e.clientY,
+        initWidthPct: cur.widthPct ?? 75,
+      });
+    }
+  };
+
+  useEffect(() => {
+    const handleEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setSelectedMedia(null);
+        setSelectedCoverBlock(null);
+      }
+    };
+    window.addEventListener('keydown', handleEsc);
+    return () => window.removeEventListener('keydown', handleEsc);
+  }, []);
 
   useEffect(() => {
     if (!activeInteraction) return;
@@ -1228,48 +1615,203 @@ export function ReportsView({
       const dy = e.clientY - activeInteraction.startClientY;
 
       if (activeInteraction.kind === 'block') {
-        const canvasWidth = sigCanvasRef.current?.getBoundingClientRect().width || 800;
-        const dxPct = (dx / Math.max(canvasWidth, 1)) * 100;
-        const nextX = Math.max(0, Math.min(82, Math.round(activeInteraction.initX + dxPct)));
-        const nextY = Math.max(0, Math.min(240, Math.round(activeInteraction.initY + dy)));
+        const dxPct = (dx / Math.max(activeInteraction.canvasWidth, 1)) * 100;
+        const nextX = Math.max(0, Math.min(88, Math.round(activeInteraction.initX + dxPct)));
+        const nextY = Math.max(0, Math.min(320, Math.round(activeInteraction.initY + dy)));
         if (activeInteraction.target === 'kepsek') {
           updateSigPos({ preset: 'bebas', principalX: nextX, principalY: nextY });
         } else {
           updateSigPos({ preset: 'bebas', teacherX: nextX, teacherY: nextY });
         }
+      } else if (activeInteraction.kind === 'resize-block-width') {
+        const sx = activeInteraction.dir === 'e' ? 1 : -1;
+        const nextWidth = Math.max(
+          150,
+          Math.min(420, Math.round(activeInteraction.initWidth + sx * dx))
+        );
+        const deltaW = nextWidth - activeInteraction.initWidth;
+        if (activeInteraction.target === 'kepsek') {
+          if (activeInteraction.dir === 'w') {
+            const dxPct = (-deltaW / Math.max(activeInteraction.canvasWidth, 1)) * 100;
+            updateSigPos({
+              preset: 'bebas',
+              principalBlockWidth: nextWidth,
+              principalX: Math.max(0, Math.min(88, Math.round(activeInteraction.initX + dxPct))),
+            });
+          } else {
+            updateSigPos({ principalBlockWidth: nextWidth });
+          }
+        } else {
+          if (activeInteraction.dir === 'w') {
+            const dxPct = (-deltaW / Math.max(activeInteraction.canvasWidth, 1)) * 100;
+            updateSigPos({
+              preset: 'bebas',
+              teacherBlockWidth: nextWidth,
+              teacherX: Math.max(0, Math.min(88, Math.round(activeInteraction.initX + dxPct))),
+            });
+          } else {
+            updateSigPos({ teacherBlockWidth: nextWidth });
+          }
+        }
       } else if (activeInteraction.kind === 'move-kepsek-sig') {
         updateSigPos({
-          principalSigOffsetX: Math.max(-450, Math.min(450, Math.round(activeInteraction.initX + dx))),
-          principalSigOffsetY: Math.max(-160, Math.min(200, Math.round(activeInteraction.initY + dy))),
+          principalSigOffsetX: Math.max(-600, Math.min(600, Math.round(activeInteraction.initX + dx))),
+          principalSigOffsetY: Math.max(-240, Math.min(240, Math.round(activeInteraction.initY + dy))),
         });
       } else if (activeInteraction.kind === 'move-guru-sig') {
         updateSigPos({
-          teacherSigOffsetX: Math.max(-450, Math.min(450, Math.round(activeInteraction.initX + dx))),
-          teacherSigOffsetY: Math.max(-160, Math.min(200, Math.round(activeInteraction.initY + dy))),
+          teacherSigOffsetX: Math.max(-600, Math.min(600, Math.round(activeInteraction.initX + dx))),
+          teacherSigOffsetY: Math.max(-240, Math.min(240, Math.round(activeInteraction.initY + dy))),
         });
       } else if (activeInteraction.kind === 'move-stamp') {
         updateSigPos({
-          stampOffsetX: Math.max(-550, Math.min(550, Math.round(activeInteraction.initX + dx))),
-          stampOffsetY: Math.max(-200, Math.min(200, Math.round(activeInteraction.initY + dy))),
+          stampOffsetX: Math.max(-600, Math.min(600, Math.round(activeInteraction.initX + dx))),
+          stampOffsetY: Math.max(-240, Math.min(240, Math.round(activeInteraction.initY + dy))),
         });
-      } else if (activeInteraction.kind === 'resize-kepsek-sig') {
-        const nextSize = Math.max(
-          16,
-          Math.min(260, Math.round(activeInteraction.initSize + dx * 0.45 + dy * 0.85))
-        );
-        updateSigPos({ principalSignatureSize: nextSize });
-      } else if (activeInteraction.kind === 'resize-guru-sig') {
-        const nextSize = Math.max(
-          16,
-          Math.min(260, Math.round(activeInteraction.initSize + dx * 0.45 + dy * 0.85))
-        );
-        updateSigPos({ teacherSignatureSize: nextSize });
+      } else if (
+        activeInteraction.kind === 'resize-kepsek-sig' ||
+        activeInteraction.kind === 'resize-guru-sig'
+      ) {
+        const {
+          dir,
+          initHeight,
+          initWidth,
+          hasExplicitWidth,
+          initOffsetX,
+          initOffsetY,
+          alignCenter,
+        } = activeInteraction;
+        const isKepsek = activeInteraction.kind === 'resize-kepsek-sig';
+        const isCorner = dir === 'nw' || dir === 'ne' || dir === 'sw' || dir === 'se';
+        let nextH = initHeight;
+        let nextW = initWidth;
+        let explicitWidth: number | undefined = hasExplicitWidth ? initWidth : undefined;
+        let nextOffX = initOffsetX;
+        let nextOffY = initOffsetY;
+
+        if (isCorner) {
+          const sx = dir.includes('e') ? 1 : -1;
+          const sy = dir.includes('s') ? 1 : -1;
+          const ratioDelta =
+            ((sx * dx) / Math.max(initWidth, 20) + (sy * dy) / Math.max(initHeight, 16)) / 2;
+          const minScale = Math.max(16 / initHeight, 20 / initWidth);
+          const maxScale = Math.min(320 / initHeight, 480 / initWidth);
+          const clampedScale = Math.max(minScale, Math.min(maxScale, 1 + ratioDelta));
+          nextH = Math.max(16, Math.min(320, Math.round(initHeight * clampedScale)));
+          nextW = Math.max(20, Math.min(480, Math.round(initWidth * clampedScale)));
+          explicitWidth = hasExplicitWidth ? nextW : undefined;
+
+          const deltaW = nextW - initWidth;
+          const deltaH = nextH - initHeight;
+          if (alignCenter) {
+            nextOffX = Math.round(initOffsetX + (sx > 0 ? deltaW / 2 : -deltaW / 2));
+          } else if (sx < 0) {
+            nextOffX = Math.round(initOffsetX - deltaW);
+          }
+          nextOffY = Math.round(initOffsetY + (sy > 0 ? deltaH / 2 : -deltaH / 2));
+        } else if (dir === 'e' || dir === 'w') {
+          const sx = dir === 'e' ? 1 : -1;
+          nextW = Math.max(20, Math.min(480, Math.round(initWidth + sx * dx)));
+          explicitWidth = nextW;
+          const deltaW = nextW - initWidth;
+          if (alignCenter) {
+            nextOffX = Math.round(initOffsetX + (sx > 0 ? deltaW / 2 : -deltaW / 2));
+          } else if (sx < 0) {
+            nextOffX = Math.round(initOffsetX - deltaW);
+          }
+        } else {
+          const sy = dir === 's' ? 1 : -1;
+          nextH = Math.max(16, Math.min(320, Math.round(initHeight + sy * dy)));
+          explicitWidth = initWidth;
+          const deltaH = nextH - initHeight;
+          nextOffY = Math.round(initOffsetY + (sy > 0 ? deltaH / 2 : -deltaH / 2));
+        }
+
+        const clampedOffX = Math.max(-600, Math.min(600, nextOffX));
+        const clampedOffY = Math.max(-240, Math.min(240, nextOffY));
+        if (isKepsek) {
+          updateSigPos({
+            principalSignatureSize: nextH,
+            principalSignatureWidth: explicitWidth,
+            principalSigOffsetX: clampedOffX,
+            principalSigOffsetY: clampedOffY,
+          });
+        } else {
+          updateSigPos({
+            teacherSignatureSize: nextH,
+            teacherSignatureWidth: explicitWidth,
+            teacherSigOffsetX: clampedOffX,
+            teacherSigOffsetY: clampedOffY,
+          });
+        }
       } else if (activeInteraction.kind === 'resize-stamp') {
-        const nextSize = Math.max(
-          20,
-          Math.min(260, Math.round(activeInteraction.initSize + (dx + dy) * 0.65))
-        );
-        updateSigPos({ stampSize: nextSize });
+        const { dir, initHeight, initWidth, hasExplicitWidth, initOffsetX, initOffsetY } =
+          activeInteraction;
+        const isCorner = dir === 'nw' || dir === 'ne' || dir === 'sw' || dir === 'se';
+        let nextH = initHeight;
+        let nextW = initWidth;
+        let explicitStampWidth: number | undefined = hasExplicitWidth ? initWidth : undefined;
+        let nextOffX = initOffsetX;
+        let nextOffY = initOffsetY;
+
+        if (isCorner) {
+          const sx = dir.includes('e') ? 1 : -1;
+          const sy = dir.includes('s') ? 1 : -1;
+          const ratioDelta =
+            ((sx * dx) / Math.max(initWidth, 20) + (sy * dy) / Math.max(initHeight, 20)) / 2;
+          const minScale = Math.max(20 / initHeight, 20 / initWidth);
+          const maxScale = Math.min(320 / initHeight, 360 / initWidth);
+          const clampedScale = Math.max(minScale, Math.min(maxScale, 1 + ratioDelta));
+          nextH = Math.max(20, Math.min(320, Math.round(initHeight * clampedScale)));
+          nextW = Math.max(20, Math.min(360, Math.round(initWidth * clampedScale)));
+          explicitStampWidth = hasExplicitWidth || nextW !== nextH ? nextW : undefined;
+
+          const deltaW = nextW - initWidth;
+          const deltaH = nextH - initHeight;
+          nextOffX = Math.round(initOffsetX + (sx > 0 ? deltaW / 2 : -deltaW / 2));
+          nextOffY = Math.round(initOffsetY + (sy > 0 ? deltaH / 2 : -deltaH / 2));
+        } else if (dir === 'e' || dir === 'w') {
+          const sx = dir === 'e' ? 1 : -1;
+          nextW = Math.max(20, Math.min(360, Math.round(initWidth + sx * dx)));
+          explicitStampWidth = nextW !== nextH ? nextW : undefined;
+          const deltaW = nextW - initWidth;
+          nextOffX = Math.round(initOffsetX + (sx > 0 ? deltaW / 2 : -deltaW / 2));
+        } else {
+          const sy = dir === 's' ? 1 : -1;
+          nextH = Math.max(20, Math.min(320, Math.round(initHeight + sy * dy)));
+          explicitStampWidth = initWidth !== nextH ? initWidth : undefined;
+          const deltaH = nextH - initHeight;
+          nextOffY = Math.round(initOffsetY + (sy > 0 ? deltaH / 2 : -deltaH / 2));
+        }
+
+        updateSigPos({
+          stampSize: nextH,
+          stampWidth: explicitStampWidth,
+          stampOffsetX: Math.max(-600, Math.min(600, nextOffX)),
+          stampOffsetY: Math.max(-240, Math.min(240, nextOffY)),
+        });
+      } else if (activeInteraction.kind === 'move-cover') {
+        const rect = coverCanvasRef.current?.getBoundingClientRect();
+        const canvasW = Math.max(rect?.width || 700, 1);
+        const canvasH = Math.max(rect?.height || 950, 1);
+        const dxPct = (dx / canvasW) * 100;
+        const dyPct = (dy / canvasH) * 100;
+        updateCoverBlock(activeInteraction.elementId, {
+          x: activeInteraction.initX + dxPct,
+          y: activeInteraction.initY + dyPct,
+        });
+      } else if (activeInteraction.kind === 'resize-cover-scale') {
+        const deltaScale = (dx + dy) / 220;
+        updateCoverBlock(activeInteraction.elementId, {
+          scale: activeInteraction.initScale + deltaScale,
+        });
+      } else if (activeInteraction.kind === 'resize-cover-width') {
+        const rect = coverCanvasRef.current?.getBoundingClientRect();
+        const canvasW = Math.max(rect?.width || 700, 1);
+        const dxPct = (dx / canvasW) * 100;
+        updateCoverBlock(activeInteraction.elementId, {
+          widthPct: activeInteraction.initWidthPct + dxPct,
+        });
       }
     };
 
@@ -1359,7 +1901,7 @@ export function ReportsView({
   };
 
   const getAutoSubjectsForClass = (cls: string): string[] => {
-    const fromTeachers = getSubjectsAssignedToClassFromTeachers(teachers, cls, activeTeacher);
+    const fromTeachers = getSubjectsAssignedToClassFromTeachers(teachers, cls, filterTeacher);
     if (fromTeachers.length > 0) return fromTeachers;
 
     const fromSchedules = Array.from(
@@ -1370,8 +1912,8 @@ export function ReportsView({
               sc.academicYear === reportAcademicYear &&
               sc.semester === reportSemester &&
               sc.className.trim().toLowerCase() === cls.trim().toLowerCase() &&
-              (!activeTeacher ||
-                sc.teacherName.trim().toLowerCase() === activeTeacher.name.trim().toLowerCase()) &&
+              (!filterTeacher ||
+                sc.teacherName.trim().toLowerCase() === filterTeacher.name.trim().toLowerCase()) &&
               !isNonTeachingSubjectLabel(sc.subject)
           )
           .map((sc) => sc.subject.trim())
@@ -1380,8 +1922,8 @@ export function ReportsView({
     );
     if (fromSchedules.length > 0) return fromSchedules;
 
-    if (activeTeacher) {
-      const tSubjs = getTeacherSubjects(activeTeacher).filter(
+    if (filterTeacher) {
+      const tSubjs = getTeacherSubjects(filterTeacher).filter(
         (s) => !isNonTeachingSubjectLabel(s)
       );
       if (tSubjs.length > 0) return tSubjs;
@@ -1395,6 +1937,7 @@ export function ReportsView({
     const subjSet = new Set(selectedSubjects);
     return journals
       .filter((j) => {
+        if (isPlannedJournal(j)) return false;
         if (j.academicYear !== reportAcademicYear || j.semester !== reportSemester) {
           return false;
         }
@@ -1410,8 +1953,8 @@ export function ReportsView({
         } else if (!subjSet.has(j.subject)) {
           return false;
         }
-        if (activeTeacher) {
-          const assignedClasses = getTeacherClassesForSubject(activeTeacher, j.subject);
+        if (filterTeacher) {
+          const assignedClasses = getTeacherClassesForSubject(filterTeacher, j.subject);
           if (assignedClasses.length > 0 && !assignedClasses.includes(j.className)) {
             return false;
           }
@@ -1432,7 +1975,7 @@ export function ReportsView({
     autoSubjectFromTeachers,
     teachers,
     schedules,
-    activeTeacher,
+    filterTeacher,
     startDate,
     endDate,
   ]);
@@ -1445,9 +1988,9 @@ export function ReportsView({
     if (autoSubjectFromTeachers) {
       return getAutoSubjectsForClass(cls);
     }
-    if (!activeTeacher) return activeGradeSubjects;
+    if (!filterTeacher) return activeGradeSubjects;
     return activeGradeSubjects.filter((subj) => {
-      const assignedClasses = getTeacherClassesForSubject(activeTeacher, subj);
+      const assignedClasses = getTeacherClassesForSubject(filterTeacher, subj);
       return assignedClasses.length === 0 || assignedClasses.includes(cls);
     });
   };
@@ -1492,7 +2035,124 @@ export function ReportsView({
     return { classStudents, classJournals };
   };
 
+  const getDailyGradeBlockForClassAndSubject = (cls: string, subj: string) => {
+    const subjLower = subj.trim().toLowerCase();
+    const dailyEntries = grades.filter((g) => {
+      if (
+        g.academicYear !== reportAcademicYear ||
+        g.semester !== reportSemester ||
+        g.className !== cls ||
+        g.subject.trim().toLowerCase() !== subjLower
+      ) {
+        return false;
+      }
+      const parsed = parseDailyGradeExamType(g.examType);
+      if (!parsed) return false;
+      if (startDate && parsed.date < startDate) return false;
+      if (endDate && parsed.date > endDate) return false;
+      return g.score !== null;
+    });
+
+    const sessionMap = new Map<
+      string,
+      { examType: string; date: string; label: string; columnLabel: string }
+    >();
+    dailyEntries.forEach((g) => {
+      if (sessionMap.has(g.examType)) return;
+      const parsed = parseDailyGradeExamType(g.examType);
+      if (!parsed) return;
+      const shortDate = formatShortDateId(parsed.date);
+      sessionMap.set(g.examType, {
+        examType: g.examType,
+        date: parsed.date,
+        label: parsed.label,
+        columnLabel: parsed.label ? `${shortDate} (${parsed.label})` : shortDate,
+      });
+    });
+
+    const sessions = Array.from(sessionMap.values()).sort(
+      (a, b) => a.date.localeCompare(b.date) || a.label.localeCompare(b.label)
+    );
+
+    const historicalIds = new Set(dailyEntries.map((g) => g.studentId));
+    const memberIds = new Set(
+      getStudentsForClass(students, cls, settings.specialClassMemberships).map((s) => s.id)
+    );
+    const classStudents = students
+      .filter((s) => memberIds.has(s.id) || historicalIds.has(s.id))
+      .sort(compareStudentsByClassAndAbsent);
+
+    const scoreLookup = new Map<string, number>();
+    dailyEntries.forEach((g) => {
+      if (g.score !== null) {
+        scoreLookup.set(`${g.studentId}__${g.examType}`, g.score);
+      }
+    });
+
+    const rows = classStudents.map((st, idx) => {
+      const scores: Record<string, number | null> = {};
+      const nums: number[] = [];
+      sessions.forEach((sess) => {
+        const val = scoreLookup.get(`${st.id}__${sess.examType}`) ?? null;
+        scores[sess.examType] = val;
+        if (val !== null) nums.push(val);
+      });
+      const avg = nums.length > 0 ? nums.reduce((a, b) => a + b, 0) / nums.length : null;
+      return {
+        studentId: st.id,
+        no: idx + 1,
+        nis: st.nis,
+        nisn: st.nisn || '-',
+        name: st.name,
+        scores,
+        filledCount: nums.length,
+        avg,
+        status: avg === null ? '-' : avg >= 75 ? 'Tuntas' : 'Remedial',
+      };
+    });
+
+    return { classStudents, sessions, rows };
+  };
+
+  const getResolvedExamTypesForClassAndSubject = (cls: string, subj: string): string[] => {
+    const assignedTeachers = findTeachersForClassAndSubject(teachers, cls, subj);
+    const preferredOwners = [
+      ...(filterTeacher?.email ? [filterTeacher.email] : []),
+      ...assignedTeachers.map((t) => t.email).filter(Boolean),
+    ];
+    return resolveGradeMatrixColumns({
+      gradeMatrices,
+      grades,
+      settings,
+      academicYear: reportAcademicYear,
+      semester: reportSemester,
+      className: cls,
+      subject: subj,
+      viewerEmail:
+        filterTeacher?.email ||
+        (!caps.isAdmin && !caps.isPrincipal ? session.email : ''),
+      preferredOwnerEmails: preferredOwners,
+    }).examTypes;
+  };
+
   const getGradeBlockForClassAndSubject = (cls: string, subj: string) => {
+    const subjLower = subj.trim().toLowerCase();
+    const { sessions: dailySessions, rows: dailyRows } = getDailyGradeBlockForClassAndSubject(
+      cls,
+      subj
+    );
+    const dailyAvgByStudent = new Map<string, number>();
+    dailyRows.forEach((r) => {
+      if (r.avg !== null) {
+        dailyAvgByStudent.set(r.studentId, Number(r.avg.toFixed(1)));
+      }
+    });
+    const resolvedExamTypes = getResolvedExamTypesForClassAndSubject(cls, subj);
+    const hasDailyGrades = dailySessions.length > 0 && dailyAvgByStudent.size > 0;
+    const examColumns = hasDailyGrades
+      ? ['Nilai Harian', ...resolvedExamTypes]
+      : [...resolvedExamTypes];
+
     const historicalIds = new Set(
       grades
         .filter(
@@ -1500,7 +2160,7 @@ export function ReportsView({
             g.academicYear === reportAcademicYear &&
             g.semester === reportSemester &&
             g.className === cls &&
-            g.subject === subj
+            g.subject.trim().toLowerCase() === subjLower
         )
         .map((g) => g.studentId)
     );
@@ -1513,7 +2173,12 @@ export function ReportsView({
     const rows = classStudents.map((st, idx) => {
       const scores: Record<string, number | null> = {};
       const nums: number[] = [];
-      settings.masterExamTypes.forEach((ex) => {
+      if (hasDailyGrades) {
+        const dailyVal = dailyAvgByStudent.get(st.id) ?? null;
+        scores['Nilai Harian'] = dailyVal;
+        if (dailyVal !== null) nums.push(dailyVal);
+      }
+      resolvedExamTypes.forEach((ex) => {
         const found = findPeriodGrade(cls, subj, ex, st.id);
         const val = found ? found.score : null;
         scores[ex] = val;
@@ -1531,7 +2196,7 @@ export function ReportsView({
         status: avg === null ? '-' : avg >= 75 ? 'Tuntas' : 'Remedial',
       };
     });
-    return { classStudents, rows };
+    return { classStudents, examColumns, rows };
   };
 
   // 3. Monthly Attendance Aggregator
@@ -1660,7 +2325,7 @@ export function ReportsView({
 
   // 6. Ketuntasan & Remedial (< KKM 75)
   const getRemedialDataForClassAndSubject = (cls: string, subj: string) => {
-    const { rows } = getGradeBlockForClassAndSubject(cls, subj);
+    const { rows, examColumns } = getGradeBlockForClassAndSubject(cls, subj);
     const assessed = rows.filter((r) => r.avg !== null);
     const tuntasCount = assessed.filter((r) => (r.avg ?? 0) >= 75).length;
     const remedialList = assessed
@@ -1669,7 +2334,7 @@ export function ReportsView({
         const vals = Object.values(r.scores).filter((v): v is number => v !== null);
         const minScore = vals.length > 0 ? Math.min(...vals) : 0;
         const maxScore = vals.length > 0 ? Math.max(...vals) : 0;
-        const belowItems = settings.masterExamTypes
+        const belowItems = examColumns
           .filter((ex) => r.scores[ex] !== null && (r.scores[ex] as number) < 75)
           .map((ex) => `${ex} (${r.scores[ex]})`)
           .join(', ');
@@ -1727,18 +2392,27 @@ export function ReportsView({
     const candidateSubjects = Array.from(
       new Set([
         ...classAutoSubjects,
-        ...(!activeTeacher ? settings.masterSubjects : []),
+        ...(!filterTeacher ? settings.masterSubjects : []),
       ])
     );
     const subjectsWithData = candidateSubjects.filter((subj) =>
-      grades.some(
-        (g) =>
-          g.academicYear === reportAcademicYear &&
-          g.semester === reportSemester &&
-          g.className === cls &&
-          g.subject === subj &&
-          g.score !== null
-      )
+      grades.some((g) => {
+        if (
+          g.academicYear !== reportAcademicYear ||
+          g.semester !== reportSemester ||
+          g.className !== cls ||
+          g.subject !== subj ||
+          g.score === null
+        ) {
+          return false;
+        }
+        const parsedDaily = parseDailyGradeExamType(g.examType);
+        if (parsedDaily) {
+          if (startDate && parsedDaily.date < startDate) return false;
+          if (endDate && parsedDaily.date > endDate) return false;
+        }
+        return true;
+      })
     );
     const subjects =
       subjectsWithData.length > 0
@@ -1752,7 +2426,31 @@ export function ReportsView({
       const validSubjAvgs: number[] = [];
       subjects.forEach((subj) => {
         const nums: number[] = [];
-        settings.masterExamTypes.forEach((ex) => {
+        const dailyScores = grades
+          .filter((g) => {
+            if (
+              g.academicYear !== reportAcademicYear ||
+              g.semester !== reportSemester ||
+              g.className !== cls ||
+              g.subject !== subj ||
+              g.studentId !== st.id ||
+              g.score === null
+            ) {
+              return false;
+            }
+            const parsedDaily = parseDailyGradeExamType(g.examType);
+            if (!parsedDaily) return false;
+            if (startDate && parsedDaily.date < startDate) return false;
+            if (endDate && parsedDaily.date > endDate) return false;
+            return true;
+          })
+          .map((g) => g.score as number);
+        if (dailyScores.length > 0) {
+          const dailyAvg = dailyScores.reduce((a, b) => a + b, 0) / dailyScores.length;
+          nums.push(Number(dailyAvg.toFixed(1)));
+        }
+        const resolvedExamTypes = getResolvedExamTypesForClassAndSubject(cls, subj);
+        resolvedExamTypes.forEach((ex) => {
           const found = findPeriodGrade(cls, subj, ex, st.id);
           if (found && found.score !== null) nums.push(found.score);
         });
@@ -1807,6 +2505,7 @@ export function ReportsView({
       (sc) => sc.academicYear === reportAcademicYear && sc.semester === reportSemester
     );
     const periodJournals = journals.filter((j) => {
+      if (isPlannedJournal(j)) return false;
       if (j.academicYear !== reportAcademicYear || j.semester !== reportSemester) return false;
       if (startDate && j.date < startDate) return false;
       if (endDate && j.date > endDate) return false;
@@ -2011,7 +2710,7 @@ export function ReportsView({
     orderedSelectedClasses,
     classOptions,
     teachers,
-    activeTeacher,
+    filterTeacher,
     schedules,
     reportAcademicYear,
     reportSemester,
@@ -2066,12 +2765,40 @@ export function ReportsView({
         }`
       : 'Seluruh Tanggal Pertemuan';
 
+  const reportEffectiveDays = useMemo(() => {
+    const fallbackRange = getDefaultSemesterDateRange(reportAcademicYear, reportSemester);
+    let effStart = startDate || fallbackRange.startDate;
+    let effEnd = endDate || fallbackRange.endDate;
+    if (startDate && !endDate && startDate > fallbackRange.endDate) {
+      const today = getTodayISO();
+      effEnd = today >= startDate ? today : startDate;
+    } else if (!startDate && endDate && endDate < fallbackRange.startDate) {
+      effStart = endDate;
+    }
+    return calculateEffectiveSchoolDays({
+      startDate: effStart,
+      endDate: effEnd,
+      events: db.academicEvents,
+      academicYear: reportAcademicYear,
+      semester: reportSemester,
+      effectiveDayMode: settings.effectiveDayMode || '5-hari',
+    });
+  }, [
+    startDate,
+    endDate,
+    db.academicEvents,
+    reportAcademicYear,
+    reportSemester,
+    settings.effectiveDayMode,
+  ]);
+
   const reportSheets = useMemo(() => {
     const classScopedTypes = new Set<ReportSectionId>([
       'journal',
       'attendance',
       'attendance_monthly',
       'attendance_monitoring',
+      'grades_daily',
       'grades',
       'grades_remedial',
       'grades_leger',
@@ -2139,13 +2866,13 @@ export function ReportsView({
       const classSubjectLabel =
         classSubjects.length === 0
           ? subjectLabel
-          : !activeTeacher &&
+          : !filterTeacher &&
             !autoSubjectFromTeachers &&
             classSubjects.length === subjectOptions.length &&
             subjectOptions.length > 0
           ? 'Semua Mata Pelajaran'
           : classSubjects.join(', ');
-      const teacherSuffix = activeTeacher ? ` · Guru: ${activeTeacher.name}` : '';
+      const teacherSuffix = filterTeacher ? ` · Guru: ${filterTeacher.name}` : '';
       orderedSelectedReportTypes.forEach((reportType) => {
         if (!classScopedTypes.has(reportType)) return;
         const opt = REPORT_TYPE_OPTIONS.find((o) => o.id === reportType);
@@ -2167,6 +2894,17 @@ export function ReportsView({
         let targetSubjects: string[] = [];
         if (journalBasedTypes.has(reportType)) {
           targetSubjects = getVisibleJournalSubjectsForClass(cls, classSubjects);
+        } else if (reportType === 'grades_daily') {
+          const withDailyGrades = classSubjects.filter((subj) => {
+            const { sessions, rows } = getDailyGradeBlockForClassAndSubject(cls, subj);
+            return sessions.length > 0 && rows.some((r) => r.avg !== null);
+          });
+          targetSubjects =
+            withDailyGrades.length > 0
+              ? withDailyGrades
+              : classSubjects.length === 1
+              ? [classSubjects[0]]
+              : [];
         } else if (reportType === 'grades') {
           const withGrades = classSubjects.filter((subj) => {
             const { rows } = getGradeBlockForClassAndSubject(cls, subj);
@@ -2251,24 +2989,75 @@ export function ReportsView({
     reportSemester,
     subjectLabel,
     dateRangeLabel,
-    activeTeacher,
+    filterTeacher,
     activeGradeSubjects,
     autoSubjectFromTeachers,
     teachers,
     schedules,
     filteredJournals,
     grades,
+    gradeMatrices,
     students,
     settings.specialClassMemberships,
     settings.masterExamTypes,
     subjectOptions.length,
   ]);
 
+  const coverData = useMemo(
+    () =>
+      buildCoverDocumentData({
+        db: scopedReportDb,
+        reportAcademicYear,
+        reportSemester,
+        activeTeacher,
+        activeSignerName: activeSigner.name,
+        activeRole:
+          canSelectAnyTeacherOrSigner || caps.isGuruMapel
+            ? activeTeacher
+              ? undefined
+              : caps.role
+            : caps.role,
+        selectedClasses: orderedSelectedClasses,
+        selectedSubjects: activeGradeSubjects,
+        teachers,
+        schedules,
+        journals: filteredJournals,
+        students,
+        coverTitle,
+        coverTeacherLabel,
+        coverSemesterStyle,
+        coverExtraLines,
+      }),
+    [
+      scopedReportDb,
+      reportAcademicYear,
+      reportSemester,
+      activeTeacher,
+      activeSigner.name,
+      caps.role,
+      orderedSelectedClasses,
+      activeGradeSubjects,
+      teachers,
+      schedules,
+      filteredJournals,
+      students,
+      coverTitle,
+      coverTeacherLabel,
+      coverSemesterStyle,
+      coverExtraLines,
+    ]
+  );
+
+  const coverOrient: PaperOrientation = sheetOrientations['__cover__'] || 'portrait';
+
   const customOrientationKeys = useMemo(
     () =>
-      Object.keys(sheetOrientations).filter(
-        (k) => sheetOrientations[k] && sheetOrientations[k] !== orientation
-      ),
+      Object.keys(sheetOrientations).filter((k) => {
+        const val = sheetOrientations[k];
+        if (!val) return false;
+        if (k === '__cover__') return val !== 'portrait';
+        return val !== orientation;
+      }),
     [sheetOrientations, orientation]
   );
 
@@ -2475,6 +3264,46 @@ export function ReportsView({
         );
       }
 
+      if (sheet.reportType === 'grades_daily' && cls) {
+        if (!subjFilter) {
+          appendUniqueSheet(
+            XLSX.utils.aoa_to_sheet([[`Belum ada nilai harian tercatat untuk kelas ${cls} pada mata pelajaran terpilih.`]]),
+            `${cls} Harian`
+          );
+        } else {
+          const { sessions, rows } = getDailyGradeBlockForClassAndSubject(cls, subjFilter);
+          if (sessions.length === 0) {
+            appendUniqueSheet(
+              XLSX.utils.aoa_to_sheet([[`Belum ada nilai harian tercatat untuk kelas ${cls} (${subjFilter}).`]]),
+              `${cls} Harian ${subjFilter}`
+            );
+          } else {
+            const header = [
+              'No',
+              'NIS',
+              'NISN',
+              'Nama Siswa',
+              ...sessions.map((s) => s.columnLabel),
+              'Rata-rata Harian',
+              'Status',
+            ];
+            const body = rows.map((r) => [
+              r.no,
+              r.nis,
+              r.nisn,
+              r.name,
+              ...sessions.map((s) => (r.scores[s.examType] !== null ? r.scores[s.examType] : '')),
+              r.avg !== null ? Number(r.avg.toFixed(1)) : '',
+              r.status,
+            ]);
+            appendUniqueSheet(
+              XLSX.utils.aoa_to_sheet([header, ...body]),
+              `${cls} Harian ${subjFilter}`
+            );
+          }
+        }
+      }
+
       if (sheet.reportType === 'grades' && cls) {
         if (!subjFilter) {
           appendUniqueSheet(
@@ -2482,13 +3311,13 @@ export function ReportsView({
             `${cls} Nilai`
           );
         } else {
-          const { rows } = getGradeBlockForClassAndSubject(cls, subjFilter);
+          const { rows, examColumns } = getGradeBlockForClassAndSubject(cls, subjFilter);
           const header = [
             'No',
             'NIS',
             'NISN',
             'Nama Siswa',
-            ...settings.masterExamTypes,
+            ...examColumns,
             'Rata-rata',
             'Status',
           ];
@@ -2497,7 +3326,7 @@ export function ReportsView({
             r.nis,
             r.nisn,
             r.name,
-            ...settings.masterExamTypes.map((ex) => (r.scores[ex] !== null ? r.scores[ex] : '')),
+            ...examColumns.map((ex) => (r.scores[ex] !== null ? r.scores[ex] : '')),
             r.avg !== null ? Number(r.avg.toFixed(1)) : '',
             r.status,
           ]);
@@ -2578,7 +3407,7 @@ export function ReportsView({
           st.gender,
           st.className !== cls ? `${cls} (Asal: ${st.className})` : st.className,
           st.absentNo || '-',
-          `${st.birthPlace || '-'}, ${st.birthDate || '-'}`,
+          formatBirthPlaceDate(st.birthPlace, st.birthDate),
           st.phone || '-',
           st.homeroomTeacher || '-',
           st.counselorTeacher || '-',
@@ -2624,6 +3453,41 @@ export function ReportsView({
         appendUniqueSheet(XLSX.utils.aoa_to_sheet([header, ...body]), 'Ringkasan Grafis');
       }
     });
+
+    const hasAttendanceOrJournalSheet = orderedSelectedReportTypes.some((rt) =>
+      ['journal', 'attendance', 'attendance_monthly', 'teacher_activity'].includes(rt)
+    );
+    if (hasAttendanceOrJournalSheet) {
+      const effRows: (string | number)[][] = [
+        ['Ringkasan Hari Efektif Sekolah', `${reportAcademicYear} (${reportSemester})`],
+        ['Mode Hari Sekolah', settings.effectiveDayMode === '6-hari' ? '6 Hari (Senin–Sabtu)' : '5 Hari (Senin–Jumat)'],
+        ['Rentang Tanggal Perhitungan', `${formatShortDateId(reportEffectiveDays.startDate)} s.d. ${formatShortDateId(reportEffectiveDays.endDate)}`],
+        ['Total Hari Kalender', reportEffectiveDays.totalCalendarDays],
+        ['Hari Akhir Pekan', reportEffectiveDays.weekendDays],
+        ['Total Hari Kerja Sekolah', reportEffectiveDays.schoolWeekdays],
+        ['Libur Kalender Akademik (Pada Hari Kerja)', reportEffectiveDays.holidayWeekdayCount],
+        ['Hari Efektif KBM', reportEffectiveDays.effectiveDays],
+        ['Persentase Hari Efektif (%)', `${reportEffectiveDays.effectivePercent}%`],
+        ['Hari Agenda Ujian (PTS/PAS)', reportEffectiveDays.examDaysCount],
+        ['Hari Agenda Rapat Guru', reportEffectiveDays.meetingDaysCount],
+      ];
+      if (reportEffectiveDays.eventsInRange.length > 0) {
+        effRows.push([]);
+        effRows.push(['Daftar Agenda Kalender Dalam Periode']);
+        effRows.push(['Tanggal Mulai', 'Tanggal Selesai', 'Kategori', 'Judul', 'Libur KBM', 'Keterangan']);
+        reportEffectiveDays.eventsInRange.forEach((ev) => {
+          effRows.push([
+            formatShortDateId(ev.startDate),
+            formatShortDateId(ev.endDate || ev.startDate),
+            ACADEMIC_EVENT_CATEGORY_META[ev.category].label,
+            ev.title,
+            ev.isHoliday ? 'Ya' : 'Tidak',
+            ev.description || '-',
+          ]);
+        });
+      }
+      appendUniqueSheet(XLSX.utils.aoa_to_sheet(effRows), 'Hari Efektif');
+    }
 
     if (wb.SheetNames.length === 0) {
       const ws = XLSX.utils.aoa_to_sheet([['Tidak ada data untuk filter terpilih']]);
@@ -2689,8 +3553,11 @@ export function ReportsView({
     setIsGeneratingPdf(true);
     try {
       const paperCfg = PAPER_SIZE_CONFIG[effectivePaperSize];
-      const firstSheetOrient: PaperOrientation =
-        reportSheets.length > 0 ? getSheetOrientation(reportSheets[0].key) : orientation;
+      const firstSheetOrient: PaperOrientation = showCover
+        ? coverOrient
+        : reportSheets.length > 0
+        ? getSheetOrientation(reportSheets[0].key)
+        : orientation;
       const doc = new jsPDF({
         orientation: firstSheetOrient,
         unit: 'mm',
@@ -2707,8 +3574,12 @@ export function ReportsView({
 
       const [leftLogoInfo, rightLogoInfo, kepsekSigInfo, guruSigInfo, stampInfo] =
         await Promise.all([
-          showKop ? imageUrlToPngWithMeta(settings.kopSurat.logoLeft) : Promise.resolve(null),
-          showKop ? imageUrlToPngWithMeta(settings.kopSurat.logoRight) : Promise.resolve(null),
+          showKop || showCover
+            ? imageUrlToPngWithMeta(settings.kopSurat.logoLeft)
+            : Promise.resolve(null),
+          showKop || showCover
+            ? imageUrlToPngWithMeta(settings.kopSurat.logoRight)
+            : Promise.resolve(null),
           showTtdKepsek && showSignatureImage
             ? imageUrlToPngWithMeta(settings.principalSignatureImage)
             : Promise.resolve(null),
@@ -2740,14 +3611,27 @@ export function ReportsView({
       const PX_TO_MM = 0.264583;
       const kepsekSigPx = Math.max(
         16,
-        Math.min(260, sigPos.principalSignatureSize ?? sigPos.signatureSize ?? 60)
+        Math.min(320, sigPos.principalSignatureSize ?? sigPos.signatureSize ?? 60)
       );
+      const kepsekSigWidthPx =
+        sigPos.principalSignatureWidth && sigPos.principalSignatureWidth > 0
+          ? Math.max(20, Math.min(480, sigPos.principalSignatureWidth))
+          : undefined;
       const guruSigPx = Math.max(
         16,
-        Math.min(260, sigPos.teacherSignatureSize ?? sigPos.signatureSize ?? 60)
+        Math.min(320, sigPos.teacherSignatureSize ?? sigPos.signatureSize ?? 60)
       );
-      const stampPx = Math.max(20, Math.min(260, sigPos.stampSize ?? 70));
+      const guruSigWidthPx =
+        sigPos.teacherSignatureWidth && sigPos.teacherSignatureWidth > 0
+          ? Math.max(20, Math.min(480, sigPos.teacherSignatureWidth))
+          : undefined;
+      const stampPx = Math.max(20, Math.min(320, sigPos.stampSize ?? 70));
+      const stampWidthPx =
+        sigPos.stampWidth && sigPos.stampWidth > 0
+          ? Math.max(20, Math.min(360, sigPos.stampWidth))
+          : stampPx;
       const stampMm = Number((stampPx * PX_TO_MM).toFixed(2));
+      const stampWidthMm = Number((stampWidthPx * PX_TO_MM).toFixed(2));
       const kepsekSigOffsetX = sigPos.principalSigOffsetX ?? 0;
       const kepsekSigOffsetY = sigPos.principalSigOffsetY ?? 0;
       const guruSigOffsetX = sigPos.teacherSigOffsetX ?? 0;
@@ -2765,6 +3649,7 @@ export function ReportsView({
         sigInfo: PngImageInfo | null,
         withStamp: boolean,
         sigPx: number,
+        sigWidthPx: number | undefined,
         sigOffsetX: number,
         sigOffsetY: number
       ) => {
@@ -2776,7 +3661,10 @@ export function ReportsView({
         doc.text(topLabel, xMm, yMm);
         doc.text(roleTitle, xMm, yMm + 4.5);
         if (withStamp && stampInfo) {
-          const fittedStamp = fitContainDimensions(stampInfo.width, stampInfo.height, stampMm, stampMm);
+          const fittedStamp =
+            stampWidthPx !== stampPx
+              ? { width: stampWidthMm, height: stampMm }
+              : fitContainDimensions(stampInfo.width, stampInfo.height, stampWidthMm, stampMm);
           const stampCenterX = xMm + 4.8 + stampOffsetX * PX_TO_MM;
           const stampCenterY = yMm + 16 + stampOffsetY * PX_TO_MM;
           doc.addImage(
@@ -2789,7 +3677,10 @@ export function ReportsView({
           );
         }
         if (sigInfo) {
-          const fittedSig = fitContainDimensions(sigInfo.width, sigInfo.height, sigMaxW, sigBoxH);
+          const fittedSig =
+            sigWidthPx && sigWidthPx > 0
+              ? { width: Number((sigWidthPx * PX_TO_MM).toFixed(2)), height: sigBoxH }
+              : fitContainDimensions(sigInfo.width, sigInfo.height, sigMaxW, sigBoxH);
           doc.addImage(
             sigInfo.dataUrl,
             'PNG',
@@ -2808,9 +3699,19 @@ export function ReportsView({
         doc.text(`NIP. ${personNip || '-'}`, xMm, yMm + 30);
       };
 
+      if (showCover) {
+        await drawPdfCoverPage({
+          doc,
+          cover: coverData,
+          leftLogoInfo,
+          rightLogoInfo,
+          coverLayout,
+        });
+      }
+
       reportSheets.forEach((sheet, sheetIdx) => {
         const sheetOrient = getSheetOrientation(sheet.key);
-        if (sheetIdx > 0) {
+        if (showCover || sheetIdx > 0) {
           doc.addPage(paperCfg.jsPdfFormat, sheetOrient);
         }
         const pageWidth = doc.internal.pageSize.getWidth();
@@ -2881,7 +3782,27 @@ export function ReportsView({
         const cls = sheet.className;
         const subjFilter = sheet.subject;
 
+        const drawEffectiveDaysPdfNote = () => {
+          const effText =
+            `Ringkasan Hari Efektif (${formatShortDateId(reportEffectiveDays.startDate)} – ${formatShortDateId(reportEffectiveDays.endDate)}, ${settings.effectiveDayMode === '6-hari' ? '6 Hari' : '5 Hari'}): ` +
+            `Hari Kerja ${reportEffectiveDays.schoolWeekdays} hr | Libur ${reportEffectiveDays.holidayWeekdayCount} hr | ` +
+            `Efektif ${reportEffectiveDays.effectiveDays} hr (${reportEffectiveDays.effectivePercent}%)` +
+            (reportEffectiveDays.examDaysCount > 0 ? ` | Ujian ${reportEffectiveDays.examDaysCount} hr` : '') +
+            (reportEffectiveDays.meetingDaysCount > 0 ? ` | Rapat ${reportEffectiveDays.meetingDaysCount} hr` : '');
+          doc.setFont(pdfFont, 'normal');
+          doc.setFontSize(7.8);
+          doc.setTextColor(30, 41, 59);
+          const lines = doc.splitTextToSize(effText, usableWidth) as string[];
+          lines.forEach((line) => {
+            doc.text(line, marginX, cursorY);
+            cursorY += 3.8;
+          });
+          doc.setTextColor(0, 0, 0);
+          cursorY += 1.5;
+        };
+
         if (sheet.reportType === 'journal' && cls) {
+          drawEffectiveDaysPdfNote();
           const classJournals = getJournalsForClassAndSubject(cls, subjFilter);
           autoTable(doc, {
             startY: cursorY,
@@ -2961,6 +3882,9 @@ export function ReportsView({
             drawSectionTitle(
               `Leger Kehadiran Mendatar — Kelas ${cls}${subjFilter ? ` (${subjFilter})` : ''}${partSuffix}`
             );
+            if (chunkIdx === 0) {
+              drawEffectiveDaysPdfNote();
+            }
 
             const headRow: string[] = [
               'No',
@@ -3051,6 +3975,7 @@ export function ReportsView({
           drawSectionTitle(
             `Rekap Presensi Bulanan — Kelas ${cls}${subjFilter ? ` (${subjFilter})` : ''}`
           );
+          drawEffectiveDaysPdfNote();
           autoTable(doc, {
             startY: cursorY,
             margin: { left: marginX, right: marginX, top: 14, bottom: 14 },
@@ -3156,6 +4081,68 @@ export function ReportsView({
             (doc as unknown as { lastAutoTable: { finalY: number } }).lastAutoTable.finalY + 8;
         }
 
+        if (sheet.reportType === 'grades_daily' && cls) {
+          if (!subjFilter) {
+            doc.setFont(pdfFont, 'normal');
+            doc.setFontSize(9);
+            doc.text(
+              `Belum ada nilai harian tercatat untuk kelas ${cls} pada mata pelajaran terpilih.`,
+              marginX,
+              cursorY + 4
+            );
+            cursorY += 12;
+          } else {
+            const { sessions, rows } = getDailyGradeBlockForClassAndSubject(cls, subjFilter);
+            drawSectionTitle(`Rekap Nilai Harian — Kelas ${cls} (${subjFilter})`);
+            if (sessions.length === 0) {
+              doc.setFont(pdfFont, 'normal');
+              doc.setFontSize(9);
+              doc.text(
+                `Belum ada sesi nilai harian tercatat untuk kelas ${cls} (${subjFilter}).`,
+                marginX,
+                cursorY + 4
+              );
+              cursorY += 12;
+            } else {
+              autoTable(doc, {
+                startY: cursorY,
+                margin: { left: marginX, right: marginX, top: 14, bottom: 14 },
+                horizontalPageBreak: 6 + sessions.length > 10,
+                horizontalPageBreakRepeat: 6 + sessions.length > 10 ? [0, 1, 2, 3] : undefined,
+                styles: commonTableStyles,
+                headStyles: commonHeadStyles,
+                head: [
+                  [
+                    'No',
+                    'NIS',
+                    'NISN',
+                    'Nama Siswa',
+                    ...sessions.map((s) => s.columnLabel),
+                    'Rata-rata',
+                    'Status',
+                  ],
+                ],
+                body:
+                  rows.length === 0
+                    ? [['-', '-', '-', `Belum ada siswa di kelas ${cls}`]]
+                    : rows.map((r) => [
+                        r.no,
+                        r.nis,
+                        r.nisn,
+                        r.name,
+                        ...sessions.map((s) =>
+                          r.scores[s.examType] !== null ? String(r.scores[s.examType]) : '-'
+                        ),
+                        r.avg !== null ? r.avg.toFixed(1) : '-',
+                        r.status,
+                      ]),
+              });
+              cursorY =
+                (doc as unknown as { lastAutoTable: { finalY: number } }).lastAutoTable.finalY + 8;
+            }
+          }
+        }
+
         if (sheet.reportType === 'grades' && cls) {
           if (!subjFilter) {
             doc.setFont(pdfFont, 'normal');
@@ -3167,16 +4154,16 @@ export function ReportsView({
             );
             cursorY += 12;
           } else {
-            const { rows } = getGradeBlockForClassAndSubject(cls, subjFilter);
+            const { rows, examColumns } = getGradeBlockForClassAndSubject(cls, subjFilter);
             drawSectionTitle(`Rekap Nilai Mapel — Kelas ${cls} (${subjFilter})`);
             autoTable(doc, {
               startY: cursorY,
               margin: { left: marginX, right: marginX, top: 14, bottom: 14 },
-              horizontalPageBreak: 6 + settings.masterExamTypes.length > 10,
-              horizontalPageBreakRepeat: 6 + settings.masterExamTypes.length > 10 ? [0, 1, 2, 3] : undefined,
+              horizontalPageBreak: 6 + examColumns.length > 10,
+              horizontalPageBreakRepeat: 6 + examColumns.length > 10 ? [0, 1, 2, 3] : undefined,
               styles: commonTableStyles,
               headStyles: commonHeadStyles,
-              head: [['No', 'NIS', 'NISN', 'Nama Siswa', ...settings.masterExamTypes, 'Rata-rata', 'Status']],
+              head: [['No', 'NIS', 'NISN', 'Nama Siswa', ...examColumns, 'Rata-rata', 'Status']],
               body:
                 rows.length === 0
                   ? [['-', '-', '-', `Belum ada siswa di kelas ${cls}`]]
@@ -3185,7 +4172,7 @@ export function ReportsView({
                       r.nis,
                       r.nisn,
                       r.name,
-                      ...settings.masterExamTypes.map((ex) =>
+                      ...examColumns.map((ex) =>
                         r.scores[ex] !== null ? String(r.scores[ex]) : '-'
                       ),
                       r.avg !== null ? r.avg.toFixed(1) : '-',
@@ -3318,7 +4305,7 @@ export function ReportsView({
                     st.gender,
                     st.className !== cls ? `${cls} (Asal: ${st.className})` : st.className,
                     st.absentNo || '-',
-                    `${st.birthPlace || '-'}, ${st.birthDate || '-'}`,
+                    formatBirthPlaceDate(st.birthPlace, st.birthDate),
                     st.phone || '-',
                     st.homeroomTeacher || '-',
                     st.counselorTeacher || '-',
@@ -3331,6 +4318,7 @@ export function ReportsView({
 
         if (sheet.reportType === 'teacher_activity') {
           drawSectionTitle('Aktivitas & Penilaian Kinerja Guru — Ringkasan');
+          drawEffectiveDaysPdfNote();
           autoTable(doc, {
             startY: cursorY,
             margin: { left: marginX, right: marginX, top: 14, bottom: 14 },
@@ -3449,14 +4437,14 @@ export function ReportsView({
             sigPos.preset === 'kiri' || sigPos.preset === 'kanan'
               ? 76
               : sigPos.preset === 'bebas'
-              ? Math.max(48, Math.max(sigPos.principalY, sigPos.teacherY) * PX_TO_MM + 38)
+              ? Math.max(48, Math.max(sigPos.principalY, sigPos.teacherY) * PX_TO_MM + 42)
               : 48;
           if (cursorY > pageHeight - neededH) {
             doc.addPage(paperCfg.jsPdfFormat, sheetOrient);
             cursorY = 14;
           }
           const sigBaseY = cursorY + 4;
-          const maxSigX = pageWidth - marginX - 50;
+          const maxSigX = pageWidth - marginX - 40;
 
           const stampOnKepsek = sigPos.showStamp;
           const stampOnGuru = false;
@@ -3498,6 +4486,7 @@ export function ReportsView({
               kepsekSigInfo,
               stampOnKepsek,
               kepsekSigPx,
+              kepsekSigWidthPx,
               kepsekSigOffsetX,
               kepsekSigOffsetY
             );
@@ -3514,6 +4503,7 @@ export function ReportsView({
               guruSigInfo,
               stampOnGuru,
               guruSigPx,
+              guruSigWidthPx,
               guruSigOffsetX,
               guruSigOffsetY
             );
@@ -3594,19 +4584,89 @@ export function ReportsView({
 
   const kepsekSigSizePx = Math.max(
     16,
-    Math.min(260, sigPos.principalSignatureSize ?? sigPos.signatureSize ?? 60)
+    Math.min(320, sigPos.principalSignatureSize ?? sigPos.signatureSize ?? 60)
   );
+  const kepsekSigWidthPx =
+    sigPos.principalSignatureWidth && sigPos.principalSignatureWidth > 0
+      ? Math.max(20, Math.min(480, sigPos.principalSignatureWidth))
+      : undefined;
   const guruSigSizePx = Math.max(
     16,
-    Math.min(260, sigPos.teacherSignatureSize ?? sigPos.signatureSize ?? 60)
+    Math.min(320, sigPos.teacherSignatureSize ?? sigPos.signatureSize ?? 60)
   );
-  const stampSizePx = Math.max(20, Math.min(260, sigPos.stampSize ?? 70));
+  const guruSigWidthPx =
+    sigPos.teacherSignatureWidth && sigPos.teacherSignatureWidth > 0
+      ? Math.max(20, Math.min(480, sigPos.teacherSignatureWidth))
+      : undefined;
+  const stampSizePx = Math.max(20, Math.min(320, sigPos.stampSize ?? 70));
+  const stampWidthPx =
+    sigPos.stampWidth && sigPos.stampWidth > 0
+      ? Math.max(20, Math.min(360, sigPos.stampWidth))
+      : stampSizePx;
+  const kepsekBlockWidthPx = Math.max(150, Math.min(420, sigPos.principalBlockWidth ?? 220));
+  const guruBlockWidthPx = Math.max(150, Math.min(420, sigPos.teacherBlockWidth ?? 220));
   const kepsekSigOffsetX = sigPos.principalSigOffsetX ?? 0;
   const kepsekSigOffsetY = sigPos.principalSigOffsetY ?? 0;
   const guruSigOffsetX = sigPos.teacherSigOffsetX ?? 0;
   const guruSigOffsetY = sigPos.teacherSigOffsetY ?? 0;
   const stampOffsetX = sigPos.stampOffsetX ?? 0;
   const stampOffsetY = sigPos.stampOffsetY ?? 0;
+
+  const renderTransformHandles = (
+    resizeKind: 'resize-kepsek-sig' | 'resize-guru-sig' | 'resize-stamp',
+    mediaKey: 'kepsek-sig' | 'guru-sig' | 'stamp',
+    accent: 'indigo' | 'emerald',
+    isSelected: boolean,
+    hoverVisibilityClass: string
+  ) => {
+    const borderColor = accent === 'emerald' ? 'border-emerald-600' : 'border-indigo-600';
+    const visClass = isSelected ? 'opacity-100' : `opacity-0 ${hoverVisibilityClass}`;
+    const cornerSpecs: { dir: ResizeHandleDir; posClass: string; cursorClass: string; label: string }[] = [
+      { dir: 'nw', posClass: '-top-2 -left-2', cursorClass: 'cursor-nwse-resize', label: 'Tarik sudut kiri atas' },
+      { dir: 'ne', posClass: '-top-2 -right-2', cursorClass: 'cursor-nesw-resize', label: 'Tarik sudut kanan atas' },
+      { dir: 'sw', posClass: '-bottom-2 -left-2', cursorClass: 'cursor-nesw-resize', label: 'Tarik sudut kiri bawah' },
+      { dir: 'se', posClass: '-bottom-2 -right-2', cursorClass: 'cursor-nwse-resize', label: 'Tarik sudut kanan bawah' },
+    ];
+    const edgeSpecs: { dir: ResizeHandleDir; posClass: string; barClass: string; cursorClass: string; label: string }[] = [
+      { dir: 'n', posClass: '-top-2 left-1/2 -translate-x-1/2 w-6 h-4', barClass: 'w-4 h-1.5', cursorClass: 'cursor-ns-resize', label: 'Tarik tinggi ke atas' },
+      { dir: 's', posClass: '-bottom-2 left-1/2 -translate-x-1/2 w-6 h-4', barClass: 'w-4 h-1.5', cursorClass: 'cursor-ns-resize', label: 'Tarik tinggi ke bawah' },
+      { dir: 'w', posClass: '-left-2 top-1/2 -translate-y-1/2 w-4 h-6', barClass: 'w-1.5 h-4', cursorClass: 'cursor-ew-resize', label: 'Tarik lebar ke kiri' },
+      { dir: 'e', posClass: '-right-2 top-1/2 -translate-y-1/2 w-4 h-6', barClass: 'w-1.5 h-4', cursorClass: 'cursor-ew-resize', label: 'Tarik lebar ke kanan' },
+    ];
+
+    return (
+      <>
+        {cornerSpecs.map((c) => (
+          <button
+            key={c.dir}
+            type="button"
+            onPointerDown={(e) => startMediaInteraction(resizeKind, mediaKey, e, c.dir)}
+            onClick={(e) => e.stopPropagation()}
+            title={`${c.label} untuk memperbesar / memperkecil secara proporsional`}
+            style={{ touchAction: 'none' }}
+            className={`absolute ${c.posClass} w-4 h-4 flex items-center justify-center ${c.cursorClass} z-30 transition-opacity ${visClass}`}
+            aria-label={c.label}
+          >
+            <span className={`w-2.5 h-2.5 rounded-[2px] bg-white border-2 ${borderColor} shadow-xs block`} />
+          </button>
+        ))}
+        {edgeSpecs.map((ed) => (
+          <button
+            key={ed.dir}
+            type="button"
+            onPointerDown={(e) => startMediaInteraction(resizeKind, mediaKey, e, ed.dir)}
+            onClick={(e) => e.stopPropagation()}
+            title={`${ed.label} untuk menarik ukuran secara bebas`}
+            style={{ touchAction: 'none' }}
+            className={`absolute ${ed.posClass} flex items-center justify-center ${ed.cursorClass} z-30 transition-opacity ${visClass}`}
+            aria-label={ed.label}
+          >
+            <span className={`${ed.barClass} rounded-full bg-white border ${borderColor} shadow-xs block`} />
+          </button>
+        ))}
+      </>
+    );
+  };
 
   const renderSigCard = (
     sigTarget: 'kepsek' | 'guru',
@@ -3617,8 +4677,10 @@ export function ReportsView({
     sigImage: string,
     withStamp: boolean,
     sigPx: number,
+    sigWidthPx: number | undefined,
     sigOffsetX: number,
-    sigOffsetY: number
+    sigOffsetY: number,
+    blockWidthPx: number
   ) => {
     const mediaKey: 'kepsek-sig' | 'guru-sig' =
       sigTarget === 'kepsek' ? 'kepsek-sig' : 'guru-sig';
@@ -3626,9 +4688,11 @@ export function ReportsView({
     const isStampSelected = selectedMedia === 'stamp';
     const stampLeftCss =
       sigPos.preset === 'tengah'
-        ? `calc(50% - ${23 + Math.round(stampSizePx / 2) - stampOffsetX}px)`
-        : `${18 - Math.round(stampSizePx / 2) + stampOffsetX}px`;
+        ? `calc(50% - ${23 + Math.round(stampWidthPx / 2) - stampOffsetX}px)`
+        : `${18 - Math.round(stampWidthPx / 2) + stampOffsetX}px`;
     const stampTopPx = Math.round((72 - stampSizePx) / 2) + stampOffsetY;
+    const isStampStretched = stampWidthPx !== stampSizePx;
+    const isSigStretched = Boolean(sigWidthPx && sigWidthPx > 0);
 
     return (
       <div
@@ -3644,15 +4708,18 @@ export function ReportsView({
           data-sig-media="true"
           data-stamp-src={withStamp && principalStampImage ? principalStampImage : ''}
           data-stamp-left={String(
-            (sigPos.preset === 'tengah' ? 87 : 18) - Math.round(stampSizePx / 2) + stampOffsetX
+            (sigPos.preset === 'tengah' ? 87 : 18) - Math.round(stampWidthPx / 2) + stampOffsetX
           )}
           data-stamp-top={String(stampTopPx)}
           data-stamp-size={String(stampSizePx)}
+          data-stamp-width={String(stampWidthPx)}
           data-sig-src={sigImage || ''}
           data-sig-left={String(sigOffsetX)}
           data-sig-top={String(sigOffsetY)}
           data-sig-height={String(sigPx)}
           data-sig-max-width={String(Math.round(sigPx * 2.85))}
+          data-sig-width={isSigStretched ? String(sigWidthPx) : ''}
+          data-sig-box-width={String(blockWidthPx)}
           data-align-center={sigPos.preset === 'tengah' ? 'true' : 'false'}
           style={{
             position: 'relative',
@@ -3674,9 +4741,9 @@ export function ReportsView({
                   position: 'absolute',
                   left: stampLeftCss,
                   top: `${stampTopPx}px`,
-                  width: `${stampSizePx}px`,
+                  width: `${stampWidthPx}px`,
                   height: `${stampSizePx}px`,
-                  objectFit: 'contain',
+                  objectFit: isStampStretched ? 'fill' : 'contain',
                   opacity: 0.85,
                   mixBlendMode: 'multiply',
                   pointerEvents: 'none',
@@ -3686,49 +4753,51 @@ export function ReportsView({
               <div
                 data-export-ignore="true"
                 onPointerDown={(e) => startMediaInteraction('move-stamp', 'stamp', e)}
-                title="Seret gambar stempel untuk memindahkan posisi dengan bebas"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setSelectedMedia('stamp');
+                }}
+                title="Seret bebas posisi stempel; tarik sudut/sisi untuk ubah ukuran bebas"
                 style={{
                   position: 'absolute',
                   left: stampLeftCss,
                   top: `${stampTopPx}px`,
-                  width: `${stampSizePx}px`,
+                  width: `${stampWidthPx}px`,
                   height: `${stampSizePx}px`,
-                  zIndex: isStampSelected ? 20 : 1,
+                  zIndex: isStampSelected ? 25 : 4,
                   touchAction: 'none',
                 }}
-                className={`no-print group/stamp cursor-move rounded-full transition-all ${
+                className={`no-print group/stamp cursor-move rounded transition-all ${
                   isStampSelected
                     ? 'ring-2 ring-emerald-600 bg-emerald-500/5'
-                    : 'hover:ring-2 hover:ring-dashed hover:ring-emerald-500'
+                    : 'ring-1 ring-dashed ring-emerald-500/35 group-hover/sigzone:ring-emerald-500/75 hover:ring-2 hover:ring-emerald-600'
                 }`}
               >
                 <span
-                  className={`absolute -top-5 left-1/2 -translate-x-1/2 px-1.5 py-0.5 rounded bg-emerald-600 text-white text-[10px] font-sans font-semibold whitespace-nowrap pointer-events-none transition-opacity ${
+                  className={`absolute -top-5 left-1/2 -translate-x-1/2 px-1.5 py-0.5 rounded bg-emerald-600 text-white text-[10px] font-sans font-semibold whitespace-nowrap pointer-events-none transition-opacity tabular-nums ${
                     isStampSelected ? 'opacity-100' : 'opacity-0 group-hover/stamp:opacity-100'
                   }`}
                 >
-                  Stempel ({stampSizePx}px)
+                  Stempel ({stampWidthPx}×{stampSizePx}px)
                 </span>
-                <button
-                  type="button"
-                  onPointerDown={(e) => startMediaInteraction('resize-stamp', 'stamp', e)}
-                  title="Seret sudut untuk memperbesar / memperkecil gambar stempel"
-                  style={{ touchAction: 'none' }}
-                  className={`absolute -bottom-1 -right-1 w-4 h-4 rounded-sm bg-emerald-600 border-2 border-white shadow cursor-nwse-resize transition-opacity ${
-                    isStampSelected ? 'opacity-100' : 'opacity-0 group-hover/stamp:opacity-100'
-                  }`}
-                  aria-label="Ubah ukuran gambar stempel"
-                />
+                {renderTransformHandles(
+                  'resize-stamp',
+                  'stamp',
+                  'emerald',
+                  isStampSelected,
+                  'group-hover/stamp:opacity-100'
+                )}
               </div>
             </>
           )}
           {sigImage && (
             <div
+              data-sig-media-item="true"
               style={{
                 position: 'relative',
                 left: `${sigOffsetX}px`,
                 top: `${sigOffsetY}px`,
-                zIndex: isSigSelected ? 15 : 2,
+                zIndex: isSigSelected ? 24 : 5,
                 display: 'inline-block',
                 lineHeight: 0,
               }}
@@ -3737,13 +4806,24 @@ export function ReportsView({
                 src={sigImage}
                 alt={`TTD ${personName}`}
                 draggable={false}
-                style={{
-                  display: 'block',
-                  height: `${sigPx}px`,
-                  maxWidth: `${Math.round(sigPx * 2.85)}px`,
-                  objectFit: 'contain',
-                  pointerEvents: 'none',
-                }}
+                style={
+                  isSigStretched
+                    ? {
+                        display: 'block',
+                        width: `${sigWidthPx}px`,
+                        height: `${sigPx}px`,
+                        maxWidth: 'none',
+                        objectFit: 'fill',
+                        pointerEvents: 'none',
+                      }
+                    : {
+                        display: 'block',
+                        height: `${sigPx}px`,
+                        maxWidth: `${Math.round(sigPx * 2.85)}px`,
+                        objectFit: 'contain',
+                        pointerEvents: 'none',
+                      }
+                }
               />
               <div
                 data-export-ignore="true"
@@ -3754,39 +4834,34 @@ export function ReportsView({
                     e
                   )
                 }
-                title={`Seret gambar TTD ${
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setSelectedMedia(mediaKey);
+                }}
+                title={`Seret bebas posisi TTD ${
                   sigTarget === 'kepsek' ? 'Kepala Sekolah' : 'Guru'
-                } untuk memindahkan posisi dengan bebas`}
+                }; tarik sudut/sisi untuk ubah ukuran bebas`}
                 style={{ touchAction: 'none' }}
                 className={`no-print group/sig absolute inset-0 cursor-move rounded transition-all ${
                   isSigSelected
                     ? 'ring-2 ring-indigo-600 bg-indigo-500/5'
-                    : 'hover:ring-2 hover:ring-dashed hover:ring-indigo-500'
+                    : 'ring-1 ring-dashed ring-indigo-400/35 group-hover/sigzone:ring-indigo-400/75 hover:ring-2 hover:ring-indigo-600'
                 }`}
               >
                 <span
-                  className={`absolute -top-5 left-0 px-1.5 py-0.5 rounded bg-indigo-600 text-white text-[10px] font-sans font-semibold whitespace-nowrap pointer-events-none transition-opacity ${
+                  className={`absolute -top-5 left-0 px-1.5 py-0.5 rounded bg-indigo-600 text-white text-[10px] font-sans font-semibold whitespace-nowrap pointer-events-none transition-opacity tabular-nums ${
                     isSigSelected ? 'opacity-100' : 'opacity-0 group-hover/sig:opacity-100'
                   }`}
                 >
-                  {sigTarget === 'kepsek' ? 'TTD Kepsek' : 'TTD Guru'} ({sigPx}px)
+                  {sigTarget === 'kepsek' ? 'TTD Kepsek' : 'TTD Guru'} ({isSigStretched ? `${sigWidthPx}×${sigPx}px` : `${sigPx}px`})
                 </span>
-                <button
-                  type="button"
-                  onPointerDown={(e) =>
-                    startMediaInteraction(
-                      sigTarget === 'kepsek' ? 'resize-kepsek-sig' : 'resize-guru-sig',
-                      mediaKey,
-                      e
-                    )
-                  }
-                  title="Seret sudut kanan bawah untuk memperbesar / memperkecil gambar TTD"
-                  style={{ touchAction: 'none' }}
-                  className={`absolute -bottom-1.5 -right-1.5 w-4 h-4 rounded-sm bg-indigo-600 border-2 border-white shadow cursor-nwse-resize transition-opacity ${
-                    isSigSelected ? 'opacity-100' : 'opacity-0 group-hover/sig:opacity-100'
-                  }`}
-                  aria-label="Ubah ukuran gambar tanda tangan"
-                />
+                {renderTransformHandles(
+                  sigTarget === 'kepsek' ? 'resize-kepsek-sig' : 'resize-guru-sig',
+                  mediaKey,
+                  'indigo',
+                  isSigSelected,
+                  'group-hover/sig:opacity-100'
+                )}
               </div>
             </div>
           )}
@@ -3802,43 +4877,28 @@ export function ReportsView({
   return (
     <div className="space-y-6 print:space-y-0">
       {/* Control Panel (Hidden on Print) */}
-      <section className={`no-print bg-white border border-slate-200 rounded-xl p-5 ${filterPanelExpanded ? 'space-y-5' : ''}`}>
-        <div className={`flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4 ${filterPanelExpanded ? 'border-b border-slate-200 pb-4' : ''}`}>
-          <button
-            type="button"
-            onClick={() => setFilterPanelExpanded((prev) => !prev)}
-            aria-expanded={filterPanelExpanded}
-            className="flex items-center justify-between lg:justify-start gap-3 text-left group min-w-0"
-          >
-            <div className="min-w-0">
-              <div className="flex flex-wrap items-center gap-2">
-                <h2 className="text-base font-bold text-slate-900 group-hover:text-indigo-700 transition-colors">
-                  Filter &amp; Pengaturan Cetak Laporan Resmi
-                </h2>
-                <span className="text-[11px] font-medium text-slate-500">
-                  · TA {reportAcademicYear} ({reportSemester}) · {selectedReportTypes.length} laporan · {selectedClasses.length} kelas · {effectiveSelectedSubjects.length} mapel{autoSubjectFromTeachers ? ' (Otomatis)' : ''} · {effectivePaperSize}
-                </span>
-              </div>
-              <p className="text-xs text-slate-500 mt-0.5">
-                Hasil cetak, PDF, dan Word disesuaikan 1:1 dengan pratinjau dokumen, TTD pemilik akun, stempel sekolah &amp; posisi pengesahan
-              </p>
+      <section className="no-print bg-white border border-slate-200 rounded-xl p-4 sm:p-5 space-y-4">
+        <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4 border-b border-slate-200 pb-4">
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-2">
+              <h2 className="text-base font-bold text-slate-900">
+                Pusat Cetak &amp; Ekspor Laporan Resmi
+              </h2>
+              <span className="text-[11px] font-medium text-slate-500">
+                · TA {reportAcademicYear} ({reportSemester}) · {selectedReportTypes.length} laporan · {selectedClasses.length} kelas · {effectiveSelectedSubjects.length} mapel{autoSubjectFromTeachers ? ' (Otomatis)' : ''} · {effectivePaperSize}
+              </span>
             </div>
-            <span className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-slate-50 group-hover:bg-slate-100 text-xs font-semibold text-slate-700 whitespace-nowrap shrink-0 transition-colors">
-              <span>{filterPanelExpanded ? 'Ciutkan' : 'Tampilkan'}</span>
-              <ChevronDown
-                className={`w-4 h-4 text-slate-500 transition-transform duration-150 ${
-                  filterPanelExpanded ? 'rotate-180' : ''
-                }`}
-              />
-            </span>
-          </button>
+            <p className="text-xs text-slate-500 mt-0.5">
+              Hasil cetak, PDF, dan Word disesuaikan 1:1 dengan pratinjau dokumen, TTD pemilik akun, stempel sekolah &amp; posisi pengesahan
+            </p>
+          </div>
 
           {/* Action & Output Buttons */}
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="grid grid-cols-2 min-[430px]:grid-cols-3 sm:flex sm:flex-wrap sm:items-center gap-2">
             <button
               type="button"
               onClick={handleSavePrintSettings}
-              className={`px-3 py-2 rounded-lg text-xs font-semibold transition-colors inline-flex items-center gap-1.5 whitespace-nowrap ${
+              className={`justify-center min-h-[44px] sm:min-h-0 app-pressable px-3 py-2 rounded-lg text-xs font-semibold transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 ${
                 hasUnsavedChanges
                   ? 'bg-emerald-600 hover:bg-emerald-700 text-white shadow-xs'
                   : 'border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-800'
@@ -3846,12 +4906,12 @@ export function ReportsView({
               title="Simpan permanen seluruh pengaturan cetak agar tidak berubah lagi"
             >
               <Save className="w-3.5 h-3.5" />
-              {hasUnsavedChanges ? 'Simpan Pengaturan*' : 'Simpan Pengaturan'}
+              {hasUnsavedChanges ? 'Simpan*' : 'Simpan'}
             </button>
             <button
               type="button"
               onClick={handleDownloadXlsx}
-              className="px-3 py-2 rounded-lg border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 text-xs font-semibold transition-colors inline-flex items-center gap-1.5 whitespace-nowrap"
+              className="justify-center min-h-[44px] sm:min-h-0 app-pressable px-3 py-2 rounded-lg border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 text-xs font-semibold transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
             >
               <FileSpreadsheet className="w-3.5 h-3.5" />
               Excel (.xlsx)
@@ -3859,7 +4919,7 @@ export function ReportsView({
             <button
               type="button"
               onClick={handleDownloadXls}
-              className="px-3 py-2 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-700 text-xs font-semibold transition-colors inline-flex items-center gap-1.5 whitespace-nowrap"
+              className="justify-center min-h-[44px] sm:min-h-0 app-pressable px-3 py-2 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-700 text-xs font-semibold transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
             >
               <FileDown className="w-3.5 h-3.5" />
               .XLS
@@ -3868,7 +4928,7 @@ export function ReportsView({
               type="button"
               onClick={handleDownloadWord}
               disabled={isExportingWord}
-              className="px-3 py-2 rounded-lg border border-sky-200 bg-sky-50 hover:bg-sky-100 text-sky-800 text-xs font-semibold transition-colors inline-flex items-center gap-1.5 whitespace-nowrap disabled:opacity-60"
+              className="justify-center min-h-[44px] sm:min-h-0 app-pressable px-3 py-2 rounded-lg border border-sky-200 bg-sky-50 hover:bg-sky-100 text-sky-800 text-xs font-semibold transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 disabled:opacity-60"
             >
               <FileType2 className="w-3.5 h-3.5" />
               {isExportingWord ? 'Membuat Word...' : 'Word (.doc)'}
@@ -3877,7 +4937,7 @@ export function ReportsView({
               type="button"
               onClick={handleDownloadPdf}
               disabled={isGeneratingPdf}
-              className="px-3 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold transition-colors inline-flex items-center gap-1.5 whitespace-nowrap disabled:opacity-60"
+              className="justify-center min-h-[44px] sm:min-h-0 app-pressable px-3 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 disabled:opacity-60"
             >
               <FileText className="w-3.5 h-3.5" />
               {isGeneratingPdf ? 'Membuat PDF...' : 'Unduh PDF'}
@@ -3885,7 +4945,7 @@ export function ReportsView({
             <button
               type="button"
               onClick={handlePrintDirect}
-              className="px-3.5 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold transition-colors inline-flex items-center gap-1.5 whitespace-nowrap"
+              className="justify-center min-h-[44px] sm:min-h-0 app-pressable px-3.5 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
             >
               <Printer className="w-3.5 h-3.5" />
               Cetak Langsung
@@ -3894,7 +4954,7 @@ export function ReportsView({
         </div>
 
         {/* Always-visible Quick Teacher Ready-to-Print Bar */}
-        <div className="mt-4 pt-3.5 border-t border-slate-100 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
           <div className="flex flex-col sm:flex-row sm:items-center gap-2.5 flex-1 min-w-0">
             <label
               htmlFor="rep-teacher-preset"
@@ -3964,7 +5024,11 @@ export function ReportsView({
               </div>
             )}
           </div>
-          {activeTeacher ? (
+          {caps.isWaliKelas || caps.isGuruBk ? (
+            <div className="text-[11px] text-indigo-800 bg-indigo-50 border border-indigo-200 rounded-lg px-2.5 py-1.5">
+              <strong>Cakupan ({caps.role}):</strong> {roleScope.scopeSummary}
+            </div>
+          ) : activeTeacher ? (
             <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-indigo-800 bg-indigo-50 border border-indigo-200 rounded-lg px-2.5 py-1.5">
               <span className="font-semibold">Penugasan Aktif:</span>
               <span>
@@ -3983,179 +5047,401 @@ export function ReportsView({
           )}
         </div>
 
-        {filterPanelExpanded && (
-          <div className="space-y-5">
-        {/* Row 1 Filters */}
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
-          <div className="relative" ref={reportDropdownRef}>
-            <span className="block text-xs font-semibold text-slate-700 mb-1.5">
-              Jenis Laporan (Multi-Select)
-            </span>
-            <button
-              type="button"
-              onClick={() => setReportDropdownOpen((o) => !o)}
-              className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg bg-white text-left flex items-center justify-between gap-2 focus:outline-none focus:border-indigo-600"
+        {/* Sub-menu Mendatar Pusat Cetak Laporan */}
+        <nav
+          aria-label="Sub-menu Cetak Laporan"
+          className="bg-slate-50/80 border border-slate-200 rounded-xl p-1.5 flex flex-nowrap sm:flex-wrap items-center gap-1.5 overflow-x-auto no-scrollbar"
+        >
+          <button
+            type="button"
+            onClick={() => setActiveReportTab('scope')}
+            className={`px-3.5 py-2 min-h-[44px] sm:min-h-0 app-pressable rounded-lg text-xs sm:text-sm font-semibold transition-colors inline-flex items-center gap-2 whitespace-nowrap shrink-0 ${
+              activeReportTab === 'scope'
+                ? 'bg-indigo-600 text-white shadow-xs'
+                : 'text-slate-700 hover:bg-white'
+            }`}
+          >
+            <Layers className="w-4 h-4 shrink-0" />
+            <span>Jenis &amp; Cakupan</span>
+            <span
+              className={`px-1.5 py-0.5 rounded text-[11px] font-bold tabular-nums ${
+                activeReportTab === 'scope'
+                  ? 'bg-white/20 text-white'
+                  : 'bg-indigo-50 text-indigo-700'
+              }`}
             >
-              <span className="truncate text-slate-800">
-                {selectedReportTypes.length === 0
-                  ? '--Pilih Jenis Laporan--'
-                  : selectedReportTypes.length === availableReportTypeOptions.length
-                  ? `Semua Laporan (${availableReportTypeOptions.length})`
-                  : availableReportTypeOptions
-                      .filter((o) => selectedReportTypes.includes(o.id))
-                      .map((o) => o.label)
-                      .join(', ')}
-              </span>
-              <ChevronDown className="w-4 h-4 text-slate-400 shrink-0" />
-            </button>
+              {selectedReportTypes.length} lap · {selectedClasses.length} kls
+            </span>
+          </button>
 
-            {reportDropdownOpen && (
-              <div className="absolute left-0 mt-1.5 z-30 w-full min-w-[300px] sm:min-w-[370px] bg-white border border-slate-200 rounded-xl shadow-xl p-2 space-y-1">
-                <div className="flex items-center justify-between px-2 py-1 border-b border-slate-100 text-xs">
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setSelectedReportTypes(availableReportTypeOptions.map((o) => o.id))
-                    }
-                    className="font-semibold text-indigo-600 hover:underline"
-                  >
-                    Pilih Semua ({availableReportTypeOptions.length})
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setSelectedReportTypes([])}
-                    className="text-slate-500 hover:text-slate-700"
-                  >
-                    Kosongkan
-                  </button>
-                </div>
-                <div className="max-h-72 overflow-y-auto space-y-1 pt-1 pr-0.5">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setSelectedReportTypes([]);
-                      setReportDropdownOpen(false);
-                    }}
-                    className={`w-full text-left px-2.5 py-1.5 rounded-lg text-xs font-medium transition-colors ${
-                      selectedReportTypes.length === 0
-                        ? 'bg-indigo-50 text-indigo-700 font-semibold'
-                        : 'text-slate-600 hover:bg-slate-50'
-                    }`}
-                  >
-                    --Pilih Jenis Laporan--
-                  </button>
-                  {availableReportTypeOptions.map((opt) => (
-                    <label
-                      key={opt.id}
-                      className="flex items-start gap-2.5 px-2.5 py-2 rounded-lg hover:bg-slate-50 cursor-pointer text-slate-800"
-                    >
-                      <input
-                        type="checkbox"
-                        checked={selectedReportTypes.includes(opt.id)}
-                        onChange={() => toggleReportTypeSelection(opt.id)}
-                        className="mt-0.5 rounded border-slate-300 text-indigo-600 focus:ring-indigo-600"
-                      />
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="text-xs font-semibold text-slate-900">
-                            {opt.label}
-                          </span>
-                          <span
-                            className={`text-[10px] font-semibold px-1.5 py-0.5 rounded border shrink-0 ${CATEGORY_BADGE_CLASS[opt.category]}`}
-                          >
-                            {opt.category}
-                          </span>
-                        </div>
-                        <p className="text-[11px] text-slate-500 mt-0.5 leading-snug">
-                          {opt.description}
-                        </p>
-                      </div>
-                    </label>
-                  ))}
-                </div>
+          <button
+            type="button"
+            onClick={() => setActiveReportTab('period')}
+            className={`px-3.5 py-2 min-h-[44px] sm:min-h-0 app-pressable rounded-lg text-xs sm:text-sm font-semibold transition-colors inline-flex items-center gap-2 whitespace-nowrap shrink-0 ${
+              activeReportTab === 'period'
+                ? 'bg-indigo-600 text-white shadow-xs'
+                : 'text-slate-700 hover:bg-white'
+            }`}
+          >
+            <CalendarDays className="w-4 h-4 shrink-0" />
+            <span>Periode &amp; Kertas</span>
+            <span
+              className={`px-1.5 py-0.5 rounded text-[11px] font-bold tabular-nums ${
+                activeReportTab === 'period'
+                  ? 'bg-white/20 text-white'
+                  : 'bg-indigo-50 text-indigo-700'
+              }`}
+            >
+              {effectivePaperSize} · {orientation === 'portrait' ? 'Portrait' : 'Landscape'}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setActiveReportTab('signature')}
+            className={`px-3.5 py-2 min-h-[44px] sm:min-h-0 app-pressable rounded-lg text-xs sm:text-sm font-semibold transition-colors inline-flex items-center gap-2 whitespace-nowrap shrink-0 ${
+              activeReportTab === 'signature'
+                ? 'bg-indigo-600 text-white shadow-xs'
+                : 'text-slate-700 hover:bg-white'
+            }`}
+          >
+            <Stamp className="w-4 h-4 shrink-0" />
+            <span>TTD, Stempel &amp; Kop</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setActiveReportTab('preview')}
+            className={`px-3.5 py-2 min-h-[44px] sm:min-h-0 app-pressable rounded-lg text-xs sm:text-sm font-semibold transition-colors inline-flex items-center gap-2 whitespace-nowrap shrink-0 ${
+              activeReportTab === 'preview'
+                ? 'bg-indigo-600 text-white shadow-xs'
+                : 'text-slate-700 hover:bg-white'
+            }`}
+          >
+            <Eye className="w-4 h-4 shrink-0" />
+            <span>Fokus Pratinjau</span>
+          </button>
+        </nav>
+
+        {/* Tab 1: Jenis & Cakupan */}
+        {activeReportTab === 'scope' && (
+          <div className="space-y-4">
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+              <div className="relative" ref={reportDropdownRef}>
+                <span className="block text-xs font-semibold text-slate-700 mb-1.5">
+                  Jenis Laporan (Multi-Select)
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setReportDropdownOpen((o) => !o)}
+                  className="w-full min-h-[44px] sm:min-h-0 px-3 py-2 text-sm border border-slate-200 rounded-lg bg-white text-left flex items-center justify-between gap-2 focus:outline-none focus:border-indigo-600"
+                >
+                  <span className="truncate text-slate-800">
+                    {selectedReportTypes.length === 0
+                      ? '--Pilih Jenis Laporan--'
+                      : selectedReportTypes.length === availableReportTypeOptions.length
+                      ? `Semua Laporan (${availableReportTypeOptions.length})`
+                      : availableReportTypeOptions
+                          .filter((o) => selectedReportTypes.includes(o.id))
+                          .map((o) => o.label)
+                          .join(', ')}
+                  </span>
+                  <ChevronDown className="w-4 h-4 text-slate-400 shrink-0" />
+                </button>
+
+                {reportDropdownOpen && (
+                  <div className="absolute left-0 mt-1.5 z-30 w-full max-w-[calc(100vw-2rem)] sm:min-w-[370px] bg-white border border-slate-200 rounded-xl shadow-xl p-2 space-y-1">
+                    <div className="flex items-center justify-between px-2 py-1 border-b border-slate-100 text-xs">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setSelectedReportTypes(availableReportTypeOptions.map((o) => o.id))
+                        }
+                        className="font-semibold text-indigo-600 hover:underline"
+                      >
+                        Pilih Semua ({availableReportTypeOptions.length})
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setSelectedReportTypes([])}
+                        className="text-slate-500 hover:text-slate-700"
+                      >
+                        Kosongkan
+                      </button>
+                    </div>
+                    <div className="max-h-72 overflow-y-auto space-y-1 pt-1 pr-0.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSelectedReportTypes([]);
+                          setReportDropdownOpen(false);
+                        }}
+                        className={`w-full text-left px-2.5 py-1.5 rounded-lg text-xs font-medium transition-colors ${
+                          selectedReportTypes.length === 0
+                            ? 'bg-indigo-50 text-indigo-700 font-semibold'
+                            : 'text-slate-600 hover:bg-slate-50'
+                        }`}
+                      >
+                        --Pilih Jenis Laporan--
+                      </button>
+                      {availableReportTypeOptions.map((opt) => (
+                        <label
+                          key={opt.id}
+                          className="flex items-start gap-2.5 px-2.5 py-2 rounded-lg hover:bg-slate-50 cursor-pointer text-slate-800"
+                        >
+                          <input
+                            type="checkbox"
+                            checked={selectedReportTypes.includes(opt.id)}
+                            onChange={() => toggleReportTypeSelection(opt.id)}
+                            className="mt-0.5 rounded border-slate-300 text-indigo-600 focus:ring-indigo-600"
+                          />
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-xs font-semibold text-slate-900">
+                                {opt.label}
+                              </span>
+                              <span
+                                className={`text-[10px] font-semibold px-1.5 py-0.5 rounded border shrink-0 ${CATEGORY_BADGE_CLASS[opt.category]}`}
+                              >
+                                {opt.category}
+                              </span>
+                            </div>
+                            <p className="text-[11px] text-slate-500 mt-0.5 leading-snug">
+                              {opt.description}
+                            </p>
+                          </div>
+                        </label>
+                      ))}
+                    </div>
+                  </div>
+                )}
               </div>
-            )}
-          </div>
 
-          <div className="relative" ref={dropdownRef}>
-            <span className="block text-xs font-semibold text-slate-700 mb-1.5">
-              Pilih Kelas (Multi-Select)
-            </span>
-            <button
-              type="button"
-              onClick={() => setClassDropdownOpen((o) => !o)}
-              className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg bg-white text-left flex items-center justify-between gap-2 focus:outline-none focus:border-indigo-600"
-            >
-              <span className="truncate text-slate-800">
-                {selectedClasses.length === 0
-                  ? '--Pilih Kelas--'
-                  : selectedClasses.length === classOptions.length
-                  ? `Semua Kelas (${classOptions.length})`
-                  : selectedClasses.join(', ')}
-              </span>
-              <ChevronDown className="w-4 h-4 text-slate-400 shrink-0" />
-            </button>
+              <div className="relative" ref={dropdownRef}>
+                <span className="block text-xs font-semibold text-slate-700 mb-1.5">
+                  Pilih Kelas (Multi-Select)
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setClassDropdownOpen((o) => !o)}
+                  className="w-full min-h-[44px] sm:min-h-0 px-3 py-2 text-sm border border-slate-200 rounded-lg bg-white text-left flex items-center justify-between gap-2 focus:outline-none focus:border-indigo-600"
+                >
+                  <span className="truncate text-slate-800">
+                    {selectedClasses.length === 0
+                      ? '--Pilih Kelas--'
+                      : selectedClasses.length === classOptions.length
+                      ? `Semua Kelas (${classOptions.length})`
+                      : selectedClasses.join(', ')}
+                  </span>
+                  <ChevronDown className="w-4 h-4 text-slate-400 shrink-0" />
+                </button>
 
-            {classDropdownOpen && (
-              <div className="absolute left-0 right-0 mt-1.5 z-30 bg-white border border-slate-200 rounded-xl shadow-lg p-2 space-y-1">
-                <div className="flex items-center justify-between px-2 py-1 border-b border-slate-100 text-xs">
-                  <button
-                    type="button"
-                    onClick={() => setSelectedClasses(classOptions)}
-                    className="font-semibold text-indigo-600 hover:underline"
-                  >
-                    Pilih Semua
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setSelectedClasses([])}
-                    className="text-slate-500 hover:text-slate-700"
-                  >
-                    Kosongkan
-                  </button>
+                {classDropdownOpen && (
+                  <div className="absolute left-0 right-0 mt-1.5 z-30 bg-white border border-slate-200 rounded-xl shadow-lg p-2 space-y-1">
+                    <div className="flex items-center justify-between px-2 py-1 border-b border-slate-100 text-xs">
+                      <button
+                        type="button"
+                        onClick={() => setSelectedClasses(classOptions)}
+                        className="font-semibold text-indigo-600 hover:underline"
+                      >
+                        Pilih Semua
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setSelectedClasses([])}
+                        className="text-slate-500 hover:text-slate-700"
+                      >
+                        Kosongkan
+                      </button>
+                    </div>
+                    <div className="max-h-48 overflow-y-auto space-y-0.5 pt-1">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSelectedClasses([]);
+                          setClassDropdownOpen(false);
+                        }}
+                        className={`w-full text-left px-2.5 py-1.5 rounded-lg text-sm transition-colors ${
+                          selectedClasses.length === 0
+                            ? 'bg-indigo-50 text-indigo-700 font-semibold'
+                            : 'text-slate-600 hover:bg-slate-50'
+                        }`}
+                      >
+                        --Pilih Kelas--
+                      </button>
+                      {classOptions.map((cls) => {
+                        const mappedSubjs = getSubjectsAssignedToClassFromTeachers(
+                          teachers,
+                          cls,
+                          filterTeacher
+                        );
+                        return (
+                          <label
+                            key={cls}
+                            className="flex items-center gap-2.5 px-2.5 py-1.5 rounded-lg hover:bg-slate-50 cursor-pointer text-sm text-slate-800"
+                          >
+                            <input
+                              type="checkbox"
+                              checked={selectedClasses.includes(cls)}
+                              onChange={() => toggleClassSelection(cls)}
+                              className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-600"
+                            />
+                            <span className="truncate">
+                              {isSpecialClass(cls, settings.specialClassMemberships)
+                                ? `${cls} (Khusus)`
+                                : cls}
+                            </span>
+                            {mappedSubjs.length > 0 && (
+                              <span className="ml-auto text-[10px] px-1.5 py-0.5 rounded bg-indigo-50 border border-indigo-200 text-indigo-700 font-medium truncate max-w-[110px]">
+                                {mappedSubjs.join(', ')}
+                              </span>
+                            )}
+                          </label>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              <div className="relative" ref={subjectDropdownRef}>
+                <span className="block text-xs font-semibold text-slate-700 mb-1.5">
+                  Mata Pelajaran{' '}
+                  <span className="text-[11px] font-semibold text-indigo-600">
+                    {autoSubjectFromTeachers ? '(Otomatis · Data Guru)' : '(Filter Manual)'}
+                  </span>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setSubjectDropdownOpen((o) => !o)}
+                  className="w-full min-h-[44px] sm:min-h-0 px-3 py-2 text-sm border border-slate-200 rounded-lg bg-white text-left flex items-center justify-between gap-2 focus:outline-none focus:border-indigo-600"
+                >
+                  <span className="truncate text-slate-800">
+                    {autoSubjectFromTeachers
+                      ? effectiveSelectedSubjects.length > 0
+                        ? `Otomatis: ${effectiveSelectedSubjects.join(', ')}`
+                        : 'Otomatis sesuai Data Guru'
+                      : selectedSubjects.length === 0
+                      ? '--Pilih Mapel--'
+                      : selectedSubjects.length === subjectOptions.length && subjectOptions.length > 0
+                      ? `Semua Mata Pelajaran (${subjectOptions.length})`
+                      : selectedSubjects.join(', ')}
+                  </span>
+                  <ChevronDown className="w-4 h-4 text-slate-400 shrink-0" />
+                </button>
+
+                {subjectDropdownOpen && (
+                  <div className="absolute left-0 right-0 mt-1.5 z-30 bg-white border border-slate-200 rounded-xl shadow-lg p-2 space-y-1">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAutoSubjectFromTeachers(true);
+                        setSubjectDropdownOpen(false);
+                      }}
+                      className={`w-full text-left px-2.5 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
+                        autoSubjectFromTeachers
+                          ? 'bg-indigo-50 text-indigo-700 border border-indigo-200'
+                          : 'bg-slate-50 text-slate-700 hover:bg-indigo-50 hover:text-indigo-700'
+                      }`}
+                    >
+                      ✓ Otomatis sesuai Data Guru per Kelas
+                    </button>
+                    <div className="flex items-center justify-between px-2 py-1 border-b border-slate-100 text-xs">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setAutoSubjectFromTeachers(false);
+                          setSelectedSubjects(subjectOptions);
+                        }}
+                        className="font-semibold text-indigo-600 hover:underline"
+                      >
+                        Pilih Semua Manual
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setAutoSubjectFromTeachers(false);
+                          setSelectedSubjects([]);
+                        }}
+                        className="text-slate-500 hover:text-slate-700"
+                      >
+                        Kosongkan
+                      </button>
+                    </div>
+                    <div className="max-h-48 overflow-y-auto space-y-0.5 pt-1">
+                      {subjectOptions.map((subj) => (
+                        <label
+                          key={subj}
+                          className="flex items-center gap-2.5 px-2.5 py-1.5 rounded-lg hover:bg-slate-50 cursor-pointer text-sm text-slate-800"
+                        >
+                          <input
+                            type="checkbox"
+                            checked={
+                              autoSubjectFromTeachers
+                                ? effectiveSelectedSubjects.includes(subj)
+                                : selectedSubjects.includes(subj)
+                            }
+                            onChange={() => toggleSubjectSelection(subj)}
+                            className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-600"
+                          />
+                          <span>{subj}</span>
+                        </label>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {includeCharts && (
+              <div className="rounded-xl border border-violet-200 bg-violet-50/70 p-3.5 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <BarChart3 className="w-4 h-4 text-violet-700" />
+                    <span className="text-xs font-bold text-violet-950">
+                      Pilihan Jenis Grafik &amp; Diagram Laporan ({selectedChartTypes.length}/{REPORT_CHART_OPTIONS.length})
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-2 text-xs">
+                    <button
+                      type="button"
+                      onClick={() => setSelectedChartTypes(REPORT_CHART_OPTIONS.map((c) => c.id))}
+                      className="font-semibold text-violet-700 hover:underline"
+                    >
+                      Pilih Semua Diagram
+                    </button>
+                    <span className="text-violet-300">|</span>
+                    <button
+                      type="button"
+                      onClick={() => setSelectedChartTypes([])}
+                      className="text-slate-500 hover:text-slate-700"
+                    >
+                      Kosongkan
+                    </button>
+                  </div>
                 </div>
-                <div className="max-h-48 overflow-y-auto space-y-0.5 pt-1">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setSelectedClasses([]);
-                      setClassDropdownOpen(false);
-                    }}
-                    className={`w-full text-left px-2.5 py-1.5 rounded-lg text-sm transition-colors ${
-                      selectedClasses.length === 0
-                        ? 'bg-indigo-50 text-indigo-700 font-semibold'
-                        : 'text-slate-600 hover:bg-slate-50'
-                    }`}
-                  >
-                    --Pilih Kelas--
-                  </button>
-                  {classOptions.map((cls) => {
-                    const mappedSubjs = getSubjectsAssignedToClassFromTeachers(
-                      teachers,
-                      cls,
-                      activeTeacher
-                    );
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5">
+                  {REPORT_CHART_OPTIONS.map((opt) => {
+                    const checked = selectedChartTypes.includes(opt.id);
                     return (
                       <label
-                        key={cls}
-                        className="flex items-center gap-2.5 px-2.5 py-1.5 rounded-lg hover:bg-slate-50 cursor-pointer text-sm text-slate-800"
+                        key={opt.id}
+                        className={`flex items-start gap-2 p-2.5 rounded-lg border cursor-pointer transition-colors ${
+                          checked
+                            ? 'bg-white border-violet-400 shadow-2xs'
+                            : 'bg-white/60 border-slate-200 hover:bg-white'
+                        }`}
                       >
                         <input
                           type="checkbox"
-                          checked={selectedClasses.includes(cls)}
-                          onChange={() => toggleClassSelection(cls)}
-                          className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-600"
+                          checked={checked}
+                          onChange={() => toggleChartTypeSelection(opt.id)}
+                          className="mt-0.5 rounded border-slate-300 text-violet-600 focus:ring-violet-600"
                         />
-                        <span className="truncate">
-                          {isSpecialClass(cls, settings.specialClassMemberships)
-                            ? `${cls} (Khusus)`
-                            : cls}
-                        </span>
-                        {mappedSubjs.length > 0 && (
-                          <span className="ml-auto text-[10px] px-1.5 py-0.5 rounded bg-indigo-50 border border-indigo-200 text-indigo-700 font-medium truncate max-w-[110px]">
-                            {mappedSubjs.join(', ')}
-                          </span>
-                        )}
+                        <div className="min-w-0">
+                          <p className="text-xs font-semibold text-slate-900 leading-tight">{opt.label}</p>
+                          <p className="text-[11px] text-slate-500 mt-0.5 leading-snug">{opt.description}</p>
+                        </div>
                       </label>
                     );
                   })}
@@ -4163,452 +5449,603 @@ export function ReportsView({
               </div>
             )}
           </div>
+        )}
 
-          <div className="relative" ref={subjectDropdownRef}>
-            <span className="block text-xs font-semibold text-slate-700 mb-1.5">
-              Mata Pelajaran{' '}
-              <span className="text-[11px] font-semibold text-indigo-600">
-                {autoSubjectFromTeachers ? '(Otomatis · Data Guru)' : '(Filter Manual)'}
-              </span>
-            </span>
-            <button
-              type="button"
-              onClick={() => setSubjectDropdownOpen((o) => !o)}
-              className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg bg-white text-left flex items-center justify-between gap-2 focus:outline-none focus:border-indigo-600"
-            >
-              <span className="truncate text-slate-800">
-                {autoSubjectFromTeachers
-                  ? effectiveSelectedSubjects.length > 0
-                    ? `Otomatis: ${effectiveSelectedSubjects.join(', ')}`
-                    : 'Otomatis sesuai Data Guru'
-                  : selectedSubjects.length === 0
-                  ? '--Pilih Mapel--'
-                  : selectedSubjects.length === subjectOptions.length && subjectOptions.length > 0
-                  ? `Semua Mata Pelajaran (${subjectOptions.length})`
-                  : selectedSubjects.join(', ')}
-              </span>
-              <ChevronDown className="w-4 h-4 text-slate-400 shrink-0" />
-            </button>
-
-            {subjectDropdownOpen && (
-              <div className="absolute left-0 right-0 mt-1.5 z-30 bg-white border border-slate-200 rounded-xl shadow-lg p-2 space-y-1">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setAutoSubjectFromTeachers(true);
-                    setSubjectDropdownOpen(false);
-                  }}
-                  className={`w-full text-left px-2.5 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
-                    autoSubjectFromTeachers
-                      ? 'bg-indigo-50 text-indigo-700 border border-indigo-200'
-                      : 'bg-slate-50 text-slate-700 hover:bg-indigo-50 hover:text-indigo-700'
-                  }`}
-                >
-                  ✓ Otomatis sesuai Data Guru per Kelas
-                </button>
-                <div className="flex items-center justify-between px-2 py-1 border-b border-slate-100 text-xs">
+        {/* Tab 2: Periode & Kertas */}
+        {activeReportTab === 'period' && (
+          <div className="space-y-4">
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-end">
+              <div className="lg:col-span-8 grid grid-cols-1 min-[430px]:grid-cols-2 sm:flex sm:flex-wrap sm:items-end gap-2.5">
+                <div>
+                  <label htmlFor="rep-year" className="block text-xs font-semibold text-slate-700 mb-1">
+                    Tahun Ajaran
+                  </label>
+                  <select
+                    id="rep-year"
+                    value={reportAcademicYear}
+                    onChange={(e) => setReportAcademicYear(e.target.value)}
+                    className="w-full sm:w-auto px-3 py-2 text-xs sm:text-sm border border-slate-200 rounded-lg bg-white focus:outline-none focus:border-indigo-600 font-medium text-slate-800"
+                  >
+                    {reportYearOptions.map((yr) => (
+                      <option key={yr} value={yr}>
+                        {yr}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label htmlFor="rep-sem" className="block text-xs font-semibold text-slate-700 mb-1">
+                    Semester
+                  </label>
+                  <select
+                    id="rep-sem"
+                    value={reportSemester}
+                    onChange={(e) => setReportSemester(e.target.value as SemesterType)}
+                    className="w-full sm:w-auto px-3 py-2 text-xs sm:text-sm border border-slate-200 rounded-lg bg-white focus:outline-none focus:border-indigo-600 font-medium text-slate-800"
+                  >
+                    <option value="Ganjil">Ganjil</option>
+                    <option value="Genap">Genap</option>
+                  </select>
+                </div>
+                <div>
+                  <label htmlFor="rep-start" className="block text-xs font-semibold text-slate-700 mb-1">
+                    Tanggal Mulai
+                  </label>
+                  <input
+                    id="rep-start"
+                    type="date"
+                    value={startDate}
+                    onChange={(e) => setStartDate(e.target.value)}
+                    className="w-full sm:w-auto px-3 py-1.5 text-xs sm:text-sm border border-slate-200 rounded-lg focus:outline-none focus:border-indigo-600"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="rep-end" className="block text-xs font-semibold text-slate-700 mb-1">
+                    Tanggal Selesai
+                  </label>
+                  <input
+                    id="rep-end"
+                    type="date"
+                    value={endDate}
+                    onChange={(e) => setEndDate(e.target.value)}
+                    className="w-full sm:w-auto px-3 py-1.5 text-xs sm:text-sm border border-slate-200 rounded-lg focus:outline-none focus:border-indigo-600"
+                  />
+                </div>
+                <div className="min-[430px]:col-span-2 flex flex-wrap items-center gap-1.5">
                   <button
                     type="button"
-                    onClick={() => {
-                      setAutoSubjectFromTeachers(false);
-                      setSelectedSubjects(subjectOptions);
-                    }}
-                    className="font-semibold text-indigo-600 hover:underline"
+                    onClick={() => applyDatePreset('thisMonth')}
+                    className="flex-1 sm:flex-none justify-center min-h-[44px] sm:min-h-0 app-pressable px-2.5 py-2 rounded-lg border border-slate-200 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap inline-flex items-center"
                   >
-                    Pilih Semua Manual
+                    Bulan Ini
                   </button>
                   <button
                     type="button"
-                    onClick={() => {
-                      setAutoSubjectFromTeachers(false);
-                      setSelectedSubjects([]);
-                    }}
-                    className="text-slate-500 hover:text-slate-700"
+                    onClick={() => applyDatePreset('lastMonth')}
+                    className="flex-1 sm:flex-none justify-center min-h-[44px] sm:min-h-0 app-pressable px-2.5 py-2 rounded-lg border border-slate-200 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap inline-flex items-center"
                   >
-                    Kosongkan
+                    Bulan Lalu
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => applyDatePreset('reset')}
+                    className="flex-1 sm:flex-none justify-center min-h-[44px] sm:min-h-0 app-pressable px-2.5 py-2 rounded-lg border border-slate-200 text-xs font-medium text-slate-500 hover:bg-slate-50 inline-flex items-center gap-1 whitespace-nowrap"
+                  >
+                    <RotateCcw className="w-3 h-3" />
+                    Reset
                   </button>
                 </div>
-                <div className="max-h-48 overflow-y-auto space-y-0.5 pt-1">
-                  {subjectOptions.map((subj) => (
-                    <label
-                      key={subj}
-                      className="flex items-center gap-2.5 px-2.5 py-1.5 rounded-lg hover:bg-slate-50 cursor-pointer text-sm text-slate-800"
-                    >
-                      <input
-                        type="checkbox"
-                        checked={
-                          autoSubjectFromTeachers
-                            ? effectiveSelectedSubjects.includes(subj)
-                            : selectedSubjects.includes(subj)
-                        }
-                        onChange={() => toggleSubjectSelection(subj)}
-                        className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-600"
-                      />
-                      <span>{subj}</span>
+              </div>
+
+              <div className="lg:col-span-4 grid grid-cols-1 min-[400px]:grid-cols-2 gap-3">
+                <div>
+                  <label htmlFor="rep-paper" className="block text-xs font-semibold text-slate-700 mb-1">
+                    Ukuran Kertas
+                  </label>
+                  <select
+                    id="rep-paper"
+                    value={paperSize}
+                    onChange={(e) => setPaperSize(e.target.value as PaperSizeId | '')}
+                    className="w-full px-3 py-2 text-xs sm:text-sm border border-slate-200 rounded-lg bg-white focus:outline-none focus:border-indigo-600"
+                  >
+                    <option value="">--Pilih Ukuran--</option>
+                    {(Object.keys(PAPER_SIZE_CONFIG) as PaperSizeId[]).map((key) => (
+                      <option key={key} value={key}>
+                        {PAPER_SIZE_CONFIG[key].label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label htmlFor="rep-font" className="block text-xs font-semibold text-slate-700 mb-1">
+                    Jenis Huruf Cetak
+                  </label>
+                  <select
+                    id="rep-font"
+                    value={fontFamily}
+                    onChange={(e) => setFontFamily(e.target.value as PrintFontFamily | '')}
+                    className="w-full px-3 py-2 text-xs sm:text-sm border border-slate-200 rounded-lg bg-white focus:outline-none focus:border-indigo-600"
+                  >
+                    <option value="">--Pilih Huruf--</option>
+                    {FONT_OPTIONS.map((f) => (
+                      <option key={f} value={f} style={{ fontFamily: f }}>
+                        {f}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-3 pt-3 border-t border-slate-100 text-xs sm:text-sm">
+              <div className="flex flex-wrap items-center gap-4">
+                <label className="inline-flex items-center gap-2 cursor-pointer text-slate-800 font-semibold">
+                  <input
+                    type="checkbox"
+                    checked={showCover}
+                    onChange={(e) => setShowCover(e.target.checked)}
+                    className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-600"
+                  />
+                  Halaman Cover Laporan
+                </label>
+                <label className="inline-flex items-center gap-2 cursor-pointer text-slate-700">
+                  <input
+                    type="checkbox"
+                    checked={showKop}
+                    onChange={(e) => setShowKop(e.target.checked)}
+                    className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-600"
+                  />
+                  Kop Surat Dinas
+                </label>
+                <label className="inline-flex items-center gap-2 cursor-pointer text-slate-700">
+                  <input
+                    type="checkbox"
+                    checked={showTtdKepsek}
+                    onChange={(e) => setShowTtdKepsek(e.target.checked)}
+                    className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-600"
+                  />
+                  TTD Kepala Sekolah
+                </label>
+                <label className="inline-flex items-center gap-2 cursor-pointer text-slate-700">
+                  <input
+                    type="checkbox"
+                    checked={showTtdGuru}
+                    onChange={(e) => setShowTtdGuru(e.target.checked)}
+                    className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-600"
+                  />
+                  TTD Pemilik Akun
+                </label>
+              </div>
+
+              <div className="inline-flex items-center gap-1.5">
+                <div
+                  className="inline-flex items-center p-1 bg-slate-100 rounded-lg text-xs"
+                  title="Orientasi kertas default untuk seluruh halaman yang tidak diatur khusus"
+                >
+                  <button
+                    type="button"
+                    onClick={() => setOrientation('portrait')}
+                    className={`px-2.5 py-1 rounded-md font-medium transition-colors ${
+                      orientation === 'portrait'
+                        ? 'bg-white text-slate-900 shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    Portrait
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setOrientation('landscape')}
+                    className={`px-2.5 py-1 rounded-md font-medium transition-colors ${
+                      orientation === 'landscape'
+                        ? 'bg-white text-slate-900 shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    Landscape
+                  </button>
+                </div>
+                {customOrientationKeys.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={resetAllSheetOrientations}
+                    title="Kembalikan seluruh halaman kustom agar mengikuti orientasi default global"
+                    className="px-2 py-1 rounded-md border border-amber-200 bg-amber-50 hover:bg-amber-100 text-amber-800 text-[11px] font-semibold transition-colors whitespace-nowrap"
+                  >
+                    Reset {customOrientationKeys.length} kustom
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {/* Cover Page Customization (Per-User / Auto-Synced) */}
+            {showCover && (
+              <div className="rounded-xl border border-indigo-200 bg-indigo-50/50 p-3.5 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="inline-flex items-center gap-2 text-xs font-bold text-indigo-950">
+                    <BookOpen className="w-4 h-4 text-indigo-600 shrink-0" />
+                    <span>Pengaturan Halaman Cover Laporan (Otomatis per User / Dapat Disesuaikan)</span>
+                  </div>
+                  <span className="text-[11px] text-indigo-800">
+                    Pengajar aktif: <strong>{coverData.teacherName}</strong>
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
+                  <div>
+                    <label htmlFor="rep-cover-title" className="block font-semibold text-slate-700 mb-1">
+                      Judul Utama Cover (Per Baris)
                     </label>
-                  ))}
+                    <textarea
+                      id="rep-cover-title"
+                      rows={3}
+                      value={coverTitle}
+                      onChange={(e) => setCoverTitle(e.target.value)}
+                      placeholder={'JURNAL PEMBELAJARAN\nPRESENSI DAFTAR NILAI\nSISWA'}
+                      className="w-full px-2.5 py-1.5 text-xs border border-slate-200 rounded-lg bg-white focus:outline-none focus:border-indigo-600"
+                    />
+                  </div>
+
+                  <div className="space-y-2.5">
+                    <div>
+                      <label htmlFor="rep-cover-teacher-label" className="block font-semibold text-slate-700 mb-1">
+                        Label Pengajar (Kosong = Otomatis Peran)
+                      </label>
+                      <input
+                        id="rep-cover-teacher-label"
+                        type="text"
+                        value={coverTeacherLabel}
+                        onChange={(e) => setCoverTeacherLabel(e.target.value)}
+                        placeholder="Contoh: Pengajar: / Wali Kelas: / Guru BK:"
+                        className="w-full px-2.5 py-1.5 text-xs border border-slate-200 rounded-lg bg-white focus:outline-none focus:border-indigo-600"
+                      />
+                    </div>
+                    <div>
+                      <span className="block font-semibold text-slate-700 mb-1">
+                        Penulisan Semester Ganjil di Cover
+                      </span>
+                      <div className="inline-flex items-center p-0.5 bg-white border border-slate-200 rounded-lg text-xs">
+                        <button
+                          type="button"
+                          onClick={() => setCoverSemesterStyle('GASAL')}
+                          className={`px-2.5 py-1 rounded-md font-semibold transition-colors ${
+                            coverSemesterStyle === 'GASAL'
+                              ? 'bg-indigo-600 text-white'
+                              : 'text-slate-600 hover:text-slate-900'
+                          }`}
+                        >
+                          Semester GASAL
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setCoverSemesterStyle('GANJIL')}
+                          className={`px-2.5 py-1 rounded-md font-semibold transition-colors ${
+                            coverSemesterStyle === 'GANJIL'
+                              ? 'bg-indigo-600 text-white'
+                              : 'text-slate-600 hover:text-slate-900'
+                          }`}
+                        >
+                          Semester GANJIL
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div>
+                    <label htmlFor="rep-cover-extra" className="block font-semibold text-slate-700 mb-1">
+                      Baris Tambahan Cover (Opsional, 1 per baris)
+                    </label>
+                    <textarea
+                      id="rep-cover-extra"
+                      rows={3}
+                      value={coverExtraLines}
+                      onChange={(e) => setCoverExtraLines(e.target.value)}
+                      placeholder={'Kokurikuler : X E 4\nTKA : Antropologi'}
+                      className="w-full px-2.5 py-1.5 text-xs border border-slate-200 rounded-lg bg-white focus:outline-none focus:border-indigo-600"
+                    />
+                    <p className="text-[10px] text-slate-500 mt-1">
+                      Mapel &amp; kelas utama otomatis diambil dari data guru aktif; isi di sini untuk menambah atau menimpa baris tertentu (format: Label : Isi).
+                    </p>
+                  </div>
+                </div>
+
+                {/* Free Cover Layout & Size Fine-Tuning Bar */}
+                <div className="pt-2.5 border-t border-indigo-200/80 space-y-2.5 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="inline-flex items-center gap-1.5 font-semibold text-indigo-950">
+                      <Move className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
+                      Atur Posisi &amp; Ukuran Bebas Elemen Cover (bisa langsung ditarik-tarik &amp; diperbesar/kecilkan di pratinjau bawah)
+                    </span>
+                    <button
+                      type="button"
+                      onClick={resetCoverLayout}
+                      className="px-2.5 py-1 rounded-md border border-indigo-200 bg-white hover:bg-indigo-100/70 text-indigo-700 text-[11px] font-semibold inline-flex items-center gap-1 whitespace-nowrap"
+                    >
+                      <RotateCcw className="w-3 h-3" />
+                      Reset Tata Letak Cover
+                    </button>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {COVER_ELEMENT_IDS.map((id) => {
+                      const active = selectedCoverBlock === id;
+                      return (
+                        <button
+                          key={id}
+                          type="button"
+                          onClick={() => setSelectedCoverBlock((prev) => (prev === id ? null : id))}
+                          className={`px-2.5 py-1 rounded-md border text-[11px] font-semibold transition-colors whitespace-nowrap ${
+                            active
+                              ? 'bg-indigo-600 text-white border-indigo-600'
+                              : 'bg-white text-slate-700 border-slate-200 hover:border-indigo-300 hover:bg-indigo-50'
+                          }`}
+                        >
+                          {COVER_ELEMENT_LABELS[id].label}
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {selectedCoverBlock && (() => {
+                    const tr = coverLayout[selectedCoverBlock];
+                    const meta = COVER_ELEMENT_LABELS[selectedCoverBlock];
+                    return (
+                      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5 bg-white rounded-lg border border-indigo-200 p-2.5">
+                        <div className="space-y-1">
+                          <div className="flex items-center justify-between text-[11px] font-semibold text-slate-700 tabular-nums">
+                            <span>Kiri X ({tr.x.toFixed(1)}%)</span>
+                            <div className="inline-flex items-center gap-1">
+                              <button
+                                type="button"
+                                onClick={() => updateCoverBlock(selectedCoverBlock, { x: tr.x - 1 })}
+                                className="w-5 h-5 rounded border border-slate-200 bg-slate-50 hover:bg-slate-100 font-bold"
+                              >
+                                -
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => updateCoverBlock(selectedCoverBlock, { x: tr.x + 1 })}
+                                className="w-5 h-5 rounded border border-slate-200 bg-slate-50 hover:bg-slate-100 font-bold"
+                              >
+                                +
+                              </button>
+                            </div>
+                          </div>
+                          <input
+                            type="range"
+                            min={0}
+                            max={92}
+                            step={0.5}
+                            value={tr.x}
+                            onChange={(e) =>
+                              updateCoverBlock(selectedCoverBlock, { x: Number(e.target.value) })
+                            }
+                            aria-label="Posisi horizontal elemen cover"
+                            className="w-full accent-indigo-600"
+                          />
+                        </div>
+
+                        <div className="space-y-1">
+                          <div className="flex items-center justify-between text-[11px] font-semibold text-slate-700 tabular-nums">
+                            <span>Atas Y ({tr.y.toFixed(1)}%)</span>
+                            <div className="inline-flex items-center gap-1">
+                              <button
+                                type="button"
+                                onClick={() => updateCoverBlock(selectedCoverBlock, { y: tr.y - 1 })}
+                                className="w-5 h-5 rounded border border-slate-200 bg-slate-50 hover:bg-slate-100 font-bold"
+                              >
+                                -
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => updateCoverBlock(selectedCoverBlock, { y: tr.y + 1 })}
+                                className="w-5 h-5 rounded border border-slate-200 bg-slate-50 hover:bg-slate-100 font-bold"
+                              >
+                                +
+                              </button>
+                            </div>
+                          </div>
+                          <input
+                            type="range"
+                            min={0}
+                            max={94}
+                            step={0.5}
+                            value={tr.y}
+                            onChange={(e) =>
+                              updateCoverBlock(selectedCoverBlock, { y: Number(e.target.value) })
+                            }
+                            aria-label="Posisi vertikal elemen cover"
+                            className="w-full accent-indigo-600"
+                          />
+                        </div>
+
+                        <div className="space-y-1">
+                          <div className="flex items-center justify-between text-[11px] font-semibold text-slate-700 tabular-nums">
+                            <span>Skala ({Math.round(tr.scale * 100)}%)</span>
+                            <div className="inline-flex items-center gap-1">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  updateCoverBlock(selectedCoverBlock, { scale: tr.scale - 0.05 })
+                                }
+                                className="w-5 h-5 rounded border border-slate-200 bg-slate-50 hover:bg-slate-100 font-bold"
+                              >
+                                -
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  updateCoverBlock(selectedCoverBlock, { scale: tr.scale + 0.05 })
+                                }
+                                className="w-5 h-5 rounded border border-slate-200 bg-slate-50 hover:bg-slate-100 font-bold"
+                              >
+                                +
+                              </button>
+                            </div>
+                          </div>
+                          <input
+                            type="range"
+                            min={45}
+                            max={240}
+                            step={2}
+                            value={Math.round(tr.scale * 100)}
+                            onChange={(e) =>
+                              updateCoverBlock(selectedCoverBlock, {
+                                scale: Number(e.target.value) / 100,
+                              })
+                            }
+                            aria-label="Skala ukuran elemen cover"
+                            className="w-full accent-indigo-600"
+                          />
+                        </div>
+
+                        {meta.resizableWidth && typeof tr.widthPct === 'number' && (
+                          <div className="space-y-1">
+                            <div className="flex items-center justify-between text-[11px] font-semibold text-slate-700 tabular-nums">
+                              <span>Lebar ({tr.widthPct.toFixed(0)}%)</span>
+                              <div className="inline-flex items-center gap-1">
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    updateCoverBlock(selectedCoverBlock, {
+                                      widthPct: (tr.widthPct ?? 75) - 2,
+                                    })
+                                  }
+                                  className="w-5 h-5 rounded border border-slate-200 bg-slate-50 hover:bg-slate-100 font-bold"
+                                >
+                                  -
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    updateCoverBlock(selectedCoverBlock, {
+                                      widthPct: (tr.widthPct ?? 75) + 2,
+                                    })
+                                  }
+                                  className="w-5 h-5 rounded border border-slate-200 bg-slate-50 hover:bg-slate-100 font-bold"
+                                >
+                                  +
+                                </button>
+                              </div>
+                            </div>
+                            <input
+                              type="range"
+                              min={20}
+                              max={96}
+                              step={1}
+                              value={tr.widthPct}
+                              onChange={(e) =>
+                                updateCoverBlock(selectedCoverBlock, {
+                                  widthPct: Number(e.target.value),
+                                })
+                              }
+                              aria-label="Lebar kotak elemen cover"
+                              className="w-full accent-indigo-600"
+                            />
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
                 </div>
               </div>
             )}
-          </div>
 
-          <div>
-            <label htmlFor="rep-paper" className="block text-xs font-semibold text-slate-700 mb-1.5">
-              Ukuran Kertas
-            </label>
-            <select
-              id="rep-paper"
-              value={paperSize}
-              onChange={(e) => setPaperSize(e.target.value as PaperSizeId | '')}
-              className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg bg-white focus:outline-none focus:border-indigo-600"
-            >
-              <option value="">--Pilih Ukuran Kertas--</option>
-              {(Object.keys(PAPER_SIZE_CONFIG) as PaperSizeId[]).map((key) => (
-                <option key={key} value={key}>
-                  {PAPER_SIZE_CONFIG[key].label}
-                </option>
-              ))}
-            </select>
-          </div>
-
-          <div>
-            <label htmlFor="rep-font" className="block text-xs font-semibold text-slate-700 mb-1.5">
-              Jenis Huruf Cetak
-            </label>
-            <select
-              id="rep-font"
-              value={fontFamily}
-              onChange={(e) => setFontFamily(e.target.value as PrintFontFamily | '')}
-              className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg bg-white focus:outline-none focus:border-indigo-600"
-            >
-              <option value="">--Pilih Jenis Huruf--</option>
-              {FONT_OPTIONS.map((f) => (
-                <option key={f} value={f} style={{ fontFamily: f }}>
-                  {f}
-                </option>
-              ))}
-            </select>
-          </div>
-        </div>
-
-        {/* Row 2: Tahun Ajaran, Semester, Date Range + Toggles */}
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 pt-2 border-t border-slate-100 items-end">
-          <div className="lg:col-span-7 flex flex-wrap items-end gap-2.5">
-            <div>
-              <label htmlFor="rep-year" className="block text-xs font-semibold text-slate-700 mb-1">
-                Tahun Ajaran
-              </label>
-              <select
-                id="rep-year"
-                value={reportAcademicYear}
-                onChange={(e) => setReportAcademicYear(e.target.value)}
-                className="px-3 py-1.5 text-xs sm:text-sm border border-slate-200 rounded-lg bg-white focus:outline-none focus:border-indigo-600 font-medium text-slate-800"
-              >
-                {reportYearOptions.map((yr) => (
-                  <option key={yr} value={yr}>
-                    {yr}
-                  </option>
-                ))}
-              </select>
-            </div>
-            <div>
-              <label htmlFor="rep-sem" className="block text-xs font-semibold text-slate-700 mb-1">
-                Semester
-              </label>
-              <select
-                id="rep-sem"
-                value={reportSemester}
-                onChange={(e) => setReportSemester(e.target.value as SemesterType)}
-                className="px-3 py-1.5 text-xs sm:text-sm border border-slate-200 rounded-lg bg-white focus:outline-none focus:border-indigo-600 font-medium text-slate-800"
-              >
-                <option value="Ganjil">Ganjil</option>
-                <option value="Genap">Genap</option>
-              </select>
-            </div>
-            <div>
-              <label htmlFor="rep-start" className="block text-xs font-semibold text-slate-700 mb-1">
-                Tanggal Mulai
-              </label>
-              <input
-                id="rep-start"
-                type="date"
-                value={startDate}
-                onChange={(e) => setStartDate(e.target.value)}
-                className="px-3 py-1.5 text-xs sm:text-sm border border-slate-200 rounded-lg focus:outline-none focus:border-indigo-600"
-              />
-            </div>
-            <div>
-              <label htmlFor="rep-end" className="block text-xs font-semibold text-slate-700 mb-1">
-                Tanggal Selesai
-              </label>
-              <input
-                id="rep-end"
-                type="date"
-                value={endDate}
-                onChange={(e) => setEndDate(e.target.value)}
-                className="px-3 py-1.5 text-xs sm:text-sm border border-slate-200 rounded-lg focus:outline-none focus:border-indigo-600"
-              />
-            </div>
-            <div className="flex items-center gap-1.5">
-              <button
-                type="button"
-                onClick={() => applyDatePreset('thisMonth')}
-                className="px-2.5 py-1.5 rounded-lg border border-slate-200 text-xs font-medium text-slate-700 hover:bg-slate-50"
-              >
-                Bulan Ini
-              </button>
-              <button
-                type="button"
-                onClick={() => applyDatePreset('lastMonth')}
-                className="px-2.5 py-1.5 rounded-lg border border-slate-200 text-xs font-medium text-slate-700 hover:bg-slate-50"
-              >
-                Bulan Lalu
-              </button>
-              <button
-                type="button"
-                onClick={() => applyDatePreset('reset')}
-                className="px-2.5 py-1.5 rounded-lg border border-slate-200 text-xs font-medium text-slate-500 hover:bg-slate-50 inline-flex items-center gap-1"
-              >
-                <RotateCcw className="w-3 h-3" />
-                Reset
-              </button>
-            </div>
-          </div>
-
-          <div className="lg:col-span-5 flex flex-wrap items-center lg:justify-end gap-4 text-xs sm:text-sm">
-            <label className="inline-flex items-center gap-2 cursor-pointer text-slate-700">
-              <input
-                type="checkbox"
-                checked={showKop}
-                onChange={(e) => setShowKop(e.target.checked)}
-                className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-600"
-              />
-              Kop Surat Dinas
-            </label>
-            <label className="inline-flex items-center gap-2 cursor-pointer text-slate-700">
-              <input
-                type="checkbox"
-                checked={showTtdKepsek}
-                onChange={(e) => setShowTtdKepsek(e.target.checked)}
-                className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-600"
-              />
-              TTD Kepala Sekolah
-            </label>
-            <label className="inline-flex items-center gap-2 cursor-pointer text-slate-700">
-              <input
-                type="checkbox"
-                checked={showTtdGuru}
-                onChange={(e) => setShowTtdGuru(e.target.checked)}
-                className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-600"
-              />
-              TTD Pemilik Akun
-            </label>
-            <div className="inline-flex items-center gap-1.5">
-              <div
-                className="inline-flex items-center p-1 bg-slate-100 rounded-lg text-xs"
-                title="Orientasi kertas default untuk seluruh halaman yang tidak diatur khusus"
-              >
-                <button
-                  type="button"
-                  onClick={() => setOrientation('portrait')}
-                  className={`px-2.5 py-1 rounded-md font-medium transition-colors ${
-                    orientation === 'portrait'
-                      ? 'bg-white text-slate-900 shadow-xs'
-                      : 'text-slate-600 hover:text-slate-900'
-                  }`}
-                >
-                  Portrait
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setOrientation('landscape')}
-                  className={`px-2.5 py-1 rounded-md font-medium transition-colors ${
-                    orientation === 'landscape'
-                      ? 'bg-white text-slate-900 shadow-xs'
-                      : 'text-slate-600 hover:text-slate-900'
-                  }`}
-                >
-                  Landscape
-                </button>
-              </div>
-              {customOrientationKeys.length > 0 && (
-                <button
-                  type="button"
-                  onClick={resetAllSheetOrientations}
-                  title="Kembalikan seluruh halaman kustom agar mengikuti orientasi default global"
-                  className="px-2 py-1 rounded-md border border-amber-200 bg-amber-50 hover:bg-amber-100 text-amber-800 text-[11px] font-semibold transition-colors"
-                >
-                  Reset {customOrientationKeys.length} kustom
-                </button>
-              )}
-            </div>
-          </div>
-        </div>
-
-        {/* Chart Types Panel when Laporan Grafis & Diagram is selected */}
-        {includeCharts && (
-          <div className="rounded-xl border border-violet-200 bg-violet-50/70 p-3.5 space-y-2.5">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                <BarChart3 className="w-4 h-4 text-violet-700" />
-                <span className="text-xs font-bold text-violet-950">
-                  Pilihan Jenis Grafik &amp; Diagram Laporan ({selectedChartTypes.length}/{REPORT_CHART_OPTIONS.length})
+            {/* Live Effective School Days Summary Banner */}
+            <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="font-semibold text-emerald-950 inline-flex items-center gap-1.5">
+                <CalendarDays className="w-4 h-4 text-emerald-700 shrink-0" />
+                <span>
+                  Hari Efektif Sekolah ({formatShortDateId(reportEffectiveDays.startDate)} – {formatShortDateId(reportEffectiveDays.endDate)} · Mode {settings.effectiveDayMode === '6-hari' ? '6 Hari' : '5 Hari'}):
                 </span>
               </div>
-              <div className="flex items-center gap-2 text-xs">
-                <button
-                  type="button"
-                  onClick={() => setSelectedChartTypes(REPORT_CHART_OPTIONS.map((c) => c.id))}
-                  className="font-semibold text-violet-700 hover:underline"
-                >
-                  Pilih Semua Diagram
-                </button>
-                <span className="text-violet-300">|</span>
-                <button
-                  type="button"
-                  onClick={() => setSelectedChartTypes([])}
-                  className="text-slate-500 hover:text-slate-700"
-                >
-                  Kosongkan
-                </button>
+              <div className="flex flex-wrap items-center gap-2 tabular-nums text-emerald-900">
+                <span>Hari Kerja: <strong>{reportEffectiveDays.schoolWeekdays}</strong> hr</span>
+                <span>· Libur: <strong>{reportEffectiveDays.holidayWeekdayCount}</strong> hr</span>
+                <span className="px-2 py-0.5 rounded bg-emerald-100 border border-emerald-200 font-bold text-emerald-800">
+                  Efektif: {reportEffectiveDays.effectiveDays} hr ({reportEffectiveDays.effectivePercent}%)
+                </span>
               </div>
-            </div>
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5">
-              {REPORT_CHART_OPTIONS.map((opt) => {
-                const checked = selectedChartTypes.includes(opt.id);
-                return (
-                  <label
-                    key={opt.id}
-                    className={`flex items-start gap-2 p-2.5 rounded-lg border cursor-pointer transition-colors ${
-                      checked
-                        ? 'bg-white border-violet-400 shadow-2xs'
-                        : 'bg-white/60 border-slate-200 hover:bg-white'
-                    }`}
-                  >
-                    <input
-                      type="checkbox"
-                      checked={checked}
-                      onChange={() => toggleChartTypeSelection(opt.id)}
-                      className="mt-0.5 rounded border-slate-300 text-violet-600 focus:ring-violet-600"
-                    />
-                    <div className="min-w-0">
-                      <p className="text-xs font-semibold text-slate-900 leading-tight">{opt.label}</p>
-                      <p className="text-[11px] text-slate-500 mt-0.5 leading-snug">{opt.description}</p>
-                    </div>
-                  </label>
-                );
-              })}
             </div>
           </div>
         )}
 
-        {/* Row 3: Pemilik Akun Pengesah + Posisi Blok Pengesahan Bebas + Stempel */}
-        <div className="pt-3 border-t border-slate-100 space-y-3">
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-4 items-end">
-            <div>
-              <label htmlFor="rep-signer" className="block text-xs font-semibold text-slate-700 mb-1.5">
-                <UserCheck className="w-3.5 h-3.5 inline mr-1 text-indigo-600" />
-                Akun Penanda Tangan & Pemilik Stempel
-              </label>
-              <select
-                id="rep-signer"
-                value={signerAccountId}
-                onChange={(e) => {
-                  const nextId = e.target.value;
-                  setSignerAccountId(nextId);
-                  if (canSelectAnyTeacherOrSigner && nextId && nextId !== '__AUTO__') {
-                    const matchedTeacher = findTeacherForAccount(nextId);
-                    if (
-                      matchedTeacher &&
-                      (getTeacherSubjects(matchedTeacher).length > 0 ||
-                        getAllTeacherClasses(matchedTeacher).length > 0)
-                    ) {
-                      applyTeacherPrintPreset(matchedTeacher.id, true);
-                    }
-                  }
-                }}
-                className="w-full px-3 py-2 text-xs sm:text-sm border border-slate-200 rounded-lg bg-white focus:outline-none focus:border-indigo-600"
-              >
-                {canSelectAnyTeacherOrSigner && (
-                  <option value="">--Pilih Penandatangan--</option>
-                )}
-                <option value="__AUTO__">Otomatis Sesuai Akun Login ({activeSigner.name})</option>
-                {(canSelectAnyTeacherOrSigner
-                  ? accounts
-                  : roleScope.matchedAccount
-                  ? [roleScope.matchedAccount]
-                  : []
-                ).map((acc) => (
-                  <option key={acc.id} value={acc.id}>
-                    {acc.name} — {acc.role}
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            <div>
-              <label htmlFor="rep-sig-preset" className="block text-xs font-semibold text-slate-700 mb-1.5">
-                <Move className="w-3.5 h-3.5 inline mr-1 text-indigo-600" />
-                Posisi Blok Pengesahan (TTD & Stempel)
-              </label>
-              <select
-                id="rep-sig-preset"
-                value={sigPos.preset}
-                onChange={(e) => handlePresetChange(e.target.value as SignatureLayoutPreset | '')}
-                className="w-full px-3 py-2 text-xs sm:text-sm border border-slate-200 rounded-lg bg-white focus:outline-none focus:border-indigo-600"
-              >
-                <option value="">--Pilih Posisi Blok--</option>
-                {PRESET_OPTIONS.map((p) => (
-                  <option key={p.id} value={p.id}>
-                    {p.label}
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            <div className="flex flex-wrap items-center gap-3 pb-0.5">
+        {/* Tab 3: TTD, Stempel & Kop */}
+        {activeReportTab === 'signature' && (
+          <div className="space-y-4">
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-4 items-end">
               <div>
-                <span className="block text-[11px] font-semibold text-slate-700 mb-1">
-                  Gambar TTD Digital
-                </span>
-                <div className="inline-flex items-center p-0.5 bg-slate-100 rounded-lg text-xs border border-slate-200">
-                  <button
-                    type="button"
-                    onClick={() => setShowSignatureImage(true)}
-                    className={`px-2.5 py-1 rounded-md font-semibold transition-colors ${
-                      showSignatureImage
-                        ? 'bg-white text-indigo-700 shadow-xs'
-                        : 'text-slate-600 hover:text-slate-900'
-                    }`}
-                  >
-                    Terlihat
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setShowSignatureImage(false)}
-                    className={`px-2.5 py-1 rounded-md font-semibold transition-colors ${
-                      !showSignatureImage
-                        ? 'bg-white text-rose-700 shadow-xs'
-                        : 'text-slate-600 hover:text-slate-900'
-                    }`}
-                  >
-                    Tidak
-                  </button>
-                </div>
+                <label htmlFor="rep-signer" className="block text-xs font-semibold text-slate-700 mb-1.5">
+                  <UserCheck className="w-3.5 h-3.5 inline mr-1 text-indigo-600" />
+                  Akun Penanda Tangan &amp; Pemilik Stempel
+                </label>
+                <select
+                  id="rep-signer"
+                  value={signerAccountId}
+                  onChange={(e) => {
+                    const nextId = e.target.value;
+                    setSignerAccountId(nextId);
+                    if (canSelectAnyTeacherOrSigner && nextId && nextId !== '__AUTO__') {
+                      const matchedTeacher = findTeacherForAccount(nextId);
+                      if (
+                        matchedTeacher &&
+                        (getTeacherSubjects(matchedTeacher).length > 0 ||
+                          getAllTeacherClasses(matchedTeacher).length > 0)
+                      ) {
+                        applyTeacherPrintPreset(matchedTeacher.id, true);
+                      }
+                    }
+                  }}
+                  className="w-full px-3 py-2 text-xs sm:text-sm border border-slate-200 rounded-lg bg-white focus:outline-none focus:border-indigo-600"
+                >
+                  {canSelectAnyTeacherOrSigner && (
+                    <option value="">--Pilih Penandatangan--</option>
+                  )}
+                  <option value="__AUTO__">Otomatis Sesuai Akun Login ({activeSigner.name})</option>
+                  {(canSelectAnyTeacherOrSigner
+                    ? accounts
+                    : roleScope.matchedAccount
+                    ? [roleScope.matchedAccount]
+                    : []
+                  ).map((acc) => (
+                    <option key={acc.id} value={acc.id}>
+                      {acc.name} — {acc.role}
+                    </option>
+                  ))}
+                </select>
               </div>
 
               <div>
-                <span className="block text-[11px] font-semibold text-slate-700 mb-1">
-                  <Stamp className="w-3 h-3 inline mr-1 text-indigo-600" />
-                  Stempel Sekolah (Khusus Kepala Sekolah)
-                </span>
-                <div className="inline-flex items-center gap-2">
+                <label htmlFor="rep-sig-preset" className="block text-xs font-semibold text-slate-700 mb-1.5">
+                  <Move className="w-3.5 h-3.5 inline mr-1 text-indigo-600" />
+                  Posisi Blok Pengesahan (TTD &amp; Stempel)
+                </label>
+                <select
+                  id="rep-sig-preset"
+                  value={sigPos.preset}
+                  onChange={(e) => handlePresetChange(e.target.value as SignatureLayoutPreset | '')}
+                  className="w-full px-3 py-2 text-xs sm:text-sm border border-slate-200 rounded-lg bg-white focus:outline-none focus:border-indigo-600"
+                >
+                  <option value="">--Pilih Posisi Blok--</option>
+                  {PRESET_OPTIONS.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-3 pb-0.5">
+                <div>
+                  <span className="block text-[11px] font-semibold text-slate-700 mb-1">
+                    Gambar TTD Digital
+                  </span>
                   <div className="inline-flex items-center p-0.5 bg-slate-100 rounded-lg text-xs border border-slate-200">
                     <button
                       type="button"
-                      onClick={() => updateSigPos({ showStamp: true, stampTarget: 'kepsek' })}
+                      onClick={() => setShowSignatureImage(true)}
                       className={`px-2.5 py-1 rounded-md font-semibold transition-colors ${
-                        sigPos.showStamp
+                        showSignatureImage
                           ? 'bg-white text-indigo-700 shadow-xs'
                           : 'text-slate-600 hover:text-slate-900'
                       }`}
@@ -4617,9 +6054,9 @@ export function ReportsView({
                     </button>
                     <button
                       type="button"
-                      onClick={() => updateSigPos({ showStamp: false, stampTarget: 'kepsek' })}
+                      onClick={() => setShowSignatureImage(false)}
                       className={`px-2.5 py-1 rounded-md font-semibold transition-colors ${
-                        !sigPos.showStamp
+                        !showSignatureImage
                           ? 'bg-white text-rose-700 shadow-xs'
                           : 'text-slate-600 hover:text-slate-900'
                       }`}
@@ -4627,47 +6064,63 @@ export function ReportsView({
                       Tidak
                     </button>
                   </div>
-                  <span className="text-[11px] font-medium text-indigo-700 bg-indigo-50 border border-indigo-200 px-2 py-1 rounded-md">
-                    Hanya Blok Kepsek
+                </div>
+
+                <div>
+                  <span className="block text-[11px] font-semibold text-slate-700 mb-1">
+                    <Stamp className="w-3 h-3 inline mr-1 text-indigo-600" />
+                    Stempel Sekolah (Khusus Kepala Sekolah)
                   </span>
+                  <div className="inline-flex items-center gap-2">
+                    <div className="inline-flex items-center p-0.5 bg-slate-100 rounded-lg text-xs border border-slate-200">
+                      <button
+                        type="button"
+                        onClick={() => updateSigPos({ showStamp: true, stampTarget: 'kepsek' })}
+                        className={`px-2.5 py-1 rounded-md font-semibold transition-colors ${
+                          sigPos.showStamp
+                            ? 'bg-white text-indigo-700 shadow-xs'
+                            : 'text-slate-600 hover:text-slate-900'
+                        }`}
+                      >
+                        Terlihat
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => updateSigPos({ showStamp: false, stampTarget: 'kepsek' })}
+                        className={`px-2.5 py-1 rounded-md font-semibold transition-colors ${
+                          !sigPos.showStamp
+                            ? 'bg-white text-rose-700 shadow-xs'
+                            : 'text-slate-600 hover:text-slate-900'
+                        }`}
+                      >
+                        Tidak
+                      </button>
+                    </div>
+                    <span className="text-[11px] font-medium text-indigo-700 bg-indigo-50 border border-indigo-200 px-2 py-1 rounded-md whitespace-nowrap">
+                      Hanya Blok Kepsek
+                    </span>
+                  </div>
                 </div>
               </div>
             </div>
-          </div>
 
-          <div className="bg-indigo-50/70 border border-indigo-200 rounded-xl p-3.5 space-y-3">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <button
-                type="button"
-                onClick={() => setSigPosExpanded((prev) => !prev)}
-                aria-expanded={sigPosExpanded}
-                className="flex items-center justify-between gap-3 text-left flex-1 min-w-0 group"
-              >
+            <div className="bg-indigo-50/70 border border-indigo-200 rounded-xl p-3.5 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="min-w-0">
                   <div className="flex flex-wrap items-center gap-2">
-                    <span className="text-xs font-semibold text-indigo-900 group-hover:text-indigo-700 transition-colors">
-                      Posisi &amp; Ukuran Bebas Gambar TTD / Stempel
+                    <span className="text-xs font-semibold text-indigo-900">
+                      Posisi &amp; Ukuran Bebas TTD, Stempel, dan Blok
                     </span>
                     <span className="text-[11px] text-indigo-700/80 tabular-nums">
-                      · TTD Kepsek {kepsekSigSizePx}px · TTD Guru {guruSigSizePx}px · Stempel {stampSizePx}px
+                      · TTD Kepsek {kepsekSigWidthPx ? `${kepsekSigWidthPx}×` : ''}{kepsekSigSizePx}px · TTD Guru {guruSigWidthPx ? `${guruSigWidthPx}×` : ''}{guruSigSizePx}px · Stempel {stampWidthPx !== stampSizePx ? `${stampWidthPx}×` : ''}{stampSizePx}px
                     </span>
                   </div>
                   <p className="text-[11px] text-indigo-700/80 mt-0.5">
-                    Seret gambar TTD / Stempel langsung di pratinjau bawah untuk memindahkan posisi, atau seret titik sudut kanan bawah gambar untuk memperbesar/memperkecil.
+                    Seret langsung gambar TTD, stempel, atau blok teks di pratinjau bawah untuk geser bebas. Tarik 4 sudut untuk ubah ukuran proporsional, atau tarik 4 sisi untuk menarik lebar/tinggi bebas.
                   </p>
                 </div>
-                <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-indigo-200 bg-white group-hover:bg-indigo-100/70 text-xs font-semibold text-indigo-700 whitespace-nowrap shrink-0 transition-colors">
-                  <span>{sigPosExpanded ? 'Ciutkan' : 'Tampilkan'}</span>
-                  <ChevronDown
-                    className={`w-4 h-4 text-indigo-600 transition-transform duration-150 ${
-                      sigPosExpanded ? 'rotate-180' : ''
-                    }`}
-                  />
-                </span>
-              </button>
-            </div>
+              </div>
 
-            {sigPosExpanded && (
               <>
                 <div className="flex flex-wrap items-center justify-end gap-1.5 pt-2 border-t border-indigo-200/70">
                   <button
@@ -4675,10 +6128,15 @@ export function ReportsView({
                     onClick={() => {
                       updateSigPos({
                         principalSignatureSize: 60,
+                        principalSignatureWidth: undefined,
                         teacherSignatureSize: 60,
+                        teacherSignatureWidth: undefined,
                         stampSize: 70,
+                        stampWidth: undefined,
+                        principalBlockWidth: undefined,
+                        teacherBlockWidth: undefined,
                       });
-                      onToast('info', 'Ukuran gambar TTD & stempel dikembalikan ke standar.');
+                      onToast('info', 'Ukuran gambar TTD, stempel & lebar blok dikembalikan ke standar.');
                     }}
                     className="px-2.5 py-1 rounded-md bg-white border border-indigo-200 text-xs font-semibold text-indigo-700 hover:bg-indigo-100"
                   >
@@ -4705,13 +6163,15 @@ export function ReportsView({
                     type="button"
                     onClick={() => {
                       updateSigPos({
-                        preset: 'bebas',
+                        preset: 'kiri-kanan',
                         principalX: 4,
                         principalY: 0,
                         teacherX: 62,
                         teacherY: 0,
+                        principalBlockWidth: undefined,
+                        teacherBlockWidth: undefined,
                       });
-                      onToast('info', 'Posisi blok tanda tangan direset ke standar.');
+                      onToast('info', 'Posisi blok tanda tangan direset ke standar Kiri–Kanan.');
                     }}
                     className="px-2.5 py-1 rounded-md bg-white border border-indigo-200 text-xs font-semibold text-indigo-700 hover:bg-indigo-100"
                   >
@@ -4719,9 +6179,22 @@ export function ReportsView({
                   </button>
                 </div>
 
-                {/* Quick layer focus for overlapping stamp & signatures */}
-                <div className="flex flex-wrap items-center gap-2 text-xs bg-white/70 border border-indigo-100 rounded-lg px-2.5 py-1.5">
-              <span className="font-semibold text-slate-600">Pilih Objek Aktif di Pratinjau:</span>
+                {/* Quick layer focus for overlapping stamp, signatures & blocks */}
+                <div className="flex flex-wrap items-center gap-1.5 text-xs bg-white/70 border border-indigo-100 rounded-lg px-2.5 py-1.5">
+              <span className="font-semibold text-slate-600 mr-1">Pilih Objek Aktif:</span>
+              <button
+                type="button"
+                onClick={() =>
+                  setSelectedMedia((prev) => (prev === 'kepsek-block' ? null : 'kepsek-block'))
+                }
+                className={`px-2 py-0.5 rounded font-semibold transition-colors ${
+                  selectedMedia === 'kepsek-block'
+                    ? 'bg-indigo-600 text-white'
+                    : 'bg-slate-100 text-slate-700 hover:bg-indigo-100'
+                }`}
+              >
+                Blok Kepsek
+              </button>
               <button
                 type="button"
                 onClick={() =>
@@ -4737,6 +6210,30 @@ export function ReportsView({
               </button>
               <button
                 type="button"
+                onClick={() => setSelectedMedia((prev) => (prev === 'stamp' ? null : 'stamp'))}
+                className={`px-2 py-0.5 rounded font-semibold transition-colors ${
+                  selectedMedia === 'stamp'
+                    ? 'bg-emerald-600 text-white'
+                    : 'bg-slate-100 text-slate-700 hover:bg-emerald-100'
+                }`}
+              >
+                Stempel Sekolah
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  setSelectedMedia((prev) => (prev === 'guru-block' ? null : 'guru-block'))
+                }
+                className={`px-2 py-0.5 rounded font-semibold transition-colors ${
+                  selectedMedia === 'guru-block'
+                    ? 'bg-indigo-600 text-white'
+                    : 'bg-slate-100 text-slate-700 hover:bg-indigo-100'
+                }`}
+              >
+                Blok Guru
+              </button>
+              <button
+                type="button"
                 onClick={() =>
                   setSelectedMedia((prev) => (prev === 'guru-sig' ? null : 'guru-sig'))
                 }
@@ -4747,17 +6244,6 @@ export function ReportsView({
                 }`}
               >
                 TTD Guru
-              </button>
-              <button
-                type="button"
-                onClick={() => setSelectedMedia((prev) => (prev === 'stamp' ? null : 'stamp'))}
-                className={`px-2 py-0.5 rounded font-semibold transition-colors ${
-                  selectedMedia === 'stamp'
-                    ? 'bg-emerald-600 text-white'
-                    : 'bg-slate-100 text-slate-700 hover:bg-emerald-100'
-                }`}
-              >
-                Stempel Sekolah
               </button>
               {selectedMedia && (
                 <button
@@ -4773,8 +6259,8 @@ export function ReportsView({
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
               <div className="bg-white/80 rounded-lg border border-indigo-100 p-2.5 space-y-1.5">
                 <div className="flex items-center justify-between gap-1">
-                  <span className="font-semibold text-slate-700">
-                    Blok Kepsek Kiri ↔ Kanan: {sigPos.principalX}%
+                  <span className="font-semibold text-slate-700 tabular-nums">
+                    Blok Kepsek X: {sigPos.principalX}%
                   </span>
                   <div className="inline-flex items-center gap-1">
                     <button
@@ -4795,7 +6281,7 @@ export function ReportsView({
                       onClick={() =>
                         updateSigPos({
                           preset: 'bebas',
-                          principalX: Math.min(82, sigPos.principalX + 1),
+                          principalX: Math.min(88, sigPos.principalX + 1),
                         })
                       }
                       aria-label="Geser Kepsek ke kanan"
@@ -4808,25 +6294,39 @@ export function ReportsView({
                 <input
                   type="range"
                   min={0}
-                  max={82}
+                  max={88}
                   value={sigPos.principalX}
                   onChange={(e) =>
                     updateSigPos({ preset: 'bebas', principalX: Number(e.target.value) })
                   }
                   className="w-full accent-indigo-600"
                 />
+                <div className="pt-1 border-t border-slate-100 flex items-center justify-between text-[10px] text-slate-500 tabular-nums">
+                  <span>Lebar Blok: {kepsekBlockWidthPx}px</span>
+                  <input
+                    type="range"
+                    min={150}
+                    max={420}
+                    value={kepsekBlockWidthPx}
+                    onChange={(e) =>
+                      updateSigPos({ principalBlockWidth: Number(e.target.value) })
+                    }
+                    aria-label="Lebar blok Kepala Sekolah"
+                    className="w-24 accent-indigo-600"
+                  />
+                </div>
               </div>
 
               <div className="bg-white/80 rounded-lg border border-indigo-100 p-2.5 space-y-1.5">
                 <div className="flex items-center justify-between gap-1">
-                  <span className="font-semibold text-slate-700">
-                    Blok Kepsek Atas / Bawah: {sigPos.principalY}px
+                  <span className="font-semibold text-slate-700 tabular-nums">
+                    Blok Kepsek Y: {sigPos.principalY}px
                   </span>
                 </div>
                 <input
                   type="range"
                   min={0}
-                  max={240}
+                  max={320}
                   value={sigPos.principalY}
                   onChange={(e) =>
                     updateSigPos({ preset: 'bebas', principalY: Number(e.target.value) })
@@ -4837,8 +6337,8 @@ export function ReportsView({
 
               <div className="bg-white/80 rounded-lg border border-indigo-100 p-2.5 space-y-1.5">
                 <div className="flex items-center justify-between gap-1">
-                  <span className="font-semibold text-slate-700">
-                    Blok Guru Kiri ↔ Kanan: {sigPos.teacherX}%
+                  <span className="font-semibold text-slate-700 tabular-nums">
+                    Blok Guru X: {sigPos.teacherX}%
                   </span>
                   <div className="inline-flex items-center gap-1">
                     <button
@@ -4859,7 +6359,7 @@ export function ReportsView({
                       onClick={() =>
                         updateSigPos({
                           preset: 'bebas',
-                          teacherX: Math.min(82, sigPos.teacherX + 1),
+                          teacherX: Math.min(88, sigPos.teacherX + 1),
                         })
                       }
                       aria-label="Geser Guru ke kanan"
@@ -4872,25 +6372,39 @@ export function ReportsView({
                 <input
                   type="range"
                   min={0}
-                  max={82}
+                  max={88}
                   value={sigPos.teacherX}
                   onChange={(e) =>
                     updateSigPos({ preset: 'bebas', teacherX: Number(e.target.value) })
                   }
                   className="w-full accent-indigo-600"
                 />
+                <div className="pt-1 border-t border-slate-100 flex items-center justify-between text-[10px] text-slate-500 tabular-nums">
+                  <span>Lebar Blok: {guruBlockWidthPx}px</span>
+                  <input
+                    type="range"
+                    min={150}
+                    max={420}
+                    value={guruBlockWidthPx}
+                    onChange={(e) =>
+                      updateSigPos({ teacherBlockWidth: Number(e.target.value) })
+                    }
+                    aria-label="Lebar blok Guru"
+                    className="w-24 accent-indigo-600"
+                  />
+                </div>
               </div>
 
               <div className="bg-white/80 rounded-lg border border-indigo-100 p-2.5 space-y-1.5">
                 <div className="flex items-center justify-between gap-1">
-                  <span className="font-semibold text-slate-700">
-                    Blok Guru Atas / Bawah: {sigPos.teacherY}px
+                  <span className="font-semibold text-slate-700 tabular-nums">
+                    Blok Guru Y: {sigPos.teacherY}px
                   </span>
                 </div>
                 <input
                   type="range"
                   min={0}
-                  max={240}
+                  max={320}
                   value={sigPos.teacherY}
                   onChange={(e) =>
                     updateSigPos({ preset: 'bebas', teacherY: Number(e.target.value) })
@@ -4913,9 +6427,19 @@ export function ReportsView({
                     onClick={() => setSelectedMedia('kepsek-sig')}
                     className="font-semibold text-slate-800 hover:text-indigo-700 text-left tabular-nums"
                   >
-                    TTD Kepsek ({kepsekSigSizePx}px)
+                    TTD Kepsek ({kepsekSigWidthPx ? `${kepsekSigWidthPx}×${kepsekSigSizePx}` : `${kepsekSigSizePx}`}px)
                   </button>
                   <div className="inline-flex items-center gap-1">
+                    {kepsekSigWidthPx && (
+                      <button
+                        type="button"
+                        onClick={() => updateSigPos({ principalSignatureWidth: undefined })}
+                        className="px-1.5 py-0.5 rounded border border-indigo-200 bg-indigo-50 text-[10px] font-semibold text-indigo-700 hover:bg-indigo-100"
+                        title="Kembalikan rasio gambar proporsional"
+                      >
+                        Proporsional
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={() =>
@@ -4929,21 +6453,21 @@ export function ReportsView({
                     <input
                       type="number"
                       min={16}
-                      max={260}
+                      max={320}
                       value={kepsekSigSizePx}
                       onChange={(e) => {
                         const v = Number(e.target.value);
                         if (!Number.isNaN(v)) {
-                          updateSigPos({ principalSignatureSize: Math.max(16, Math.min(260, v)) });
+                          updateSigPos({ principalSignatureSize: Math.max(16, Math.min(320, v)) });
                         }
                       }}
-                      aria-label="Ukuran TTD Kepala Sekolah px"
+                      aria-label="Tinggi TTD Kepala Sekolah px"
                       className="w-12 px-1 py-0.5 text-center border border-slate-200 rounded text-[11px] font-semibold tabular-nums"
                     />
                     <button
                       type="button"
                       onClick={() =>
-                        updateSigPos({ principalSignatureSize: Math.min(260, kepsekSigSizePx + 4) })
+                        updateSigPos({ principalSignatureSize: Math.min(320, kepsekSigSizePx + 4) })
                       }
                       aria-label="Perbesar TTD Kepala Sekolah"
                       className="w-5 h-5 rounded border border-slate-200 bg-white hover:bg-slate-100 font-bold text-slate-700"
@@ -4955,12 +6479,12 @@ export function ReportsView({
                 <input
                   type="range"
                   min={16}
-                  max={260}
+                  max={320}
                   value={kepsekSigSizePx}
                   onChange={(e) =>
                     updateSigPos({ principalSignatureSize: Number(e.target.value) })
                   }
-                  aria-label="Slider ukuran TTD Kepala Sekolah"
+                  aria-label="Slider tinggi TTD Kepala Sekolah"
                   className="w-full accent-indigo-600"
                 />
                 <div className="grid grid-cols-2 gap-2 pt-1 border-t border-slate-100">
@@ -4970,8 +6494,8 @@ export function ReportsView({
                     </span>
                     <input
                       type="range"
-                      min={-350}
-                      max={350}
+                      min={-450}
+                      max={450}
                       value={kepsekSigOffsetX}
                       onChange={(e) =>
                         updateSigPos({ principalSigOffsetX: Number(e.target.value) })
@@ -4986,8 +6510,8 @@ export function ReportsView({
                     </span>
                     <input
                       type="range"
-                      min={-160}
-                      max={200}
+                      min={-240}
+                      max={240}
                       value={kepsekSigOffsetY}
                       onChange={(e) =>
                         updateSigPos({ principalSigOffsetY: Number(e.target.value) })
@@ -5011,9 +6535,19 @@ export function ReportsView({
                     onClick={() => setSelectedMedia('guru-sig')}
                     className="font-semibold text-slate-800 hover:text-indigo-700 text-left tabular-nums"
                   >
-                    TTD Guru ({guruSigSizePx}px)
+                    TTD Guru ({guruSigWidthPx ? `${guruSigWidthPx}×${guruSigSizePx}` : `${guruSigSizePx}`}px)
                   </button>
                   <div className="inline-flex items-center gap-1">
+                    {guruSigWidthPx && (
+                      <button
+                        type="button"
+                        onClick={() => updateSigPos({ teacherSignatureWidth: undefined })}
+                        className="px-1.5 py-0.5 rounded border border-indigo-200 bg-indigo-50 text-[10px] font-semibold text-indigo-700 hover:bg-indigo-100"
+                        title="Kembalikan rasio gambar proporsional"
+                      >
+                        Proporsional
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={() =>
@@ -5027,21 +6561,21 @@ export function ReportsView({
                     <input
                       type="number"
                       min={16}
-                      max={260}
+                      max={320}
                       value={guruSigSizePx}
                       onChange={(e) => {
                         const v = Number(e.target.value);
                         if (!Number.isNaN(v)) {
-                          updateSigPos({ teacherSignatureSize: Math.max(16, Math.min(260, v)) });
+                          updateSigPos({ teacherSignatureSize: Math.max(16, Math.min(320, v)) });
                         }
                       }}
-                      aria-label="Ukuran TTD Guru px"
+                      aria-label="Tinggi TTD Guru px"
                       className="w-12 px-1 py-0.5 text-center border border-slate-200 rounded text-[11px] font-semibold tabular-nums"
                     />
                     <button
                       type="button"
                       onClick={() =>
-                        updateSigPos({ teacherSignatureSize: Math.min(260, guruSigSizePx + 4) })
+                        updateSigPos({ teacherSignatureSize: Math.min(320, guruSigSizePx + 4) })
                       }
                       aria-label="Perbesar TTD Guru"
                       className="w-5 h-5 rounded border border-slate-200 bg-white hover:bg-slate-100 font-bold text-slate-700"
@@ -5053,12 +6587,12 @@ export function ReportsView({
                 <input
                   type="range"
                   min={16}
-                  max={260}
+                  max={320}
                   value={guruSigSizePx}
                   onChange={(e) =>
                     updateSigPos({ teacherSignatureSize: Number(e.target.value) })
                   }
-                  aria-label="Slider ukuran TTD Guru"
+                  aria-label="Slider tinggi TTD Guru"
                   className="w-full accent-indigo-600"
                 />
                 <div className="grid grid-cols-2 gap-2 pt-1 border-t border-slate-100">
@@ -5068,8 +6602,8 @@ export function ReportsView({
                     </span>
                     <input
                       type="range"
-                      min={-350}
-                      max={350}
+                      min={-450}
+                      max={450}
                       value={guruSigOffsetX}
                       onChange={(e) =>
                         updateSigPos({ teacherSigOffsetX: Number(e.target.value) })
@@ -5084,8 +6618,8 @@ export function ReportsView({
                     </span>
                     <input
                       type="range"
-                      min={-160}
-                      max={200}
+                      min={-240}
+                      max={240}
                       value={guruSigOffsetY}
                       onChange={(e) =>
                         updateSigPos({ teacherSigOffsetY: Number(e.target.value) })
@@ -5109,13 +6643,26 @@ export function ReportsView({
                     onClick={() => setSelectedMedia('stamp')}
                     className="font-semibold text-slate-800 hover:text-emerald-700 text-left tabular-nums"
                   >
-                    Stempel ({stampSizePx}px)
+                    Stempel ({stampWidthPx !== stampSizePx ? `${stampWidthPx}×${stampSizePx}` : `${stampSizePx}`}px)
                   </button>
                   <div className="inline-flex items-center gap-1">
+                    {stampWidthPx !== stampSizePx && (
+                      <button
+                        type="button"
+                        onClick={() => updateSigPos({ stampWidth: undefined })}
+                        className="px-1.5 py-0.5 rounded border border-emerald-200 bg-emerald-50 text-[10px] font-semibold text-emerald-700 hover:bg-emerald-100"
+                        title="Kembalikan stempel proporsional"
+                      >
+                        Proporsional
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={() =>
-                        updateSigPos({ stampSize: Math.max(20, stampSizePx - 4) })
+                        updateSigPos({
+                          stampSize: Math.max(20, stampSizePx - 4),
+                          ...(stampWidthPx === stampSizePx ? {} : { stampWidth: undefined }),
+                        })
                       }
                       aria-label="Perkecil gambar stempel"
                       className="w-5 h-5 rounded border border-slate-200 bg-white hover:bg-slate-100 font-bold text-slate-700"
@@ -5125,21 +6672,24 @@ export function ReportsView({
                     <input
                       type="number"
                       min={20}
-                      max={260}
+                      max={320}
                       value={stampSizePx}
                       onChange={(e) => {
                         const v = Number(e.target.value);
                         if (!Number.isNaN(v)) {
-                          updateSigPos({ stampSize: Math.max(20, Math.min(260, v)) });
+                          updateSigPos({ stampSize: Math.max(20, Math.min(320, v)) });
                         }
                       }}
-                      aria-label="Ukuran gambar stempel px"
+                      aria-label="Tinggi gambar stempel px"
                       className="w-12 px-1 py-0.5 text-center border border-slate-200 rounded text-[11px] font-semibold tabular-nums"
                     />
                     <button
                       type="button"
                       onClick={() =>
-                        updateSigPos({ stampSize: Math.min(260, stampSizePx + 4) })
+                        updateSigPos({
+                          stampSize: Math.min(320, stampSizePx + 4),
+                          ...(stampWidthPx === stampSizePx ? {} : { stampWidth: undefined }),
+                        })
                       }
                       aria-label="Perbesar gambar stempel"
                       className="w-5 h-5 rounded border border-slate-200 bg-white hover:bg-slate-100 font-bold text-slate-700"
@@ -5151,7 +6701,7 @@ export function ReportsView({
                 <input
                   type="range"
                   min={20}
-                  max={260}
+                  max={320}
                   value={stampSizePx}
                   onChange={(e) => updateSigPos({ stampSize: Number(e.target.value) })}
                   aria-label="Slider ukuran gambar stempel"
@@ -5178,8 +6728,8 @@ export function ReportsView({
                     </span>
                     <input
                       type="range"
-                      min={-200}
-                      max={200}
+                      min={-240}
+                      max={240}
                       value={stampOffsetY}
                       onChange={(e) => updateSigPos({ stampOffsetY: Number(e.target.value) })}
                       aria-label="Geser vertikal gambar stempel"
@@ -5190,37 +6740,20 @@ export function ReportsView({
               </div>
             </div>
               </>
-            )}
-          </div>
+            </div>
 
-          {showKop && (
-            <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3 space-y-2.5">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <button
-                  type="button"
-                  onClick={() => setKopLogoExpanded((prev) => !prev)}
-                  aria-expanded={kopLogoExpanded}
-                  className="flex items-center justify-between gap-3 text-left flex-1 min-w-0 group"
-                >
+            {showKop && (
+              <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="min-w-0 flex flex-wrap items-center gap-2">
-                    <span className="text-xs font-semibold text-slate-800 group-hover:text-indigo-700 transition-colors">
+                    <span className="text-xs font-semibold text-slate-800">
                       Ukuran Logo &amp; Spasi Baris Kop Surat Dinas
                     </span>
                     <span className="text-[11px] text-slate-500 tabular-nums">
                       · Kiri {kopLeftSize}px · Kanan {kopRightSize}px · Spasi {kopLineSpacing.toFixed(2)}x
                     </span>
                   </div>
-                  <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-slate-200 bg-white group-hover:bg-slate-100 text-xs font-semibold text-slate-700 whitespace-nowrap shrink-0 transition-colors">
-                    <span>{kopLogoExpanded ? 'Ciutkan' : 'Tampilkan'}</span>
-                    <ChevronDown
-                      className={`w-4 h-4 text-slate-500 transition-transform duration-150 ${
-                        kopLogoExpanded ? 'rotate-180' : ''
-                      }`}
-                    />
-                  </span>
-                </button>
-              </div>
-              {kopLogoExpanded && (
+                </div>
                 <>
                   <div className="flex justify-end pt-2 border-t border-slate-200/80">
                     <button
@@ -5390,52 +6923,56 @@ export function ReportsView({
                     className="w-full accent-indigo-600"
                   />
                 </div>
-              </div>
+                  </div>
                 </>
-              )}
-            </div>
-          )}
-
-          {/* Save Print Settings Footer Bar */}
-          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 pt-3 border-t border-slate-200">
-            <div className="flex items-center gap-2 text-xs">
-              {hasUnsavedChanges ? (
-                <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-amber-50 border border-amber-200 text-amber-800 font-medium">
-                  Ada perubahan pengaturan cetak yang belum disimpan
-                </span>
-              ) : (
-                <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-emerald-50 border border-emerald-200 text-emerald-700 font-medium">
-                  <CheckCircle2 className="w-3.5 h-3.5" />
-                  Pengaturan cetak tersimpan permanen di perangkat
-                </span>
-              )}
-            </div>
-
-            <div className="flex flex-wrap items-center gap-2">
-              {hasUnsavedChanges && (
-                <button
-                  type="button"
-                  onClick={handleRevertToSaved}
-                  className="px-3 py-2 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold inline-flex items-center gap-1.5 transition-colors"
-                >
-                  <Undo2 className="w-3.5 h-3.5" />
-                  Kembalikan Tersimpan
-                </button>
-              )}
-              <button
-                type="button"
-                onClick={handleSavePrintSettings}
-                className="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold inline-flex items-center gap-1.5 transition-colors"
-              >
-                <Save className="w-3.5 h-3.5" />
-                Simpan Pengaturan Cetak
-              </button>
-            </div>
-          </div>
-        </div>
+              </div>
+            )}
           </div>
         )}
+
+        {/* Save Print Settings Footer Bar */}
+        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 pt-3 border-t border-slate-200">
+          <div className="flex items-center gap-2 text-xs">
+            {hasUnsavedChanges ? (
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-amber-50 border border-amber-200 text-amber-800 font-medium">
+                Ada perubahan pengaturan cetak yang belum disimpan
+              </span>
+            ) : (
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-emerald-50 border border-emerald-200 text-emerald-700 font-medium">
+                <CheckCircle2 className="w-3.5 h-3.5" />
+                Pengaturan cetak tersimpan permanen di perangkat
+              </span>
+            )}
+          </div>
+
+          <div className="flex flex-col-reverse sm:flex-row sm:flex-wrap sm:items-center gap-2">
+            {hasUnsavedChanges && (
+              <button
+                type="button"
+                onClick={handleRevertToSaved}
+                className="w-full sm:w-auto justify-center min-h-[44px] sm:min-h-0 app-pressable px-3 py-2 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap"
+              >
+                <Undo2 className="w-3.5 h-3.5" />
+                Kembalikan Tersimpan
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={handleSavePrintSettings}
+              className="w-full sm:w-auto justify-center min-h-[44px] sm:min-h-0 app-pressable px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap"
+            >
+              <Save className="w-3.5 h-3.5" />
+              Simpan Pengaturan Cetak
+            </button>
+          </div>
+        </div>
       </section>
+
+      {/* Mobile Swipe Hint for 1:1 Print Preview */}
+      <div className="md:hidden no-print px-3.5 py-2.5 rounded-xl bg-indigo-50/90 border border-indigo-200 text-xs font-medium text-indigo-800 flex items-center justify-between gap-2">
+        <span>Geser ke samping pada lembar di bawah untuk melihat penuh ukuran kertas {effectivePaperSize}.</span>
+        <span className="shrink-0 font-bold">← →</span>
+      </div>
 
       {/* Real-Time Document Preview (Exact 1:1 source for Print, PDF & Word — per class, separate sheet per report type) */}
       <section className="overflow-x-auto pb-4 print:overflow-visible print:pb-0">
@@ -5475,7 +7012,721 @@ export function ReportsView({
               </div>
             </div>
           ) : (
-            reportSheets.map((sheet, sheetIdx) => {
+            <>
+              {showCover && (() => {
+                const coverWidthMm =
+                  coverOrient === 'landscape'
+                    ? activePaperCfg.heightMm
+                    : activePaperCfg.widthMm;
+                const coverHeightMm =
+                  coverOrient === 'landscape'
+                    ? activePaperCfg.widthMm
+                    : activePaperCfg.heightMm;
+                const coverContentHeightMm = Math.max(150, coverHeightMm - 24);
+                const isCustomCoverOrient = coverOrient !== 'portrait';
+                const isDefaultCoverLayout = areCoverLayoutsEqual(
+                  coverLayout,
+                  DEFAULT_COVER_LAYOUT
+                );
+                const setCoverOrient = (next: PaperOrientation) => {
+                  setSheetOrientations((prev) => {
+                    if (next === 'portrait') {
+                      if (!('__cover__' in prev)) return prev;
+                      const copy = { ...prev };
+                      delete copy['__cover__'];
+                      return copy;
+                    }
+                    return { ...prev, __cover__: next };
+                  });
+                };
+
+                const hTr = coverLayout.header;
+                const tTr = coverLayout.title;
+                const pTr = coverLayout.period;
+                const trTr = coverLayout.teacher;
+                const aTr = coverLayout.assignments;
+                const fTr = coverLayout.footer;
+                const wTr = coverLayout.wave;
+                const lTr = coverLayout.lines;
+
+                const waveWpx = Math.round((coverOrient === 'landscape' ? 155 : 184) * wTr.scale);
+                const waveHpx = Math.round(waveWpx * (220 / 260));
+                const linesWpx = Math.round((coverOrient === 'landscape' ? 158 : 184) * lTr.scale);
+                const linesHpx = Math.round(linesWpx * (90 / 240));
+                const headerLogoPx = Math.round(58 * hTr.scale);
+                const headerGapPx = Math.max(4, Math.round(10 * hTr.scale));
+                const denseAssignments = coverData.assignmentRows.length > 5;
+
+                const renderDraggableCoverBlock = (
+                  elementId: CoverElementId,
+                  content: React.ReactNode,
+                  baseZIndex = 10
+                ) => {
+                  const tr = coverLayout[elementId];
+                  const meta = COVER_ELEMENT_LABELS[elementId];
+                  const isSelected = selectedCoverBlock === elementId;
+                  const isDraggingThis =
+                    activeInteraction &&
+                    'elementId' in activeInteraction &&
+                    activeInteraction.elementId === elementId;
+
+                  return (
+                    <div
+                      key={elementId}
+                      onPointerDown={(e) => startCoverInteraction('move-cover', elementId, e)}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setSelectedCoverBlock(elementId);
+                      }}
+                      title={`Tarik untuk geser "${meta.label}", tarik sudut kanan bawah untuk perbesar/perkecil`}
+                      style={{
+                        position: 'absolute',
+                        left: `${tr.x}%`,
+                        top: `${tr.y}%`,
+                        ...(typeof tr.widthPct === 'number' ? { width: `${tr.widthPct}%` } : {}),
+                        zIndex: isSelected || isDraggingThis ? 30 : baseZIndex,
+                        cursor: isDraggingThis ? 'grabbing' : 'grab',
+                        touchAction: 'none',
+                        userSelect: 'none',
+                      }}
+                      className="group"
+                    >
+                      {/* Interactive Frame & Resize Handles (excluded cleanly from Print, PDF, and Word) */}
+                      <div
+                        data-export-ignore="true"
+                        className={`no-print pointer-events-none absolute -inset-1 rounded-md transition-all ${
+                          isSelected
+                            ? 'ring-2 ring-indigo-600 bg-indigo-500/5'
+                            : 'ring-1 ring-transparent group-hover:ring-indigo-400/70 group-hover:ring-dashed'
+                        }`}
+                      >
+                        {isSelected && (
+                          <div className="absolute -top-5 left-0 px-1.5 py-0.5 rounded bg-indigo-600 text-white text-[9px] font-sans font-semibold whitespace-nowrap shadow-xs">
+                            {meta.label} · {Math.round(tr.scale * 100)}%
+                          </div>
+                        )}
+                      </div>
+
+                      {isSelected && meta.resizableWidth && (
+                        <div
+                          data-export-ignore="true"
+                          role="slider"
+                          aria-label={`Ubah lebar ${meta.label}`}
+                          aria-valuenow={Math.round(tr.widthPct ?? 75)}
+                          title="Tarik kanan/kiri untuk ubah lebar kotak"
+                          onPointerDown={(e) =>
+                            startCoverInteraction('resize-cover-width', elementId, e)
+                          }
+                          onClick={(e) => e.stopPropagation()}
+                          className="no-print pointer-events-auto absolute top-1/2 -right-2 -translate-y-1/2 w-3 h-7 rounded-full bg-white border-2 border-indigo-600 shadow-sm cursor-ew-resize z-40 flex items-center justify-center"
+                        >
+                          <span className="w-0.5 h-3 bg-indigo-500 rounded-full" />
+                        </div>
+                      )}
+
+                      {isSelected && (
+                        <div
+                          data-export-ignore="true"
+                          role="slider"
+                          aria-label={`Perbesar atau perkecil ${meta.label}`}
+                          aria-valuenow={Math.round(tr.scale * 100)}
+                          title="Tarik sudut ini untuk memperbesar / memperkecil ukuran"
+                          onPointerDown={(e) =>
+                            startCoverInteraction('resize-cover-scale', elementId, e)
+                          }
+                          onClick={(e) => e.stopPropagation()}
+                          className="no-print pointer-events-auto absolute -right-2 -bottom-2 w-4 h-4 rounded-sm bg-indigo-600 border-2 border-white shadow-md cursor-nwse-resize z-40"
+                        />
+                      )}
+
+                      {content}
+                    </div>
+                  );
+                };
+
+                return (
+                  <div
+                    key="__cover_sheet__"
+                    data-report-sheet="true"
+                    data-cover-sheet="true"
+                    data-orientation={coverOrient}
+                    data-page-break="false"
+                    style={{
+                      width: `${coverWidthMm}mm`,
+                      minWidth: `${coverWidthMm}mm`,
+                      minHeight: `${coverHeightMm}mm`,
+                      padding: '12mm',
+                      fontFamily: "'Outfit', 'Plus Jakarta Sans', Arial, sans-serif",
+                      backgroundColor: '#ffffff',
+                      color: '#111827',
+                      position: 'relative',
+                      overflow: 'hidden',
+                    }}
+                    className="mx-auto bg-white border border-slate-200 shadow-sm text-slate-900 print:!w-full print:!min-w-0 print:!p-0 print:!border-0 print:!shadow-none print:!m-0"
+                  >
+                    {/* Preview-only Top Bar */}
+                    <div
+                      data-export-ignore="true"
+                      className="no-print mb-2 pb-2 border-b border-dashed border-slate-200 flex flex-wrap items-center justify-between gap-2 text-[11px] font-sans text-slate-500 relative z-20"
+                    >
+                      <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                        <span className="font-semibold text-indigo-700">
+                          Halaman Cover · {coverData.teacherName}
+                        </span>
+                        <span className="text-[10px] text-slate-500">
+                          (Klik &amp; tarik elemen untuk atur posisi; tarik sudut biru untuk besar/kecilkan)
+                        </span>
+                        {isCustomCoverOrient && (
+                          <span className="px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-800 text-[10px] font-semibold">
+                            Landscape
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {!isDefaultCoverLayout && (
+                          <button
+                            type="button"
+                            onClick={resetCoverLayout}
+                            className="px-2 py-0.5 rounded border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-[10px] font-semibold inline-flex items-center gap-1 whitespace-nowrap"
+                          >
+                            <RotateCcw className="w-3 h-3" />
+                            Reset Posisi
+                          </button>
+                        )}
+                        <div className="inline-flex items-center p-0.5 bg-slate-100 border border-slate-200 rounded-md text-[10px]">
+                          <button
+                            type="button"
+                            onClick={() => setCoverOrient('portrait')}
+                            className={`px-2 py-0.5 rounded font-semibold transition-colors ${
+                              coverOrient === 'portrait'
+                                ? 'bg-white text-slate-900 shadow-xs'
+                                : 'text-slate-600 hover:text-slate-900'
+                            }`}
+                          >
+                            Portrait
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setCoverOrient('landscape')}
+                            className={`px-2 py-0.5 rounded font-semibold transition-colors ${
+                              coverOrient === 'landscape'
+                                ? 'bg-white text-slate-900 shadow-xs'
+                                : 'text-slate-600 hover:text-slate-900'
+                            }`}
+                          >
+                            Landscape
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Interactive Free-Drag & Resize Cover Canvas (exact 1:1 printable margin box) */}
+                    <div
+                      ref={coverCanvasRef}
+                      data-word-remove="true"
+                      onClick={() => setSelectedCoverBlock(null)}
+                      style={{
+                        position: 'relative',
+                        width: '100%',
+                        height: `${coverContentHeightMm}mm`,
+                        overflow: 'hidden',
+                      }}
+                    >
+                      {/* 1. Decorative Wave Ornament */}
+                      {renderDraggableCoverBlock(
+                        'wave',
+                        <svg
+                          viewBox="0 0 260 220"
+                          style={{
+                            width: `${waveWpx}px`,
+                            height: `${waveHpx}px`,
+                            display: 'block',
+                          }}
+                        >
+                          <path d="M0,220 L0,44 C92,46 154,116 148,220 Z" fill="#6d28d9" />
+                          <path d="M0,220 L0,96 C66,104 114,154 118,220 Z" fill="#5b21b6" />
+                          <path
+                            d="M0,84 C82,92 142,146 155,220"
+                            fill="none"
+                            stroke="#facc15"
+                            strokeWidth="8.5"
+                          />
+                          <path
+                            d="M0,62 C104,70 174,134 182,220"
+                            fill="none"
+                            stroke="#eab308"
+                            strokeWidth="2.4"
+                            strokeDasharray="7 7"
+                          />
+                          <circle cx="164" cy="146" r="14" fill="#6d28d9" />
+                        </svg>,
+                        2
+                      )}
+
+                      {/* 2. Decorative Geometric Lines Ornament */}
+                      {renderDraggableCoverBlock(
+                        'lines',
+                        <svg
+                          viewBox="0 0 240 90"
+                          style={{
+                            width: `${linesWpx}px`,
+                            height: `${linesHpx}px`,
+                            display: 'block',
+                          }}
+                        >
+                          <polyline
+                            points="16,90 78,28 168,28"
+                            fill="none"
+                            stroke="#6d28d9"
+                            strokeWidth="2.2"
+                          />
+                          <polyline
+                            points="92,90 148,34 212,34"
+                            fill="none"
+                            stroke="#6d28d9"
+                            strokeWidth="2.2"
+                          />
+                          <line
+                            x1="168"
+                            y1="90"
+                            x2="226"
+                            y2="32"
+                            stroke="#6d28d9"
+                            strokeWidth="2.2"
+                          />
+                        </svg>,
+                        2
+                      )}
+
+                      {/* 3. Top-right Logos & School Short Name */}
+                      {renderDraggableCoverBlock(
+                        'header',
+                        <div style={{ textAlign: 'right' }}>
+                          {(settings.kopSurat.logoLeft || settings.kopSurat.logoRight) && (
+                            <div
+                              style={{
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                justifyContent: 'flex-end',
+                                gap: `${headerGapPx}px`,
+                                marginBottom: `${Math.round(6 * hTr.scale)}px`,
+                              }}
+                            >
+                              {settings.kopSurat.logoLeft && (
+                                <img
+                                  src={settings.kopSurat.logoLeft}
+                                  alt="Logo Instansi"
+                                  draggable={false}
+                                  style={{
+                                    width: `${headerLogoPx}px`,
+                                    height: `${headerLogoPx}px`,
+                                    objectFit: 'contain',
+                                    display: 'inline-block',
+                                  }}
+                                />
+                              )}
+                              {settings.kopSurat.logoRight && (
+                                <img
+                                  src={settings.kopSurat.logoRight}
+                                  alt="Logo Sekolah"
+                                  draggable={false}
+                                  style={{
+                                    width: `${headerLogoPx}px`,
+                                    height: `${headerLogoPx}px`,
+                                    objectFit: 'contain',
+                                    display: 'inline-block',
+                                  }}
+                                />
+                              )}
+                            </div>
+                          )}
+                          <div
+                            style={{
+                              fontSize: `${(12 * hTr.scale).toFixed(2)}pt`,
+                              fontWeight: 800,
+                              letterSpacing: '0.02em',
+                              color: '#111827',
+                              textTransform: 'uppercase',
+                              lineHeight: 1.25,
+                            }}
+                          >
+                            {coverData.schoolShortName}
+                          </div>
+                        </div>,
+                        12
+                      )}
+
+                      {/* 4. Title Block */}
+                      {renderDraggableCoverBlock(
+                        'title',
+                        <div
+                          style={{
+                            fontSize: `${((coverOrient === 'landscape' ? 21 : 26) * tTr.scale).toFixed(2)}pt`,
+                            fontWeight: 800,
+                            lineHeight: 1.14,
+                            letterSpacing: '-0.01em',
+                            color: '#111827',
+                          }}
+                        >
+                          {coverData.titleLines.map((line, i) => (
+                            <div key={i}>{line}</div>
+                          ))}
+                        </div>,
+                        12
+                      )}
+
+                      {/* 5. Semester & Academic Year Block */}
+                      {renderDraggableCoverBlock(
+                        'period',
+                        <div
+                          style={{
+                            fontSize: `${((coverOrient === 'landscape' ? 12.5 : 14.5) * pTr.scale).toFixed(2)}pt`,
+                            fontWeight: 700,
+                            lineHeight: 1.35,
+                            color: '#111827',
+                          }}
+                        >
+                          <div>{coverData.semesterDisplay}</div>
+                          <div>{coverData.academicYearDisplay}</div>
+                        </div>,
+                        12
+                      )}
+
+                      {/* 6. Teacher Block */}
+                      {renderDraggableCoverBlock(
+                        'teacher',
+                        <div>
+                          <div
+                            style={{
+                              fontSize: `${((coverOrient === 'landscape' ? 12 : 13.5) * trTr.scale).toFixed(2)}pt`,
+                              fontWeight: 700,
+                              color: '#6d28d9',
+                              lineHeight: 1.3,
+                            }}
+                          >
+                            {coverData.teacherLabel}
+                          </div>
+                          <div
+                            style={{
+                              fontSize: `${((coverOrient === 'landscape' ? 16 : 19) * trTr.scale).toFixed(2)}pt`,
+                              fontWeight: 800,
+                              color: '#111827',
+                              lineHeight: 1.25,
+                              marginTop: '2px',
+                            }}
+                          >
+                            {coverData.teacherName}
+                          </div>
+                        </div>,
+                        12
+                      )}
+
+                      {/* 7. Assignments List Block */}
+                      {coverData.assignmentRows.length > 0 &&
+                        renderDraggableCoverBlock(
+                          'assignments',
+                          <div
+                            style={{
+                              display: 'flex',
+                              flexDirection: 'column',
+                              gap: `${Math.round((denseAssignments ? 5 : 9) * aTr.scale)}px`,
+                            }}
+                          >
+                            {coverData.assignmentRows.map((row, rIdx) => (
+                              <div key={`${row.label}-${rIdx}`} style={{ lineHeight: 1.3 }}>
+                                {row.label && (
+                                  <div
+                                    style={{
+                                      fontSize: `${((denseAssignments ? 10.5 : 12) * aTr.scale).toFixed(2)}pt`,
+                                      fontWeight: 700,
+                                      color: '#111827',
+                                    }}
+                                  >
+                                    {row.label} :
+                                  </div>
+                                )}
+                                {row.value && (
+                                  <div
+                                    style={{
+                                      fontSize: `${((denseAssignments ? 9.5 : 11) * aTr.scale).toFixed(2)}pt`,
+                                      fontWeight: 500,
+                                      color: '#1e293b',
+                                      marginTop: '1px',
+                                    }}
+                                  >
+                                    {row.value}
+                                  </div>
+                                )}
+                              </div>
+                            ))}
+                          </div>,
+                          12
+                        )}
+
+                      {/* 8. Bottom Institutional Footer Block */}
+                      {renderDraggableCoverBlock(
+                        'footer',
+                        <div style={{ textAlign: 'center' }}>
+                          {coverData.footerHeaderLines.map((line, idx) => (
+                            <div
+                              key={idx}
+                              style={{
+                                fontSize: `${(10 * fTr.scale).toFixed(2)}pt`,
+                                fontWeight: 800,
+                                lineHeight: 1.3,
+                                color: '#111827',
+                              }}
+                            >
+                              {line}
+                            </div>
+                          ))}
+                          {coverData.footerContactLines.length > 0 && (
+                            <div style={{ marginTop: '3px' }}>
+                              {coverData.footerContactLines.map((line, idx) => (
+                                <div
+                                  key={idx}
+                                  style={{
+                                    fontSize: `${(8 * fTr.scale).toFixed(2)}pt`,
+                                    fontWeight: 500,
+                                    lineHeight: 1.32,
+                                    color: '#1e293b',
+                                  }}
+                                >
+                                  {line}
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </div>,
+                        12
+                      )}
+                    </div>
+
+                    {/* MS Word-Only Clean Document Flow & Table Footer reflecting user scale settings */}
+                    <div data-word-only="true" data-word-display="block" style={{ display: 'none' }}>
+                      <table data-layout-table="true" style={{ width: '100%', borderCollapse: 'collapse' }}>
+                        <tbody>
+                          <tr>
+                            <td style={{ border: 'none', padding: 0 }} />
+                            <td style={{ border: 'none', padding: 0, textAlign: 'right', verticalAlign: 'top' }}>
+                              {(settings.kopSurat.logoLeft || settings.kopSurat.logoRight) && (
+                                <div style={{ marginBottom: '6px' }}>
+                                  {settings.kopSurat.logoLeft && (
+                                    <img
+                                      src={settings.kopSurat.logoLeft}
+                                      alt="Logo Instansi"
+                                      style={{
+                                        width: `${headerLogoPx}px`,
+                                        height: `${headerLogoPx}px`,
+                                        objectFit: 'contain',
+                                        display: 'inline-block',
+                                        marginRight: `${headerGapPx}px`,
+                                      }}
+                                    />
+                                  )}
+                                  {settings.kopSurat.logoRight && (
+                                    <img
+                                      src={settings.kopSurat.logoRight}
+                                      alt="Logo Sekolah"
+                                      style={{
+                                        width: `${headerLogoPx}px`,
+                                        height: `${headerLogoPx}px`,
+                                        objectFit: 'contain',
+                                        display: 'inline-block',
+                                      }}
+                                    />
+                                  )}
+                                </div>
+                              )}
+                              <div
+                                style={{
+                                  fontSize: `${(12 * hTr.scale).toFixed(1)}pt`,
+                                  fontWeight: 'bold',
+                                  color: '#111827',
+                                  textTransform: 'uppercase',
+                                }}
+                              >
+                                {coverData.schoolShortName}
+                              </div>
+                            </td>
+                          </tr>
+                        </tbody>
+                      </table>
+
+                      <div style={{ marginTop: '34px', paddingLeft: '24px' }}>
+                        <div
+                          style={{
+                            fontSize: `${((coverOrient === 'landscape' ? 21 : 26) * tTr.scale).toFixed(1)}pt`,
+                            fontWeight: 'bold',
+                            lineHeight: 1.15,
+                            color: '#111827',
+                          }}
+                        >
+                          {coverData.titleLines.map((line, i) => (
+                            <div key={i}>{line}</div>
+                          ))}
+                        </div>
+
+                        <div
+                          style={{
+                            marginTop: '18px',
+                            fontSize: `${((coverOrient === 'landscape' ? 12.5 : 14.5) * pTr.scale).toFixed(1)}pt`,
+                            fontWeight: 'bold',
+                            lineHeight: 1.35,
+                            color: '#111827',
+                          }}
+                        >
+                          <div>{coverData.semesterDisplay}</div>
+                          <div>{coverData.academicYearDisplay}</div>
+                        </div>
+
+                        <div style={{ marginTop: '20px' }}>
+                          <div
+                            style={{
+                              fontSize: `${((coverOrient === 'landscape' ? 12 : 13.5) * trTr.scale).toFixed(1)}pt`,
+                              fontWeight: 'bold',
+                              color: '#6d28d9',
+                            }}
+                          >
+                            {coverData.teacherLabel}
+                          </div>
+                          <div
+                            style={{
+                              fontSize: `${((coverOrient === 'landscape' ? 16 : 19) * trTr.scale).toFixed(1)}pt`,
+                              fontWeight: 'bold',
+                              color: '#111827',
+                              marginTop: '2px',
+                            }}
+                          >
+                            {coverData.teacherName}
+                          </div>
+                        </div>
+
+                        {coverData.assignmentRows.length > 0 && (
+                          <div style={{ marginTop: '18px' }}>
+                            {coverData.assignmentRows.map((row, rIdx) => (
+                              <div key={`${row.label}-${rIdx}`} style={{ marginBottom: '7px' }}>
+                                {row.label && (
+                                  <div
+                                    style={{
+                                      fontSize: `${((denseAssignments ? 10.5 : 12) * aTr.scale).toFixed(1)}pt`,
+                                      fontWeight: 'bold',
+                                      color: '#111827',
+                                    }}
+                                  >
+                                    {row.label} :
+                                  </div>
+                                )}
+                                {row.value && (
+                                  <div
+                                    style={{
+                                      fontSize: `${((denseAssignments ? 9.5 : 11) * aTr.scale).toFixed(1)}pt`,
+                                      color: '#1e293b',
+                                    }}
+                                  >
+                                    {row.value}
+                                  </div>
+                                )}
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+
+                      <div style={{ marginTop: '28px' }}>
+                        <table data-layout-table="true" style={{ width: '100%', borderCollapse: 'collapse' }}>
+                          <tbody>
+                            <tr>
+                              <td style={{ width: `${Math.min(200, Math.round(155 * wTr.scale))}px`, verticalAlign: 'bottom', border: 'none', padding: 0 }}>
+                                <svg
+                                  data-svg-to-png="true"
+                                  data-png-width={String(Math.round(155 * wTr.scale))}
+                                  data-png-height={String(Math.round(130 * wTr.scale))}
+                                  viewBox="0 0 260 220"
+                                >
+                                  <path d="M0,220 L0,44 C92,46 154,116 148,220 Z" fill="#6d28d9" />
+                                  <path d="M0,220 L0,96 C66,104 114,154 118,220 Z" fill="#5b21b6" />
+                                  <path
+                                    d="M0,84 C82,92 142,146 155,220"
+                                    fill="none"
+                                    stroke="#facc15"
+                                    strokeWidth="8.5"
+                                  />
+                                  <path
+                                    d="M0,62 C104,70 174,134 182,220"
+                                    fill="none"
+                                    stroke="#eab308"
+                                    strokeWidth="2.4"
+                                    strokeDasharray="7 7"
+                                  />
+                                  <circle cx="164" cy="146" r="14" fill="#6d28d9" />
+                                </svg>
+                              </td>
+                              <td style={{ verticalAlign: 'bottom', textAlign: 'center', border: 'none', padding: '0 8px 10px 8px' }}>
+                                {coverData.footerHeaderLines.map((line, idx) => (
+                                  <div
+                                    key={idx}
+                                    style={{
+                                      fontSize: `${(9.5 * fTr.scale).toFixed(1)}pt`,
+                                      fontWeight: 'bold',
+                                      color: '#111827',
+                                      lineHeight: 1.3,
+                                    }}
+                                  >
+                                    {line}
+                                  </div>
+                                ))}
+                                {coverData.footerContactLines.map((line, idx) => (
+                                  <div
+                                    key={idx}
+                                    style={{
+                                      fontSize: `${(8 * fTr.scale).toFixed(1)}pt`,
+                                      color: '#1e293b',
+                                      lineHeight: 1.3,
+                                    }}
+                                  >
+                                    {line}
+                                  </div>
+                                ))}
+                              </td>
+                              <td style={{ width: `${Math.min(180, Math.round(130 * lTr.scale))}px`, verticalAlign: 'bottom', textAlign: 'right', border: 'none', padding: 0 }}>
+                                <svg
+                                  data-svg-to-png="true"
+                                  data-png-width={String(Math.round(130 * lTr.scale))}
+                                  data-png-height={String(Math.round(55 * lTr.scale))}
+                                  viewBox="0 0 240 90"
+                                >
+                                  <polyline
+                                    points="16,90 78,28 168,28"
+                                    fill="none"
+                                    stroke="#6d28d9"
+                                    strokeWidth="2.5"
+                                  />
+                                  <polyline
+                                    points="92,90 148,34 212,34"
+                                    fill="none"
+                                    stroke="#6d28d9"
+                                    strokeWidth="2.5"
+                                  />
+                                  <line
+                                    x1="168"
+                                    y1="90"
+                                    x2="226"
+                                    y2="32"
+                                    stroke="#6d28d9"
+                                    strokeWidth="2.5"
+                                  />
+                                </svg>
+                              </td>
+                            </tr>
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })()}
+              {reportSheets.map((sheet, sheetIdx) => {
               const cls = sheet.className;
               const sheetOrient = getSheetOrientation(sheet.key);
               const sheetPaperWidthMm =
@@ -5489,198 +7740,348 @@ export function ReportsView({
 
               const renderSignatureZone = () => {
                 if (!showTtdKepsek && !showTtdGuru) return null;
+
+                const renderInteractiveBlock = (
+                  target: 'kepsek' | 'guru',
+                  extraStyle?: React.CSSProperties
+                ) => {
+                  const isKepsek = target === 'kepsek';
+                  const blockKey: SigElementKey = isKepsek ? 'kepsek-block' : 'guru-block';
+                  const isBlockSelected = selectedMedia === blockKey;
+                  const blockWidthPx = isKepsek ? kepsekBlockWidthPx : guruBlockWidthPx;
+                  const isDraggingBlock =
+                    activeInteraction?.kind === 'block' && activeInteraction.target === target;
+
+                  return (
+                    <div
+                      data-sig-block={target}
+                      onPointerDown={(e) => handleSigPointerDown(target, e)}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setSelectedMedia(blockKey);
+                      }}
+                      title={`Seret bebas blok ${isKepsek ? 'Kepala Sekolah' : 'Guru'}; tarik sisi kiri/kanan untuk ubah lebar blok`}
+                      style={{
+                        width: `${blockWidthPx}px`,
+                        cursor: isDraggingBlock ? 'grabbing' : 'grab',
+                        userSelect: 'none',
+                        touchAction: 'none',
+                        position: 'relative',
+                        padding: '4px',
+                        borderRadius: '6px',
+                        ...extraStyle,
+                      }}
+                      className="group/block"
+                    >
+                      <div
+                        data-export-ignore="true"
+                        className={`no-print pointer-events-none absolute inset-0 rounded-md transition-all ${
+                          isBlockSelected
+                            ? 'ring-2 ring-indigo-600 bg-indigo-500/[0.03]'
+                            : 'ring-1 ring-transparent group-hover/block:ring-indigo-500 group-hover/block:ring-dashed'
+                        }`}
+                      />
+                      <span
+                        data-export-ignore="true"
+                        className={`no-print transition-opacity absolute -top-5 left-0 px-1.5 py-0.5 rounded bg-indigo-600 text-white text-[10px] font-sans font-semibold whitespace-nowrap pointer-events-none tabular-nums z-30 ${
+                          isBlockSelected ? 'opacity-100' : 'opacity-0 group-hover/block:opacity-100'
+                        }`}
+                      >
+                        Blok {isKepsek ? 'Kepsek' : 'Guru'} ({isKepsek ? sigPos.principalX : sigPos.teacherX}%, {isKepsek ? sigPos.principalY : sigPos.teacherY}px · {blockWidthPx}px)
+                      </span>
+                      <button
+                        type="button"
+                        data-export-ignore="true"
+                        onPointerDown={(e) => startBlockWidthResize(target, 'w', e)}
+                        onClick={(e) => e.stopPropagation()}
+                        title="Tarik kiri/kanan untuk ubah lebar blok teks"
+                        style={{ touchAction: 'none' }}
+                        className={`no-print absolute -left-2 top-1/2 -translate-y-1/2 w-3.5 h-7 flex items-center justify-center cursor-ew-resize z-30 transition-opacity ${
+                          isBlockSelected ? 'opacity-100' : 'opacity-0 group-hover/block:opacity-100'
+                        }`}
+                        aria-label={`Ubah lebar kiri blok ${isKepsek ? 'Kepala Sekolah' : 'Guru'}`}
+                      >
+                        <span className="w-1 h-4 rounded-full bg-white border border-indigo-600 shadow-xs block" />
+                      </button>
+                      <button
+                        type="button"
+                        data-export-ignore="true"
+                        onPointerDown={(e) => startBlockWidthResize(target, 'e', e)}
+                        onClick={(e) => e.stopPropagation()}
+                        title="Tarik kiri/kanan untuk ubah lebar blok teks"
+                        style={{ touchAction: 'none' }}
+                        className={`no-print absolute -right-2 top-1/2 -translate-y-1/2 w-3.5 h-7 flex items-center justify-center cursor-ew-resize z-30 transition-opacity ${
+                          isBlockSelected ? 'opacity-100' : 'opacity-0 group-hover/block:opacity-100'
+                        }`}
+                        aria-label={`Ubah lebar kanan blok ${isKepsek ? 'Kepala Sekolah' : 'Guru'}`}
+                      >
+                        <span className="w-1 h-4 rounded-full bg-white border border-indigo-600 shadow-xs block" />
+                      </button>
+                      {isKepsek
+                        ? renderSigCard(
+                            'kepsek',
+                            'Mengetahui,',
+                            settings.principalTitle,
+                            settings.principalName,
+                            settings.principalNip,
+                            showSignatureImage ? settings.principalSignatureImage : '',
+                            stampOnKepsek,
+                            kepsekSigSizePx,
+                            kepsekSigWidthPx,
+                            kepsekSigOffsetX,
+                            kepsekSigOffsetY,
+                            kepsekBlockWidthPx
+                          )
+                        : renderSigCard(
+                            'guru',
+                            `${settings.signatureLocation}, ${formatLongDateId(getTodayISO())}`,
+                            activeSigner.roleLabel,
+                            activeSigner.name,
+                            activeSigner.nip,
+                            showSignatureImage ? activeSigner.signatureImage : '',
+                            stampOnGuru,
+                            guruSigSizePx,
+                            guruSigWidthPx,
+                            guruSigOffsetX,
+                            guruSigOffsetY,
+                            guruBlockWidthPx
+                          )}
+                    </div>
+                  );
+                };
+
+                const freeMinHeight = Math.max(
+                  215,
+                  Math.max(sigPos.principalY, sigPos.teacherY) +
+                    Math.max(155, kepsekSigSizePx + 100, guruSigSizePx + 100, stampSizePx + 100)
+                );
+
                 return (
-                  <div data-sig-zone="true" className="print-avoid-break" style={{ marginTop: '24px', paddingTop: '8px' }}>
+                  <div
+                    data-sig-zone="true"
+                    onClick={() => setSelectedMedia(null)}
+                    className="print-avoid-break group/sigzone relative"
+                    style={{ marginTop: '24px', paddingTop: '8px' }}
+                  >
+                    {/* Preview-only Interactive Free Drag & Resize Bar (excluded from Print, PDF, Word) */}
+                    <div
+                      data-export-ignore="true"
+                      onClick={(e) => e.stopPropagation()}
+                      className="no-print mb-2 px-2.5 py-1.5 rounded-lg border border-dashed border-indigo-200 bg-indigo-50/50 flex flex-wrap items-center justify-between gap-2 text-[11px] font-sans text-slate-600"
+                    >
+                      <div className="flex flex-wrap items-center gap-1 min-w-0">
+                        <span className="font-semibold text-indigo-900 mr-1">
+                          Atur Bebas:
+                        </span>
+                        {showTtdKepsek && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setSelectedMedia((prev) =>
+                                prev === 'kepsek-block' ? null : 'kepsek-block'
+                              )
+                            }
+                            className={`px-2 py-0.5 rounded font-medium transition-colors whitespace-nowrap ${
+                              selectedMedia === 'kepsek-block'
+                                ? 'bg-indigo-600 text-white'
+                                : 'bg-white border border-slate-200 text-slate-700 hover:bg-indigo-50'
+                            }`}
+                          >
+                            Blok Kepsek
+                          </button>
+                        )}
+                        {showTtdKepsek && showSignatureImage && settings.principalSignatureImage && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setSelectedMedia((prev) =>
+                                prev === 'kepsek-sig' ? null : 'kepsek-sig'
+                              )
+                            }
+                            className={`px-2 py-0.5 rounded font-medium transition-colors whitespace-nowrap ${
+                              selectedMedia === 'kepsek-sig'
+                                ? 'bg-indigo-600 text-white'
+                                : 'bg-white border border-slate-200 text-slate-700 hover:bg-indigo-50'
+                            }`}
+                          >
+                            TTD Kepsek
+                          </button>
+                        )}
+                        {showTtdKepsek && sigPos.showStamp && principalStampImage && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setSelectedMedia((prev) => (prev === 'stamp' ? null : 'stamp'))
+                            }
+                            className={`px-2 py-0.5 rounded font-medium transition-colors whitespace-nowrap ${
+                              selectedMedia === 'stamp'
+                                ? 'bg-emerald-600 text-white'
+                                : 'bg-white border border-slate-200 text-slate-700 hover:bg-emerald-50'
+                            }`}
+                          >
+                            Stempel
+                          </button>
+                        )}
+                        {showTtdGuru && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setSelectedMedia((prev) =>
+                                prev === 'guru-block' ? null : 'guru-block'
+                              )
+                            }
+                            className={`px-2 py-0.5 rounded font-medium transition-colors whitespace-nowrap ${
+                              selectedMedia === 'guru-block'
+                                ? 'bg-indigo-600 text-white'
+                                : 'bg-white border border-slate-200 text-slate-700 hover:bg-indigo-50'
+                            }`}
+                          >
+                            Blok Guru
+                          </button>
+                        )}
+                        {showTtdGuru && showSignatureImage && activeSigner.signatureImage && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setSelectedMedia((prev) =>
+                                prev === 'guru-sig' ? null : 'guru-sig'
+                              )
+                            }
+                            className={`px-2 py-0.5 rounded font-medium transition-colors whitespace-nowrap ${
+                              selectedMedia === 'guru-sig'
+                                ? 'bg-indigo-600 text-white'
+                                : 'bg-white border border-slate-200 text-slate-700 hover:bg-indigo-50'
+                            }`}
+                          >
+                            TTD Guru
+                          </button>
+                        )}
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2 text-[10px] text-slate-500 tabular-nums">
+                        {selectedMedia === 'stamp' && (
+                          <span>
+                            Stempel · X {stampOffsetX}px · Y {stampOffsetY}px · {stampWidthPx}×{stampSizePx}px
+                          </span>
+                        )}
+                        {selectedMedia === 'kepsek-sig' && (
+                          <span>
+                            TTD Kepsek · X {kepsekSigOffsetX}px · Y {kepsekSigOffsetY}px ·{' '}
+                            {kepsekSigWidthPx ? `${kepsekSigWidthPx}×${kepsekSigSizePx}px` : `${kepsekSigSizePx}px`}
+                          </span>
+                        )}
+                        {selectedMedia === 'guru-sig' && (
+                          <span>
+                            TTD Guru · X {guruSigOffsetX}px · Y {guruSigOffsetY}px ·{' '}
+                            {guruSigWidthPx ? `${guruSigWidthPx}×${guruSigSizePx}px` : `${guruSigSizePx}px`}
+                          </span>
+                        )}
+                        {selectedMedia === 'kepsek-block' && (
+                          <span>
+                            Blok Kepsek · X {sigPos.principalX}% · Y {sigPos.principalY}px · Lebar {kepsekBlockWidthPx}px
+                          </span>
+                        )}
+                        {selectedMedia === 'guru-block' && (
+                          <span>
+                            Blok Guru · X {sigPos.teacherX}% · Y {sigPos.teacherY}px · Lebar {guruBlockWidthPx}px
+                          </span>
+                        )}
+                        {!selectedMedia && (
+                          <span>
+                            Klik objek untuk tarik ukuran 8 arah atau seret bebas posisinya
+                          </span>
+                        )}
+                        {selectedMedia && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (selectedMedia === 'stamp') {
+                                updateSigPos({
+                                  stampSize: 78,
+                                  stampWidth: undefined,
+                                  stampOffsetX: -28,
+                                  stampOffsetY: 0,
+                                });
+                              } else if (selectedMedia === 'kepsek-sig') {
+                                updateSigPos({
+                                  principalSignatureSize: 64,
+                                  principalSignatureWidth: undefined,
+                                  principalSigOffsetX: 0,
+                                  principalSigOffsetY: 0,
+                                });
+                              } else if (selectedMedia === 'guru-sig') {
+                                updateSigPos({
+                                  teacherSignatureSize: 64,
+                                  teacherSignatureWidth: undefined,
+                                  teacherSigOffsetX: 0,
+                                  teacherSigOffsetY: 0,
+                                });
+                              } else if (selectedMedia === 'kepsek-block') {
+                                updateSigPos({
+                                  principalBlockWidth: undefined,
+                                  principalX: 4,
+                                  principalY: 0,
+                                });
+                              } else if (selectedMedia === 'guru-block') {
+                                updateSigPos({
+                                  teacherBlockWidth: undefined,
+                                  teacherX: 62,
+                                  teacherY: 0,
+                                });
+                              }
+                            }}
+                            className="px-1.5 py-0.5 rounded border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 font-semibold"
+                          >
+                            Reset Objek
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
                     {sigPos.preset === 'bebas' ? (
                       <div
                         ref={sheetIdx === 0 ? sigCanvasRef : undefined}
                         data-sig-canvas="true"
                         style={{
                           position: 'relative',
-                          minHeight: `${Math.max(215, Math.max(sigPos.principalY, sigPos.teacherY) + 155)}px`,
+                          minHeight: `${freeMinHeight}px`,
                           width: '100%',
                         }}
                       >
-                        {showTtdKepsek && (
-                          <div
-                            data-sig-block="kepsek"
-                            onPointerDown={(e) => handleSigPointerDown('kepsek', e)}
-                            title="Seret teks blok untuk mengatur posisi Kepala Sekolah"
-                            style={{
-                              position: 'absolute',
-                              left: `${sigPos.principalX}%`,
-                              top: `${sigPos.principalY}px`,
-                              width: '220px',
-                              cursor:
-                                activeInteraction?.kind === 'block' &&
-                                activeInteraction.target === 'kepsek'
-                                  ? 'grabbing'
-                                  : 'grab',
-                              userSelect: 'none',
-                              touchAction: 'none',
-                              padding: '4px',
-                              borderRadius: '6px',
-                            }}
-                            className="group hover:outline-1 hover:outline-dashed hover:outline-indigo-500"
-                          >
-                            <span
-                              data-export-ignore="true"
-                              className="no-print opacity-0 group-hover:opacity-100 transition-opacity absolute -top-5 left-0 px-1.5 py-0.5 rounded bg-indigo-600 text-white text-[10px] font-sans font-semibold whitespace-nowrap pointer-events-none"
-                            >
-                              Geser Blok ({sigPos.principalX}%, {sigPos.principalY}px)
-                            </span>
-                            {renderSigCard(
-                              'kepsek',
-                              'Mengetahui,',
-                              settings.principalTitle,
-                              settings.principalName,
-                              settings.principalNip,
-                              showSignatureImage ? settings.principalSignatureImage : '',
-                              stampOnKepsek,
-                              kepsekSigSizePx,
-                              kepsekSigOffsetX,
-                              kepsekSigOffsetY
-                            )}
-                          </div>
-                        )}
-                        {showTtdGuru && (
-                          <div
-                            data-sig-block="guru"
-                            onPointerDown={(e) => handleSigPointerDown('guru', e)}
-                            title="Seret teks blok untuk mengatur posisi Guru / Pemilik Akun"
-                            style={{
-                              position: 'absolute',
-                              left: `${sigPos.teacherX}%`,
-                              top: `${sigPos.teacherY}px`,
-                              width: '220px',
-                              cursor:
-                                activeInteraction?.kind === 'block' &&
-                                activeInteraction.target === 'guru'
-                                  ? 'grabbing'
-                                  : 'grab',
-                              userSelect: 'none',
-                              touchAction: 'none',
-                              padding: '4px',
-                              borderRadius: '6px',
-                            }}
-                            className="group hover:outline-1 hover:outline-dashed hover:outline-indigo-500"
-                          >
-                            <span
-                              data-export-ignore="true"
-                              className="no-print opacity-0 group-hover:opacity-100 transition-opacity absolute -top-5 left-0 px-1.5 py-0.5 rounded bg-indigo-600 text-white text-[10px] font-sans font-semibold whitespace-nowrap pointer-events-none"
-                            >
-                              Geser Blok ({sigPos.teacherX}%, {sigPos.teacherY}px)
-                            </span>
-                            {renderSigCard(
-                              'guru',
-                              `${settings.signatureLocation}, ${formatLongDateId(getTodayISO())}`,
-                              activeSigner.roleLabel,
-                              activeSigner.name,
-                              activeSigner.nip,
-                              showSignatureImage ? activeSigner.signatureImage : '',
-                              stampOnGuru,
-                              guruSigSizePx,
-                              guruSigOffsetX,
-                              guruSigOffsetY
-                            )}
-                          </div>
-                        )}
+                        {showTtdKepsek &&
+                          renderInteractiveBlock('kepsek', {
+                            position: 'absolute',
+                            left: `${sigPos.principalX}%`,
+                            top: `${sigPos.principalY}px`,
+                          })}
+                        {showTtdGuru &&
+                          renderInteractiveBlock('guru', {
+                            position: 'absolute',
+                            left: `${sigPos.teacherX}%`,
+                            top: `${sigPos.teacherY}px`,
+                          })}
                       </div>
                     ) : (
-                      <div ref={sheetIdx === 0 ? sigCanvasRef : undefined} style={{ width: '100%' }}>
+                      <div
+                        ref={sheetIdx === 0 ? sigCanvasRef : undefined}
+                        data-sig-canvas="true"
+                        style={{ width: '100%' }}
+                      >
                         {sigPos.preset === 'kiri' ? (
                           <div style={{ paddingLeft: '16px' }}>
-                            {showTtdKepsek && (
-                              <div
-                                onPointerDown={(e) => handleSigPointerDown('kepsek', e)}
-                                title="Seret blok untuk menyesuaikan posisi"
-                                style={{ width: '220px', marginBottom: '20px', cursor: 'grab', touchAction: 'none', userSelect: 'none' }}
-                                className="rounded hover:outline-1 hover:outline-dashed hover:outline-indigo-400"
-                              >
-                                {renderSigCard(
-                                  'kepsek',
-                                  'Mengetahui,',
-                                  settings.principalTitle,
-                                  settings.principalName,
-                                  settings.principalNip,
-                                  showSignatureImage ? settings.principalSignatureImage : '',
-                                  stampOnKepsek,
-                                  kepsekSigSizePx,
-                                  kepsekSigOffsetX,
-                                  kepsekSigOffsetY
-                                )}
-                              </div>
-                            )}
-                            {showTtdGuru && (
-                              <div
-                                onPointerDown={(e) => handleSigPointerDown('guru', e)}
-                                title="Seret blok untuk menyesuaikan posisi"
-                                style={{ width: '220px', cursor: 'grab', touchAction: 'none', userSelect: 'none' }}
-                                className="rounded hover:outline-1 hover:outline-dashed hover:outline-indigo-400"
-                              >
-                                {renderSigCard(
-                                  'guru',
-                                  `${settings.signatureLocation}, ${formatLongDateId(getTodayISO())}`,
-                                  activeSigner.roleLabel,
-                                  activeSigner.name,
-                                  activeSigner.nip,
-                                  showSignatureImage ? activeSigner.signatureImage : '',
-                                  stampOnGuru,
-                                  guruSigSizePx,
-                                  guruSigOffsetX,
-                                  guruSigOffsetY
-                                )}
-                              </div>
-                            )}
+                            {showTtdKepsek &&
+                              renderInteractiveBlock('kepsek', { marginBottom: '20px' })}
+                            {showTtdGuru && renderInteractiveBlock('guru')}
                           </div>
                         ) : sigPos.preset === 'kanan' ? (
                           <table data-layout-table="true" style={{ width: '100%', borderCollapse: 'collapse' }}>
                             <tbody>
                               <tr>
                                 <td style={{ border: 'none', padding: 0 }} />
-                                <td style={{ width: '240px', verticalAlign: 'top', border: 'none', padding: 0 }}>
-                                  {showTtdKepsek && (
-                                    <div
-                                      onPointerDown={(e) => handleSigPointerDown('kepsek', e)}
-                                      title="Seret blok untuk menyesuaikan posisi"
-                                      style={{ marginBottom: '20px', cursor: 'grab', touchAction: 'none', userSelect: 'none' }}
-                                      className="rounded hover:outline-1 hover:outline-dashed hover:outline-indigo-400"
-                                    >
-                                      {renderSigCard(
-                                        'kepsek',
-                                        'Mengetahui,',
-                                        settings.principalTitle,
-                                        settings.principalName,
-                                        settings.principalNip,
-                                        showSignatureImage ? settings.principalSignatureImage : '',
-                                        stampOnKepsek,
-                                        kepsekSigSizePx,
-                                        kepsekSigOffsetX,
-                                        kepsekSigOffsetY
-                                      )}
-                                    </div>
-                                  )}
-                                  {showTtdGuru && (
-                                    <div
-                                      onPointerDown={(e) => handleSigPointerDown('guru', e)}
-                                      title="Seret blok untuk menyesuaikan posisi"
-                                      style={{ cursor: 'grab', touchAction: 'none', userSelect: 'none' }}
-                                      className="rounded hover:outline-1 hover:outline-dashed hover:outline-indigo-400"
-                                    >
-                                      {renderSigCard(
-                                        'guru',
-                                        `${settings.signatureLocation}, ${formatLongDateId(getTodayISO())}`,
-                                        activeSigner.roleLabel,
-                                        activeSigner.name,
-                                        activeSigner.nip,
-                                        showSignatureImage ? activeSigner.signatureImage : '',
-                                        stampOnGuru,
-                                        guruSigSizePx,
-                                        guruSigOffsetX,
-                                        guruSigOffsetY
-                                      )}
-                                    </div>
-                                  )}
+                                <td style={{ width: `${Math.max(kepsekBlockWidthPx, guruBlockWidthPx) + 20}px`, verticalAlign: 'top', border: 'none', padding: 0 }}>
+                                  {showTtdKepsek &&
+                                    renderInteractiveBlock('kepsek', { marginBottom: '20px' })}
+                                  {showTtdGuru && renderInteractiveBlock('guru')}
                                 </td>
                               </tr>
                             </tbody>
@@ -5691,48 +8092,12 @@ export function ReportsView({
                               <tr>
                                 {showTtdKepsek && (
                                   <td style={{ verticalAlign: 'top', textAlign: 'center', border: 'none' }}>
-                                    <div
-                                      onPointerDown={(e) => handleSigPointerDown('kepsek', e)}
-                                      title="Seret blok untuk menyesuaikan posisi"
-                                      style={{ display: 'inline-block', cursor: 'grab', touchAction: 'none', userSelect: 'none' }}
-                                      className="rounded hover:outline-1 hover:outline-dashed hover:outline-indigo-400"
-                                    >
-                                      {renderSigCard(
-                                        'kepsek',
-                                        'Mengetahui,',
-                                        settings.principalTitle,
-                                        settings.principalName,
-                                        settings.principalNip,
-                                        showSignatureImage ? settings.principalSignatureImage : '',
-                                        stampOnKepsek,
-                                        kepsekSigSizePx,
-                                        kepsekSigOffsetX,
-                                        kepsekSigOffsetY
-                                      )}
-                                    </div>
+                                    {renderInteractiveBlock('kepsek', { display: 'inline-block' })}
                                   </td>
                                 )}
                                 {showTtdGuru && (
                                   <td style={{ verticalAlign: 'top', textAlign: 'center', border: 'none' }}>
-                                    <div
-                                      onPointerDown={(e) => handleSigPointerDown('guru', e)}
-                                      title="Seret blok untuk menyesuaikan posisi"
-                                      style={{ display: 'inline-block', cursor: 'grab', touchAction: 'none', userSelect: 'none' }}
-                                      className="rounded hover:outline-1 hover:outline-dashed hover:outline-indigo-400"
-                                    >
-                                      {renderSigCard(
-                                        'guru',
-                                        `${settings.signatureLocation}, ${formatLongDateId(getTodayISO())}`,
-                                        activeSigner.roleLabel,
-                                        activeSigner.name,
-                                        activeSigner.nip,
-                                        showSignatureImage ? activeSigner.signatureImage : '',
-                                        stampOnGuru,
-                                        guruSigSizePx,
-                                        guruSigOffsetX,
-                                        guruSigOffsetY
-                                      )}
-                                    </div>
+                                    {renderInteractiveBlock('guru', { display: 'inline-block' })}
                                   </td>
                                 )}
                               </tr>
@@ -5743,50 +8108,10 @@ export function ReportsView({
                             <tbody>
                               <tr>
                                 <td style={{ width: '50%', verticalAlign: 'top', paddingLeft: '16px', border: 'none' }}>
-                                  {showTtdGuru && (
-                                    <div
-                                      onPointerDown={(e) => handleSigPointerDown('guru', e)}
-                                      title="Seret blok untuk menyesuaikan posisi"
-                                      style={{ width: '220px', cursor: 'grab', touchAction: 'none', userSelect: 'none' }}
-                                      className="rounded hover:outline-1 hover:outline-dashed hover:outline-indigo-400"
-                                    >
-                                      {renderSigCard(
-                                        'guru',
-                                        `${settings.signatureLocation}, ${formatLongDateId(getTodayISO())}`,
-                                        activeSigner.roleLabel,
-                                        activeSigner.name,
-                                        activeSigner.nip,
-                                        showSignatureImage ? activeSigner.signatureImage : '',
-                                        stampOnGuru,
-                                        guruSigSizePx,
-                                        guruSigOffsetX,
-                                        guruSigOffsetY
-                                      )}
-                                    </div>
-                                  )}
+                                  {showTtdGuru && renderInteractiveBlock('guru')}
                                 </td>
                                 <td style={{ width: '50%', verticalAlign: 'top', paddingLeft: '18%', border: 'none' }}>
-                                  {showTtdKepsek && (
-                                    <div
-                                      onPointerDown={(e) => handleSigPointerDown('kepsek', e)}
-                                      title="Seret blok untuk menyesuaikan posisi"
-                                      style={{ width: '220px', cursor: 'grab', touchAction: 'none', userSelect: 'none' }}
-                                      className="rounded hover:outline-1 hover:outline-dashed hover:outline-indigo-400"
-                                    >
-                                      {renderSigCard(
-                                        'kepsek',
-                                        'Mengetahui,',
-                                        settings.principalTitle,
-                                        settings.principalName,
-                                        settings.principalNip,
-                                        showSignatureImage ? settings.principalSignatureImage : '',
-                                        stampOnKepsek,
-                                        kepsekSigSizePx,
-                                        kepsekSigOffsetX,
-                                        kepsekSigOffsetY
-                                      )}
-                                    </div>
-                                  )}
+                                  {showTtdKepsek && renderInteractiveBlock('kepsek')}
                                 </td>
                               </tr>
                             </tbody>
@@ -5796,50 +8121,10 @@ export function ReportsView({
                             <tbody>
                               <tr>
                                 <td style={{ width: '50%', verticalAlign: 'top', paddingLeft: '16px', border: 'none' }}>
-                                  {showTtdKepsek && (
-                                    <div
-                                      onPointerDown={(e) => handleSigPointerDown('kepsek', e)}
-                                      title="Seret blok untuk menyesuaikan posisi"
-                                      style={{ width: '220px', cursor: 'grab', touchAction: 'none', userSelect: 'none' }}
-                                      className="rounded hover:outline-1 hover:outline-dashed hover:outline-indigo-400"
-                                    >
-                                      {renderSigCard(
-                                        'kepsek',
-                                        'Mengetahui,',
-                                        settings.principalTitle,
-                                        settings.principalName,
-                                        settings.principalNip,
-                                        showSignatureImage ? settings.principalSignatureImage : '',
-                                        stampOnKepsek,
-                                        kepsekSigSizePx,
-                                        kepsekSigOffsetX,
-                                        kepsekSigOffsetY
-                                      )}
-                                    </div>
-                                  )}
+                                  {showTtdKepsek && renderInteractiveBlock('kepsek')}
                                 </td>
                                 <td style={{ width: '50%', verticalAlign: 'top', paddingLeft: '18%', border: 'none' }}>
-                                  {showTtdGuru && (
-                                    <div
-                                      onPointerDown={(e) => handleSigPointerDown('guru', e)}
-                                      title="Seret blok untuk menyesuaikan posisi"
-                                      style={{ width: '220px', cursor: 'grab', touchAction: 'none', userSelect: 'none' }}
-                                      className="rounded hover:outline-1 hover:outline-dashed hover:outline-indigo-400"
-                                    >
-                                      {renderSigCard(
-                                        'guru',
-                                        `${settings.signatureLocation}, ${formatLongDateId(getTodayISO())}`,
-                                        activeSigner.roleLabel,
-                                        activeSigner.name,
-                                        activeSigner.nip,
-                                        showSignatureImage ? activeSigner.signatureImage : '',
-                                        stampOnGuru,
-                                        guruSigSizePx,
-                                        guruSigOffsetX,
-                                        guruSigOffsetY
-                                      )}
-                                    </div>
-                                  )}
+                                  {showTtdGuru && renderInteractiveBlock('guru')}
                                 </td>
                               </tr>
                             </tbody>
@@ -6044,6 +8329,32 @@ export function ReportsView({
                 </div>
               );
 
+              const renderEffectiveDaysStrip = () => (
+                <div
+                  style={{
+                    marginBottom: '8px',
+                    padding: '5px 8px',
+                    border: '1px solid #000',
+                    backgroundColor: '#f8fafc',
+                    fontSize: '7.5pt',
+                    color: '#0f172a',
+                    display: 'flex',
+                    flexWrap: 'wrap',
+                    justifyContent: 'space-between',
+                    gap: '8px',
+                  }}
+                >
+                  <span>
+                    <strong>Ringkasan Hari Efektif Sekolah</strong> ({formatShortDateId(reportEffectiveDays.startDate)} – {formatShortDateId(reportEffectiveDays.endDate)} · Mode {settings.effectiveDayMode === '6-hari' ? '6 Hari' : '5 Hari'}):
+                  </span>
+                  <span className="tabular-nums">
+                    Hari Kerja: <strong>{reportEffectiveDays.schoolWeekdays}</strong> hr · Libur Kalender: <strong>{reportEffectiveDays.holidayWeekdayCount}</strong> hr · Efektif KBM: <strong>{reportEffectiveDays.effectiveDays} hr ({reportEffectiveDays.effectivePercent}%)</strong>
+                    {reportEffectiveDays.examDaysCount > 0 ? ` · Ujian: ${reportEffectiveDays.examDaysCount} hr` : ''}
+                    {reportEffectiveDays.meetingDaysCount > 0 ? ` · Rapat: ${reportEffectiveDays.meetingDaysCount} hr` : ''}
+                  </span>
+                </div>
+              );
+
               if (sheet.reportType === 'attendance' && cls) {
                 const subjFilter = sheet.subject;
                 const { classStudents, classJournals } = getAttendanceBlockForClass(cls, subjFilter);
@@ -6060,7 +8371,7 @@ export function ReportsView({
                     {attChunks.map((chunk, chunkIdx) => {
                       const isFirstPart = chunkIdx === 0;
                       const isLastPart = chunkIdx === attChunks.length - 1;
-                      const hasPageBreak = sheetIdx > 0 || chunkIdx > 0;
+                      const hasPageBreak = showCover || sheetIdx > 0 || chunkIdx > 0;
                       const rangeDesc =
                         chunk.items.length > 0
                           ? `Pertemuan ${chunk.startIndex + 1}–${chunk.endIndex}`
@@ -6157,6 +8468,7 @@ export function ReportsView({
                               {subjFilter ? ` (${subjFilter})` : ''}
                               {partSuffix}
                             </h3>
+                            {isFirstPart && renderEffectiveDaysStrip()}
                             <table
                               className="report-data-table"
                               data-repeat-cols="4"
@@ -6482,7 +8794,7 @@ export function ReportsView({
                   key={sheet.key}
                   data-report-sheet="true"
                   data-orientation={sheetOrient}
-                  data-page-break={sheetIdx > 0 ? 'true' : 'false'}
+                  data-page-break={showCover || sheetIdx > 0 ? 'true' : 'false'}
                   style={{
                     width: `${sheetPaperWidthMm}mm`,
                     minWidth: `${sheetPaperWidthMm}mm`,
@@ -6492,7 +8804,7 @@ export function ReportsView({
                     color: '#000000',
                   }}
                   className={`mx-auto bg-white border border-slate-200 shadow-sm text-black print:!w-full print:!min-w-0 print:!p-0 print:!border-0 print:!shadow-none print:!m-0 ${
-                    sheetIdx > 0 ? 'print-page-break' : ''
+                    showCover || sheetIdx > 0 ? 'print-page-break' : ''
                   }`}
                 >
                   {renderSheetTopBar()}
@@ -6508,6 +8820,7 @@ export function ReportsView({
                         <h3 style={{ fontSize: '10pt', fontWeight: 700, marginBottom: '6px' }}>
                           Jurnal Kegiatan Mengajar — Kelas {cls}{subjFilter ? ` (${subjFilter})` : ''}
                         </h3>
+                        {renderEffectiveDaysStrip()}
                         <table className="report-data-table" style={{ width: '100%', borderCollapse: 'collapse', fontSize: '8pt' }}>
                           <thead>
                             <tr style={{ backgroundColor: '#f1f5f9' }}>
@@ -6585,6 +8898,7 @@ export function ReportsView({
                             </tr>
                           </tbody>
                         </table>
+                        {renderEffectiveDaysStrip()}
                         <table className="report-data-table" style={{ width: '100%', borderCollapse: 'collapse', fontSize: '8pt' }}>
                           <thead>
                             <tr style={{ backgroundColor: '#f1f5f9' }}>
@@ -6743,6 +9057,87 @@ export function ReportsView({
                     );
                   })()}
 
+                  {/* 5a. Rekap Nilai Harian per Kelas & Mata Pelajaran */}
+                  {sheet.reportType === 'grades_daily' && cls && (() => {
+                    const subj = sheet.subject;
+                    if (!subj) {
+                      return (
+                        <div style={{ marginBottom: '20px' }}>
+                          <div style={{ border: '1px solid #000', padding: '12px', textAlign: 'center', fontSize: '9pt', color: '#64748b' }}>
+                            Belum ada nilai harian tercatat untuk kelas {cls} pada mata pelajaran terpilih.
+                          </div>
+                        </div>
+                      );
+                    }
+                    const { sessions, rows } = getDailyGradeBlockForClassAndSubject(cls, subj);
+                    if (sessions.length === 0) {
+                      return (
+                        <div style={{ marginBottom: '20px' }}>
+                          <h3 style={{ fontSize: '10pt', fontWeight: 700, marginBottom: '6px' }}>
+                            Rekap Nilai Harian — Kelas {cls} ({subj})
+                          </h3>
+                          <div style={{ border: '1px solid #000', padding: '12px', textAlign: 'center', fontSize: '9pt', color: '#64748b' }}>
+                            Belum ada sesi nilai harian tercatat untuk kelas {cls} ({subj}).
+                          </div>
+                        </div>
+                      );
+                    }
+                    return (
+                      <div style={{ marginBottom: '20px' }}>
+                        <h3 style={{ fontSize: '10pt', fontWeight: 700, marginBottom: '6px' }}>
+                          Rekap Nilai Harian — Kelas {cls} ({subj})
+                        </h3>
+                        <table className="report-data-table" style={{ width: '100%', borderCollapse: 'collapse', fontSize: '8pt' }}>
+                          <thead>
+                            <tr style={{ backgroundColor: '#f1f5f9' }}>
+                              <th style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'center', width: '30px' }}>No</th>
+                              <th style={{ border: '1px solid #000', padding: '4px 6px', whiteSpace: 'nowrap' }}>NIS</th>
+                              <th style={{ border: '1px solid #000', padding: '4px 6px', whiteSpace: 'nowrap' }}>NISN</th>
+                              <th style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'left' }}>Nama Siswa</th>
+                              {sessions.map((sess) => (
+                                <th key={sess.examType} style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'center' }}>
+                                  {sess.columnLabel}
+                                </th>
+                              ))}
+                              <th style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'right', whiteSpace: 'nowrap' }}>Rata-rata</th>
+                              <th style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'left', whiteSpace: 'nowrap' }}>Status</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {rows.length === 0 ? (
+                              <tr>
+                                <td
+                                  colSpan={6 + sessions.length}
+                                  style={{ border: '1px solid #000', padding: '10px', textAlign: 'center', color: '#64748b' }}
+                                >
+                                  Belum ada siswa di kelas {cls}.
+                                </td>
+                              </tr>
+                            ) : (
+                              rows.map((r, idx) => (
+                                <tr key={`${cls}-${subj}-daily-${r.studentId}-${idx}`}>
+                                  <td style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'center' }}>{r.no}</td>
+                                  <td style={{ border: '1px solid #000', padding: '4px 6px', whiteSpace: 'nowrap' }}>{r.nis}</td>
+                                  <td style={{ border: '1px solid #000', padding: '4px 6px', whiteSpace: 'nowrap' }} className="tabular-nums">{r.nisn}</td>
+                                  <td style={{ border: '1px solid #000', padding: '4px 6px', whiteSpace: 'nowrap' }}>{r.name}</td>
+                                  {sessions.map((sess) => (
+                                    <td key={sess.examType} style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'center' }}>
+                                      {r.scores[sess.examType] !== null ? r.scores[sess.examType] : '-'}
+                                    </td>
+                                  ))}
+                                  <td style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'right', fontWeight: 700 }}>
+                                    {r.avg !== null ? r.avg.toFixed(1) : '-'}
+                                  </td>
+                                  <td style={{ border: '1px solid #000', padding: '4px 6px', whiteSpace: 'nowrap' }}>{r.status}</td>
+                                </tr>
+                              ))
+                            )}
+                          </tbody>
+                        </table>
+                      </div>
+                    );
+                  })()}
+
                   {/* 5. Rekap Nilai Mapel per Kelas & Mata Pelajaran */}
                   {sheet.reportType === 'grades' && cls && (() => {
                     const subj = sheet.subject;
@@ -6755,7 +9150,7 @@ export function ReportsView({
                         </div>
                       );
                     }
-                    const { rows } = getGradeBlockForClassAndSubject(cls, subj);
+                    const { rows, examColumns } = getGradeBlockForClassAndSubject(cls, subj);
                     return (
                       <div style={{ marginBottom: '20px' }}>
                         <h3 style={{ fontSize: '10pt', fontWeight: 700, marginBottom: '6px' }}>
@@ -6768,7 +9163,7 @@ export function ReportsView({
                               <th style={{ border: '1px solid #000', padding: '4px 6px', whiteSpace: 'nowrap' }}>NIS</th>
                               <th style={{ border: '1px solid #000', padding: '4px 6px', whiteSpace: 'nowrap' }}>NISN</th>
                               <th style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'left' }}>Nama Siswa</th>
-                              {settings.masterExamTypes.map((ex) => (
+                              {examColumns.map((ex) => (
                                 <th key={ex} style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'center', whiteSpace: 'nowrap' }}>
                                   {ex}
                                 </th>
@@ -6781,7 +9176,7 @@ export function ReportsView({
                             {rows.length === 0 ? (
                               <tr>
                                 <td
-                                  colSpan={6 + settings.masterExamTypes.length}
+                                  colSpan={6 + examColumns.length}
                                   style={{ border: '1px solid #000', padding: '10px', textAlign: 'center', color: '#64748b' }}
                                 >
                                   Belum ada siswa di kelas {cls}.
@@ -6794,7 +9189,7 @@ export function ReportsView({
                                   <td style={{ border: '1px solid #000', padding: '4px 6px', whiteSpace: 'nowrap' }}>{r.nis}</td>
                                   <td style={{ border: '1px solid #000', padding: '4px 6px', whiteSpace: 'nowrap' }} className="tabular-nums">{r.nisn}</td>
                                   <td style={{ border: '1px solid #000', padding: '4px 6px', whiteSpace: 'nowrap' }}>{r.name}</td>
-                                  {settings.masterExamTypes.map((ex) => (
+                                  {examColumns.map((ex) => (
                                     <td key={ex} style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'center' }}>
                                       {r.scores[ex] !== null ? r.scores[ex] : '-'}
                                     </td>
@@ -6994,7 +9389,7 @@ export function ReportsView({
                                   </td>
                                   <td style={{ border: '1px solid #000', padding: '4px', textAlign: 'center' }}>{st.absentNo || '-'}</td>
                                   <td style={{ border: '1px solid #000', padding: '4px 5px' }}>
-                                    {st.birthPlace || '-'}, {st.birthDate || '-'}
+                                    {formatBirthPlaceDate(st.birthPlace, st.birthDate)}
                                   </td>
                                   <td style={{ border: '1px solid #000', padding: '4px 5px', whiteSpace: 'nowrap' }}>{st.phone || '-'}</td>
                                   <td style={{ border: '1px solid #000', padding: '4px 5px' }}>{st.homeroomTeacher || '-'}</td>
@@ -7016,6 +9411,7 @@ export function ReportsView({
                         <h3 style={{ fontSize: '10pt', fontWeight: 700, marginBottom: '6px' }}>
                           Ringkasan Aktivitas &amp; Penilaian Kinerja Guru
                         </h3>
+                        {renderEffectiveDaysStrip()}
                         <table className="report-data-table" style={{ width: '100%', borderCollapse: 'collapse', fontSize: '8pt' }}>
                           <thead>
                             <tr style={{ backgroundColor: '#f1f5f9' }}>
@@ -7163,7 +9559,8 @@ export function ReportsView({
                   {renderSignatureZone()}
                 </div>
               );
-            })
+            })}
+            </>
           )}
         </div>
       </section>

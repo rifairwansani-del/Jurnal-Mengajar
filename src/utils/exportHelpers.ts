@@ -464,19 +464,19 @@ function escapeHtml(value: string | number): string {
     .replace(/"/g, '&quot;');
 }
 
-function buildWordFreeSigTableHtml(
+export function buildWordFreeSigTableHtml(
   items: { xPct: number; yPx: number; html: string }[]
 ): string {
   const valid = items.filter((it) => it.html.trim() !== '');
   if (valid.length === 0) return '';
   if (valid.length === 1) {
     const only = valid[0];
-    const leftPct = Math.max(0, Math.min(72, only.xPct));
+    const leftPct = Math.max(0, Math.min(82, only.xPct));
     return `
       <table data-layout-table="true" style="width:100%; margin-top:26px; border-collapse:collapse;">
         <tr>
           ${leftPct > 0 ? `<td style="width:${leftPct}%; border:none; padding:0;"></td>` : ''}
-          <td style="vertical-align:top; border:none; padding:${only.yPx}px 0 0 0;">${only.html}</td>
+          <td style="vertical-align:top; border:none; padding:${Math.max(0, only.yPx)}px 0 0 0;">${only.html}</td>
         </tr>
       </table>
     `;
@@ -494,7 +494,7 @@ function buildWordFreeSigTableHtml(
         (it, idx) => `
       <table data-layout-table="true" style="width:100%; margin-top:${idx === 0 ? 26 : 16}px; border-collapse:collapse;">
         <tr>
-          ${it.xPct > 0 ? `<td style="width:${Math.min(72, it.xPct)}%; border:none; padding:0;"></td>` : ''}
+          ${it.xPct > 0 ? `<td style="width:${Math.min(82, it.xPct)}%; border:none; padding:0;"></td>` : ''}
           <td style="vertical-align:top; border:none; padding:0;">${it.html}</td>
         </tr>
       </table>`
@@ -502,18 +502,18 @@ function buildWordFreeSigTableHtml(
       .join('');
   }
 
-  const leftSpacer = Math.max(0, Math.min(68, first.xPct));
-  const secondX = Math.max(leftSpacer + 24, Math.min(76, second.xPct));
-  const firstWidth = Math.max(24, Math.min(34, secondX - leftSpacer));
+  const leftSpacer = Math.max(0, Math.min(72, first.xPct));
+  const secondX = Math.max(leftSpacer + 20, Math.min(84, second.xPct));
+  const firstWidth = Math.max(20, Math.min(36, secondX - leftSpacer));
   const gapSpacer = Math.max(0, secondX - leftSpacer - firstWidth);
 
   return `
     <table data-layout-table="true" style="width:100%; margin-top:26px; border-collapse:collapse;">
       <tr>
         ${leftSpacer > 0 ? `<td style="width:${leftSpacer}%; border:none; padding:0;"></td>` : ''}
-        <td style="width:${firstWidth}%; vertical-align:top; border:none; padding:${first.yPx}px 0 0 0;">${first.html}</td>
+        <td style="width:${firstWidth}%; vertical-align:top; border:none; padding:${Math.max(0, first.yPx)}px 0 0 0;">${first.html}</td>
         ${gapSpacer > 0 ? `<td style="width:${gapSpacer}%; border:none; padding:0;"></td>` : ''}
-        <td style="vertical-align:top; border:none; padding:${second.yPx}px 0 0 0;">${second.html}</td>
+        <td style="vertical-align:top; border:none; padding:${Math.max(0, second.yPx)}px 0 0 0;">${second.html}</td>
       </tr>
     </table>
   `;
@@ -655,13 +655,27 @@ async function buildOfficialPrintHtml(options: {
 
   const kepsekSigSizePx = Math.max(
     16,
-    Math.min(260, sigPos.principalSignatureSize ?? sigPos.signatureSize ?? 60)
+    Math.min(320, sigPos.principalSignatureSize ?? sigPos.signatureSize ?? 60)
   );
+  const kepsekSigWidthPx =
+    sigPos.principalSignatureWidth && sigPos.principalSignatureWidth > 0
+      ? Math.max(20, Math.min(480, sigPos.principalSignatureWidth))
+      : undefined;
   const guruSigSizePx = Math.max(
     16,
-    Math.min(260, sigPos.teacherSignatureSize ?? sigPos.signatureSize ?? 60)
+    Math.min(320, sigPos.teacherSignatureSize ?? sigPos.signatureSize ?? 60)
   );
-  const stampSizePx = Math.max(20, Math.min(260, sigPos.stampSize ?? 70));
+  const guruSigWidthPx =
+    sigPos.teacherSignatureWidth && sigPos.teacherSignatureWidth > 0
+      ? Math.max(20, Math.min(480, sigPos.teacherSignatureWidth))
+      : undefined;
+  const stampSizePx = Math.max(20, Math.min(320, sigPos.stampSize ?? 70));
+  const stampWidthPx =
+    sigPos.stampWidth && sigPos.stampWidth > 0
+      ? Math.max(20, Math.min(360, sigPos.stampWidth))
+      : stampSizePx;
+  const kepsekBlockWidthPx = Math.max(150, Math.min(420, sigPos.principalBlockWidth ?? 220));
+  const guruBlockWidthPx = Math.max(150, Math.min(420, sigPos.teacherBlockWidth ?? 220));
   const kepsekSigOffsetX = sigPos.principalSigOffsetX ?? 0;
   const kepsekSigOffsetY = sigPos.principalSigOffsetY ?? 0;
   const guruSigOffsetX = sigPos.teacherSigOffsetX ?? 0;
@@ -669,15 +683,17 @@ async function buildOfficialPrintHtml(options: {
   const stampOffsetX = sigPos.stampOffsetX ?? 0;
   const stampOffsetY = sigPos.stampOffsetY ?? 0;
   const stampLeftPx =
-    (sigPos.preset === 'tengah' ? 87 : 18) - Math.round(stampSizePx / 2) + stampOffsetX;
+    (sigPos.preset === 'tengah' ? 87 : 18) - Math.round(stampWidthPx / 2) + stampOffsetX;
   const stampTopPx = Math.round((72 - stampSizePx) / 2) + stampOffsetY;
 
   const buildSigMediaHtml = async (
     sigInfo: PngImageInfo | null,
     withStamp: boolean,
     sigPx: number,
+    sigWidthPx: number | undefined,
     sigOffsetX: number,
-    sigOffsetY: number
+    sigOffsetY: number,
+    boxWidthPx: number
   ): Promise<string> => {
     const maxSigW = Math.round(sigPx * 2.85);
     if (forWord) {
@@ -686,13 +702,15 @@ async function buildOfficialPrintHtml(options: {
         stampLeftPx,
         stampTopPx,
         stampSizePx,
+        stampWidthPx,
         sigSrc: sigInfo ? sigInfo.dataUrl : null,
         sigLeftPx: sigOffsetX,
         sigTopPx: sigOffsetY,
         sigHeightPx: sigPx,
         sigMaxWidthPx: maxSigW,
+        sigWidthPx,
         alignCenter: sigPos.preset === 'tengah',
-        boxWidthPx: 220,
+        boxWidthPx,
         boxHeightPx: 72,
       });
       if (!comp) return `<div style="height:72px; margin:4px 0;">&nbsp;</div>`;
@@ -702,7 +720,10 @@ async function buildOfficialPrintHtml(options: {
     const stampTag =
       withStamp && stampInfo
         ? (() => {
-            const d = fitContainDimensions(stampInfo.width, stampInfo.height, stampSizePx, stampSizePx);
+            if (stampWidthPx !== stampSizePx) {
+              return `<img src="${stampInfo.dataUrl}" width="${stampWidthPx}" height="${stampSizePx}" style="position:absolute; left:${stampLeftPx}px; top:${stampTopPx}px; width:${stampWidthPx}px; height:${stampSizePx}px; object-fit:fill; opacity:0.85; mix-blend-mode:multiply;" />`;
+            }
+            const d = fitContainDimensions(stampInfo.width, stampInfo.height, stampWidthPx, stampSizePx);
             const w = Math.round(d.width);
             const h = Math.round(d.height);
             return `<img src="${stampInfo.dataUrl}" width="${w}" height="${h}" style="position:absolute; left:${stampLeftPx}px; top:${stampTopPx}px; width:${w}px; height:${h}px; object-fit:contain; opacity:0.85; mix-blend-mode:multiply;" />`;
@@ -711,6 +732,9 @@ async function buildOfficialPrintHtml(options: {
 
     const sigTag = sigInfo
       ? (() => {
+          if (sigWidthPx && sigWidthPx > 0) {
+            return `<img src="${sigInfo.dataUrl}" width="${sigWidthPx}" height="${sigPx}" style="position:relative; z-index:2; left:${sigOffsetX}px; top:${sigOffsetY}px; width:${sigWidthPx}px; height:${sigPx}px; object-fit:fill; margin-top:${Math.round((72 - sigPx) / 2)}px;" />`;
+          }
           const d = fitContainDimensions(sigInfo.width, sigInfo.height, maxSigW, sigPx);
           const w = Math.round(d.width);
           const h = Math.round(d.height);
@@ -734,10 +758,20 @@ async function buildOfficialPrintHtml(options: {
     sigInfo: PngImageInfo | null,
     withStamp: boolean,
     sigPx: number,
+    sigWidthPx: number | undefined,
     sigOffsetX: number,
-    sigOffsetY: number
+    sigOffsetY: number,
+    boxWidthPx: number
   ) => {
-    const mediaHtml = await buildSigMediaHtml(sigInfo, withStamp, sigPx, sigOffsetX, sigOffsetY);
+    const mediaHtml = await buildSigMediaHtml(
+      sigInfo,
+      withStamp,
+      sigPx,
+      sigWidthPx,
+      sigOffsetX,
+      sigOffsetY,
+      boxWidthPx
+    );
     return `
       <div style="font-size:9.5pt; line-height:1.35; text-align:${sigPos.preset === 'tengah' ? 'center' : 'left'};">
         <div style="margin:0;">${escapeHtml(topLabel)}</div>
@@ -762,8 +796,10 @@ async function buildOfficialPrintHtml(options: {
           kepsekSigInfo,
           stampOnKepsek,
           kepsekSigSizePx,
+          kepsekSigWidthPx,
           kepsekSigOffsetX,
-          kepsekSigOffsetY
+          kepsekSigOffsetY,
+          kepsekBlockWidthPx
         )
       : Promise.resolve(''),
     showTtdGuru
@@ -775,8 +811,10 @@ async function buildOfficialPrintHtml(options: {
           guruSigInfo,
           stampOnGuru,
           guruSigSizePx,
+          guruSigWidthPx,
           guruSigOffsetX,
-          guruSigOffsetY
+          guruSigOffsetY,
+          guruBlockWidthPx
         )
       : Promise.resolve(''),
   ]);
@@ -826,17 +864,21 @@ async function buildOfficialPrintHtml(options: {
             : { xPct: 0, yPx: 0, html: '' },
         ]);
       } else {
-        const minH = Math.max(185, Math.max(sigPos.principalY, sigPos.teacherY) + 150);
+        const minH = Math.max(
+          185,
+          Math.max(sigPos.principalY, sigPos.teacherY) +
+            Math.max(150, kepsekSigSizePx + 95, guruSigSizePx + 95, stampSizePx + 95)
+        );
         sigBlockHtml = `
           <div style="position:relative; min-height:${minH}px; margin-top:24px;">
             ${
               showTtdKepsek
-                ? `<div style="position:absolute; left:${sigPos.principalX}%; top:${sigPos.principalY}px; width:220px;">${kepsekBox}</div>`
+                ? `<div style="position:absolute; left:${sigPos.principalX}%; top:${sigPos.principalY}px; width:${kepsekBlockWidthPx}px;">${kepsekBox}</div>`
                 : ''
             }
             ${
               showTtdGuru
-                ? `<div style="position:absolute; left:${sigPos.teacherX}%; top:${sigPos.teacherY}px; width:220px;">${guruBox}</div>`
+                ? `<div style="position:absolute; left:${sigPos.teacherX}%; top:${sigPos.teacherY}px; width:${guruBlockWidthPx}px;">${guruBox}</div>`
                 : ''
             }
           </div>
@@ -1514,7 +1556,7 @@ async function paginateSheetsIntoPrintHtml(options: {
   sandbox.appendChild(sandboxStyle);
 
   const sourceClone = options.sourceRoot.cloneNode(true) as HTMLElement;
-  sourceClone.querySelectorAll('[data-export-ignore="true"]').forEach((el) => el.remove());
+  sourceClone.querySelectorAll('[data-export-ignore="true"], [data-word-only="true"]').forEach((el) => el.remove());
 
   const measureStage = document.createElement('div');
   measureStage.style.width = `${defaultDims.usableWidthPx}px`;
@@ -1556,6 +1598,30 @@ async function paginateSheetsIntoPrintHtml(options: {
       sheetEl.style.margin = '0';
       sheetEl.style.border = 'none';
       sheetEl.style.boxShadow = 'none';
+
+      if (sheetEl.getAttribute('data-cover-sheet') === 'true') {
+        const pageHmm =
+          sheetOrientation === 'landscape' ? paperCfg.widthMm : paperCfg.heightMm;
+        const fullPageHeightPx = Math.floor((pageHmm - 24) * MM_TO_PX);
+        sheetEl.style.minHeight = `${fullPageHeightPx}px`;
+        sheetEl.style.height = `${fullPageHeightPx}px`;
+        sheetEl.style.overflow = 'hidden';
+
+        const coverPageEl = document.createElement('div');
+        coverPageEl.setAttribute('data-print-page', 'true');
+        coverPageEl.setAttribute('data-orientation', sheetOrientation);
+        if (allPageHtmls.length > 0) {
+          coverPageEl.setAttribute('data-print-page-break', 'true');
+        }
+        coverPageEl.style.width = `${usableWidthPx}px`;
+        coverPageEl.style.height = `${fullPageHeightPx}px`;
+        coverPageEl.style.background = '#ffffff';
+        coverPageEl.style.color = '#000000';
+        coverPageEl.style.fontFamily = bodyFontCss;
+        coverPageEl.appendChild(sheetEl.cloneNode(true));
+        allPageHtmls.push(coverPageEl.outerHTML);
+        continue;
+      }
 
       convertChartGridsForPrint(sheetEl);
       Array.from(sheetEl.querySelectorAll('table.report-data-table')).forEach((tbl) => {
@@ -1927,14 +1993,27 @@ export async function exportDatasetToPdf(options: {
   const PX_TO_MM = 0.264583;
   const kepsekSigSizePx = Math.max(
     16,
-    Math.min(260, sigPos.principalSignatureSize ?? sigPos.signatureSize ?? 60)
+    Math.min(320, sigPos.principalSignatureSize ?? sigPos.signatureSize ?? 60)
   );
+  const kepsekSigWidthPx =
+    sigPos.principalSignatureWidth && sigPos.principalSignatureWidth > 0
+      ? Math.max(20, Math.min(480, sigPos.principalSignatureWidth))
+      : undefined;
   const guruSigSizePx = Math.max(
     16,
-    Math.min(260, sigPos.teacherSignatureSize ?? sigPos.signatureSize ?? 60)
+    Math.min(320, sigPos.teacherSignatureSize ?? sigPos.signatureSize ?? 60)
   );
-  const stampSizePx = Math.max(20, Math.min(260, sigPos.stampSize ?? 70));
+  const guruSigWidthPx =
+    sigPos.teacherSignatureWidth && sigPos.teacherSignatureWidth > 0
+      ? Math.max(20, Math.min(480, sigPos.teacherSignatureWidth))
+      : undefined;
+  const stampSizePx = Math.max(20, Math.min(320, sigPos.stampSize ?? 70));
+  const stampWidthPx =
+    sigPos.stampWidth && sigPos.stampWidth > 0
+      ? Math.max(20, Math.min(360, sigPos.stampWidth))
+      : stampSizePx;
   const stampMm = Number((stampSizePx * PX_TO_MM).toFixed(2));
+  const stampWidthMm = Number((stampWidthPx * PX_TO_MM).toFixed(2));
   const kepsekSigOffsetX = sigPos.principalSigOffsetX ?? 0;
   const kepsekSigOffsetY = sigPos.principalSigOffsetY ?? 0;
   const guruSigOffsetX = sigPos.teacherSigOffsetX ?? 0;
@@ -1957,6 +2036,7 @@ export async function exportDatasetToPdf(options: {
     sigInfo: PngImageInfo | null,
     withStamp: boolean,
     sigPx: number,
+    sigWidthPx: number | undefined,
     sigOffsetX: number,
     sigOffsetY: number
   ) => {
@@ -1967,7 +2047,10 @@ export async function exportDatasetToPdf(options: {
     doc.text(topLabel, xMm, yMm);
     doc.text(roleTitle, xMm, yMm + 4.5);
     if (withStamp && stampInfo) {
-      const fittedStamp = fitContainDimensions(stampInfo.width, stampInfo.height, stampMm, stampMm);
+      const fittedStamp =
+        stampWidthPx !== stampSizePx
+          ? { width: stampWidthMm, height: stampMm }
+          : fitContainDimensions(stampInfo.width, stampInfo.height, stampWidthMm, stampMm);
       const stampCenterX = xMm + 4.8 + stampOffsetX * PX_TO_MM;
       const stampCenterY = yMm + 16 + stampOffsetY * PX_TO_MM;
       doc.addImage(
@@ -1980,7 +2063,10 @@ export async function exportDatasetToPdf(options: {
       );
     }
     if (sigInfo) {
-      const fittedSig = fitContainDimensions(sigInfo.width, sigInfo.height, sigMaxW, sigBoxH);
+      const fittedSig =
+        sigWidthPx && sigWidthPx > 0
+          ? { width: Number((sigWidthPx * PX_TO_MM).toFixed(2)), height: sigBoxH }
+          : fitContainDimensions(sigInfo.width, sigInfo.height, sigMaxW, sigBoxH);
       doc.addImage(
         sigInfo.dataUrl,
         'PNG',
@@ -2008,7 +2094,7 @@ export async function exportDatasetToPdf(options: {
   let guruX = pageWidth - marginX - 65;
   let guruY = cursorY;
 
-  const maxSigX = pageWidth - marginX - 50;
+  const maxSigX = pageWidth - marginX - 40;
   if (sigPos.preset === 'kanan-kiri') {
     guruX = marginX + 6;
     kepsekX = pageWidth - marginX - 65;
@@ -2025,9 +2111,9 @@ export async function exportDatasetToPdf(options: {
     guruY = cursorY + 35;
   } else if (sigPos.preset === 'bebas') {
     kepsekX = Math.min(maxSigX, marginX + (usableWidth * sigPos.principalX) / 100);
-    kepsekY = cursorY + sigPos.principalY * 0.26;
+    kepsekY = cursorY + sigPos.principalY * PX_TO_MM;
     guruX = Math.min(maxSigX, marginX + (usableWidth * sigPos.teacherX) / 100);
-    guruY = cursorY + sigPos.teacherY * 0.26;
+    guruY = cursorY + sigPos.teacherY * PX_TO_MM;
   }
 
   drawPdfSigBlock(
@@ -2040,6 +2126,7 @@ export async function exportDatasetToPdf(options: {
     kepsekSigInfo,
     stampOnKepsek,
     kepsekSigSizePx,
+    kepsekSigWidthPx,
     kepsekSigOffsetX,
     kepsekSigOffsetY
   );
@@ -2053,6 +2140,7 @@ export async function exportDatasetToPdf(options: {
     guruSigInfo,
     stampOnGuru,
     guruSigSizePx,
+    guruSigWidthPx,
     guruSigOffsetX,
     guruSigOffsetY
   );
@@ -2097,8 +2185,64 @@ export async function exportPreviewDomToWordDoc(options: {
 }) {
   const clone = options.previewElement.cloneNode(true) as HTMLElement;
 
-  // Remove interactive UI hints (e.g. drag handles) before exporting
-  clone.querySelectorAll('[data-export-ignore="true"]').forEach((el) => el.remove());
+  // Remove interactive UI hints & preview-only elements before exporting
+  clone.querySelectorAll('[data-export-ignore="true"], [data-word-remove="true"]').forEach((el) => el.remove());
+
+  // Reveal Word-only layout helpers
+  clone.querySelectorAll('[data-word-only="true"]').forEach((el) => {
+    const htmlEl = el as HTMLElement;
+    htmlEl.style.display = htmlEl.getAttribute('data-word-display') || 'block';
+  });
+
+  // Rasterize inline SVG ornaments marked with data-svg-to-png="true" into crisp PNG <img>s for Word
+  const svgOrnaments = Array.from(clone.querySelectorAll('svg[data-svg-to-png="true"]')) as SVGSVGElement[];
+  await Promise.all(
+    svgOrnaments.map(async (svg) => {
+      try {
+        const w = Number(svg.getAttribute('data-png-width') || svg.getAttribute('width') || '180');
+        const h = Number(svg.getAttribute('data-png-height') || svg.getAttribute('height') || '140');
+        const clonedSvg = svg.cloneNode(true) as SVGSVGElement;
+        clonedSvg.setAttribute('xmlns', 'http://www.w3.org/2000/svg');
+        clonedSvg.setAttribute('width', String(w));
+        clonedSvg.setAttribute('height', String(h));
+        const svgString = new XMLSerializer().serializeToString(clonedSvg);
+        const blob = new Blob([svgString], { type: 'image/svg+xml;charset=utf-8' });
+        const url = URL.createObjectURL(blob);
+        const pngDataUrl = await new Promise<string | null>((resolve) => {
+          const img = new Image();
+          img.onload = () => {
+            const canvas = document.createElement('canvas');
+            const scale = 2;
+            canvas.width = w * scale;
+            canvas.height = h * scale;
+            const ctx = canvas.getContext('2d');
+            if (!ctx) {
+              resolve(null);
+              return;
+            }
+            ctx.scale(scale, scale);
+            ctx.drawImage(img, 0, 0, w, h);
+            resolve(canvas.toDataURL('image/png'));
+          };
+          img.onerror = () => resolve(null);
+          img.src = url;
+        });
+        URL.revokeObjectURL(url);
+        if (pngDataUrl) {
+          const imgEl = document.createElement('img');
+          imgEl.setAttribute('src', pngDataUrl);
+          imgEl.setAttribute('width', String(w));
+          imgEl.setAttribute('height', String(h));
+          imgEl.style.width = `${w}px`;
+          imgEl.style.height = `${h}px`;
+          imgEl.style.display = 'block';
+          svg.replaceWith(imgEl);
+        }
+      } catch {
+        // Ignore non-critical ornament conversion failure
+      }
+    })
+  );
 
   // Ensure every Kop Surat double border & spacing render identically in MS Word
   clone.querySelectorAll('[data-kop-wrapper="true"]').forEach((el) => {
@@ -2123,23 +2267,28 @@ export async function exportPreviewDomToWordDoc(options: {
       const stampLeftPx = Number(box.getAttribute('data-stamp-left') || '0');
       const stampTopPx = Number(box.getAttribute('data-stamp-top') || '0');
       const stampSizePx = Number(box.getAttribute('data-stamp-size') || '70');
+      const stampWidthAttr = Number(box.getAttribute('data-stamp-width') || '0');
       const sigLeftPx = Number(box.getAttribute('data-sig-left') || '0');
       const sigTopPx = Number(box.getAttribute('data-sig-top') || '0');
       const sigHeightPx = Number(box.getAttribute('data-sig-height') || '60');
       const sigMaxWidthPx = Number(box.getAttribute('data-sig-max-width') || String(Math.round(sigHeightPx * 2.85)));
+      const sigWidthAttr = Number(box.getAttribute('data-sig-width') || '0');
+      const boxWidthAttr = Number(box.getAttribute('data-sig-box-width') || '220');
 
       const comp = await compositeSignatureMediaToPng({
         stampSrc: stampSrc || null,
         stampLeftPx,
         stampTopPx,
         stampSizePx,
+        stampWidthPx: stampWidthAttr > 0 ? stampWidthAttr : undefined,
         sigSrc: sigSrc || null,
         sigLeftPx,
         sigTopPx,
         sigHeightPx,
         sigMaxWidthPx,
+        sigWidthPx: sigWidthAttr > 0 ? sigWidthAttr : undefined,
         alignCenter,
-        boxWidthPx: 220,
+        boxWidthPx: boxWidthAttr > 0 ? boxWidthAttr : 220,
         boxHeightPx: 72,
       });
 

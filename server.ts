@@ -1,6 +1,7 @@
 import 'dotenv/config';
 import express from 'express';
 import fs from 'node:fs';
+import http from 'node:http';
 import path from 'node:path';
 import { createServer as createViteServer } from 'vite';
 import { firebaseProjectId, firestoreDatabaseId } from './src/lib/firebase-admin.ts';
@@ -29,6 +30,7 @@ const isProd = process.env.NODE_ENV === 'production';
 
 async function startServer() {
   const app = express();
+  const httpServer = http.createServer(app);
   app.disable('x-powered-by');
   app.set('trust proxy', 1);
   app.use(express.json({ limit: '15mb' }));
@@ -335,6 +337,9 @@ async function startServer() {
       authType: caller.authType,
       isAdmin: caller.isAdmin,
       role: caller.role,
+      accountId: caller.accountId,
+      email: caller.email,
+      name: caller.name,
       markFirestoreSynced: Boolean(body.markFirestoreSynced),
     });
     res.json({ ok: true, ...saved, credentialsCount: getCredentialCount() });
@@ -357,13 +362,16 @@ async function startServer() {
     });
   } else {
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        ws: { server: httpServer },
+      },
       appType: 'spa',
     });
     app.use(vite.middlewares);
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`Portal E-Guru server listening on http://0.0.0.0:${PORT}`);
   });
 }

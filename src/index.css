@@ -2,11 +2,21 @@
 @custom-variant dark (&:where(.theme-dark, .theme-dark *));
 
 @layer base {
+  html {
+    overflow-x: clip;
+    max-width: 100%;
+    -webkit-text-size-adjust: 100%;
+  }
+
   body {
     font-family: 'Plus Jakarta Sans', ui-sans-serif, system-ui, -apple-system, sans-serif;
     background-color: #f3effa;
     color: #1e1b3a;
     -webkit-font-smoothing: antialiased;
+    overflow-x: clip;
+    max-width: 100%;
+    overscroll-behavior-y: contain;
+    -webkit-tap-highlight-color: transparent;
   }
 }
 
@@ -23,7 +33,89 @@
   font-variant-numeric: tabular-nums;
 }
 
+/* Safe-area spacing for iOS/Android standalone PWAs */
+.pt-safe {
+  padding-top: env(safe-area-inset-top, 0px);
+}
+
+.pb-safe {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+/* Native-like tactile press & lightweight view entrance */
+.app-pressable {
+  transition: transform 150ms cubic-bezier(0.16, 1, 0.3, 1), background-color 150ms ease, opacity 150ms ease;
+}
+
+.app-pressable:active {
+  transform: scale(0.97);
+}
+
+@keyframes appViewEnter {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.app-view-enter {
+  animation: appViewEnter 180ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+@keyframes splashProgress {
+  0% {
+    transform: translateX(-100%);
+  }
+  50% {
+    transform: translateX(0%);
+  }
+  100% {
+    transform: translateX(100%);
+  }
+}
+
+.splash-progress-bar {
+  animation: splashProgress 1.3s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .app-view-enter,
+  .splash-progress-bar {
+    animation: none !important;
+  }
+  .app-pressable:active {
+    transform: none !important;
+  }
+}
+
+/* Mobile form ergonomics: >= 16px prevents iOS Safari auto-zoom, >= 44px comfortable tap target */
+@media (max-width: 767px) {
+  input:not(.print-area):not(.print-area *):not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="color"]):not([type="file"]):not(.ledger-cell-input),
+  select:not(.print-area):not(.print-area *):not(.ledger-cell-input):not(.compact-select),
+  textarea:not(.print-area):not(.print-area *) {
+    font-size: 16px;
+    min-height: 44px;
+  }
+}
+
 /* Custom sleek scrollbar for data tables */
+.table-scroll {
+  -webkit-overflow-scrolling: touch;
+}
+
 .table-scroll::-webkit-scrollbar {
   width: 8px;
   height: 8px;

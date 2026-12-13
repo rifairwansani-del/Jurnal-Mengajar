@@ -22,6 +22,76 @@ export type GradeRowMarker = 'neutral' | 'green' | 'yellow' | 'red' | 'blue';
 
 export type SemesterType = 'Ganjil' | 'Genap';
 
+export type EffectiveDayMode = '5-hari' | '6-hari';
+
+export type AcademicCalendarCategory =
+  | 'libur_nasional'
+  | 'libur_sekolah'
+  | 'ujian'
+  | 'rapat'
+  | 'kegiatan';
+
+export interface AcademicCalendarEvent {
+  id: string;
+  title: string;
+  startDate: string; // YYYY-MM-DD
+  endDate: string;   // YYYY-MM-DD
+  category: AcademicCalendarCategory;
+  isHoliday: boolean;
+  academicYear: string;
+  semester: SemesterType;
+  description: string;
+  updatedAt: string;
+}
+
+export type AuditLogAction =
+  | 'create'
+  | 'update'
+  | 'delete'
+  | 'import'
+  | 'sync'
+  | 'period_transfer'
+  | 'restore'
+  | 'reset';
+
+export type AuditLogEntity =
+  | 'journal'
+  | 'schedule'
+  | 'grade'
+  | 'student'
+  | 'teacher'
+  | 'account'
+  | 'settings'
+  | 'calendar'
+  | 'period'
+  | 'database';
+
+export interface AuditLogEntry {
+  id: string;
+  timestamp: string; // ISO string
+  actorEmail: string;
+  actorName: string;
+  actorRole: AccountRole;
+  action: AuditLogAction;
+  entityType: AuditLogEntity;
+  entityId: string;
+  summary: string;
+  academicYear: string;
+  semester: SemesterType;
+}
+
+export interface StaffScopeRecord {
+  email: string;
+  teacherName: string;
+  role: AccountRole;
+  allowedSubjects: string[];
+  allowedClasses: string[];
+  allowedPairs?: string[];
+  homeroomClasses: string[];
+  counselingClasses: string[];
+  updatedAt: string;
+}
+
 export type StudentStatus = 'Aktif' | 'Pindah' | 'Lulus' | 'Nonaktif';
 
 export type TeacherEmploymentStatus = 'PNS' | 'PPPK' | 'Tetap Yayasan' | 'Honorer';
@@ -58,6 +128,7 @@ export type ReportSectionId =
   | 'attendance'
   | 'attendance_monthly'
   | 'attendance_monitoring'
+  | 'grades_daily'
   | 'grades'
   | 'grades_remedial'
   | 'grades_leger'
@@ -73,6 +144,25 @@ export type ReportChartId =
   | 'hbar_subject'
   | 'pie_kkm';
 
+export type CoverElementId =
+  | 'header'
+  | 'title'
+  | 'period'
+  | 'teacher'
+  | 'assignments'
+  | 'footer'
+  | 'wave'
+  | 'lines';
+
+export interface CoverBlockTransform {
+  x: number;         // % from left of cover canvas (0-95)
+  y: number;         // % from top of cover canvas (0-95)
+  scale: number;     // size multiplier (0.45-2.4)
+  widthPct?: number; // % width for text/header blocks (20-96)
+}
+
+export type CoverLayoutSettings = Record<CoverElementId, CoverBlockTransform>;
+
 export interface ReportPrintPreferences {
   reportType?: ReportType;
   selectedReportTypes: ReportSectionId[];
@@ -84,6 +174,12 @@ export interface ReportPrintPreferences {
   startDate: string;
   endDate: string;
   signerAccountId: string;
+  showCover?: boolean;
+  coverTitle?: string;
+  coverTeacherLabel?: string;
+  coverSemesterStyle?: 'GASAL' | 'GANJIL';
+  coverExtraLines?: string;
+  coverLayout?: Partial<CoverLayoutSettings>;
   showKop: boolean;
   showTtdKepsek: boolean;
   showTtdGuru: boolean;
@@ -92,6 +188,7 @@ export interface ReportPrintPreferences {
   sheetOrientations?: Record<string, PaperOrientation>;
   paperSize: PaperSizeId;
   fontFamily: PrintFontFamily;
+  signaturePosition?: SignaturePositionSettings;
 }
 
 export type SignatureLayoutPreset =
@@ -104,21 +201,26 @@ export type SignatureLayoutPreset =
 
 export interface SignaturePositionSettings {
   preset: SignatureLayoutPreset;
-  principalX: number; // 0-82 (% from left)
-  principalY: number; // 0-240 (px top offset)
-  teacherX: number;   // 0-82 (% from left)
-  teacherY: number;   // 0-240 (px top offset)
+  principalX: number; // 0-88 (% from left)
+  principalY: number; // 0-320 (px top offset)
+  teacherX: number;   // 0-88 (% from left)
+  teacherY: number;   // 0-320 (px top offset)
   showStamp: boolean;
   stampTarget: 'guru' | 'kepsek' | 'keduanya';
-  principalSignatureSize: number; // px height for Kepsek signature (16-260)
-  teacherSignatureSize: number;   // px height for Guru signature (16-260)
-  stampSize: number;              // px square size for school stamp (20-260)
-  principalSigOffsetX: number;    // px free horizontal offset for Kepsek signature image
-  principalSigOffsetY: number;    // px free vertical offset for Kepsek signature image
-  teacherSigOffsetX: number;      // px free horizontal offset for Guru signature image
-  teacherSigOffsetY: number;      // px free vertical offset for Guru signature image
-  stampOffsetX: number;           // px free horizontal offset for school stamp image
-  stampOffsetY: number;           // px free vertical offset for school stamp image
+  principalSignatureSize: number;  // px height for Kepsek signature (16-320)
+  principalSignatureWidth?: number; // px explicit width when stretched horizontally (20-480)
+  teacherSignatureSize: number;    // px height for Guru signature (16-320)
+  teacherSignatureWidth?: number;  // px explicit width when stretched horizontally (20-480)
+  stampSize: number;               // px height/base size for school stamp (20-320)
+  stampWidth?: number;             // px explicit width when stretched horizontally (20-360)
+  principalBlockWidth?: number;    // px width of Kepsek block (150-420, default 220)
+  teacherBlockWidth?: number;      // px width of Guru block (150-420, default 220)
+  principalSigOffsetX: number;     // px free horizontal offset for Kepsek signature image
+  principalSigOffsetY: number;     // px free vertical offset for Kepsek signature image
+  teacherSigOffsetX: number;       // px free horizontal offset for Guru signature image
+  teacherSigOffsetY: number;       // px free vertical offset for Guru signature image
+  stampOffsetX: number;            // px free horizontal offset for school stamp image
+  stampOffsetY: number;            // px free vertical offset for school stamp image
   signatureSize?: number;
 }
 
@@ -202,10 +304,22 @@ export interface UserAccount {
   schoolStampImage: string;
 }
 
+export interface TeacherAccountSyncInput {
+  enabled: boolean;
+  previousAccountId?: string;
+  email?: string;
+  username: string;
+  password?: string;
+  role: AccountRole;
+  status?: 'Aktif' | 'Nonaktif';
+}
+
 export interface AttendanceRecord {
   status: AttendanceStatus;
   note: string;
 }
+
+export type JournalStatus = 'Terlaksana' | 'Direncanakan';
 
 export interface JournalEntry {
   id: string;
@@ -218,7 +332,33 @@ export interface JournalEntry {
   academicYear: string;
   semester: SemesterType;
   attendance: Record<string, AttendanceRecord>;
+  status?: JournalStatus;
   createdAt: string;
+}
+
+export interface AttendanceImportSessionInput {
+  existingJournalId?: string;
+  date: string;
+  jamKe: string;
+  className: string;
+  subject: string;
+  topic: string;
+  activity?: string;
+  status?: JournalStatus;
+  attendance: Record<string, AttendanceRecord>;
+}
+
+export interface AttendanceImportBatchResult {
+  updatedCount: number;
+  createdCount: number;
+  totalStudentStatuses: number;
+}
+
+export interface MoveJournalsClassResult {
+  movedCount: number;
+  skippedConflict: number;
+  deletedSourceCount: number;
+  skippedForbidden: number;
 }
 
 export interface GradeEntry {
@@ -230,6 +370,18 @@ export interface GradeEntry {
   score: number | null;
   note: string;
   marker: GradeRowMarker;
+  academicYear: string;
+  semester: SemesterType;
+  updatedAt: string;
+}
+
+export interface GradeMatrixConfig {
+  id: string; // deterministic `${academicYear}__${semester}__${className}__${subject}__${ownerEmail}`
+  className: string;
+  subject: string;
+  ownerEmail: string;
+  ownerName: string;
+  examTypes: string[];
   academicYear: string;
   semester: SemesterType;
   updatedAt: string;
@@ -302,9 +454,26 @@ export interface PeriodPullResult {
   schedulesSkipped: number;
 }
 
+export interface LessonPeriodSlot {
+  period: number;
+  startTime: string;
+  endTime: string;
+  fridayStartTime?: string;
+  fridayEndTime?: string;
+}
+
+export interface LessonBreakSlot {
+  id: string;
+  afterPeriod: number;
+  label: string;
+  timeRange: string;
+  fridayTimeRange?: string;
+}
+
 export interface SystemSettings {
   academicYear: string;
   semester: SemesterType;
+  effectiveDayMode?: EffectiveDayMode;
   baselineAcademicYear?: string;
   baselineSemester?: SemesterType;
   signatureLocation: string;
@@ -328,6 +497,8 @@ export interface SystemSettings {
   masterAcademicYears: string[];
   specialClassMemberships?: Record<string, string[]>;
   periodConfigs?: Record<string, PeriodMasterConfig>;
+  lessonPeriodSlots?: LessonPeriodSlot[];
+  lessonBreakSlots?: LessonBreakSlot[];
 }
 
 export interface SessionState {
@@ -349,6 +520,9 @@ export interface PortalDatabase {
   accounts: UserAccount[];
   journals: JournalEntry[];
   grades: GradeEntry[];
+  gradeMatrices?: GradeMatrixConfig[];
+  academicEvents: AcademicCalendarEvent[];
+  auditLogs: AuditLogEntry[];
   settings: SystemSettings;
   session: SessionState;
 }

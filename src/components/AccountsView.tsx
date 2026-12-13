@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import * as XLSX from 'xlsx';
 import {
   Eye,
@@ -31,10 +31,29 @@ import {
   getTodayISO,
   normalizeEmailId,
 } from '../utils/portalHelpers';
+import {
+  buildFormDraftKey,
+  clearFormDraft,
+  readFormDraft,
+  writeFormDraft,
+} from '../utils/formDraftStorage';
 import { ConfirmDialogState } from './FeedbackUI';
 import { FormModal } from './FormModal';
 import { SignaturePadModal } from './SignaturePadModal';
 import { TableExportToolbar } from './TableExportToolbar';
+
+interface AccountFormDraft {
+  open: boolean;
+  editingId: string | null;
+  name: string;
+  email: string;
+  username: string;
+  role: AccountRole | '';
+  nip: string;
+  status: 'Aktif' | 'Nonaktif' | '';
+  signatureImage: string;
+  schoolStampImage: string;
+}
 
 interface AccountsViewProps {
   db: PortalDatabase;
@@ -101,6 +120,83 @@ export function AccountsView({
 
   const editingAccount = editingId ? accounts.find((a) => a.id === editingId) : undefined;
   const isSelfLimitedEdit = Boolean(editingId && !isAdminSession);
+
+  const draftStorageKey = useMemo(
+    () =>
+      buildFormDraftKey(
+        'account',
+        session.email || session.accountId || session.userName,
+        session.academicYear,
+        session.semester
+      ),
+    [session.email, session.accountId, session.userName, session.academicYear, session.semester]
+  );
+
+  useEffect(() => {
+    const saved = readFormDraft<AccountFormDraft>(draftStorageKey);
+    if (!saved || !saved.open) return;
+    const savedEditingId = typeof saved.editingId === 'string' ? saved.editingId : null;
+    if (!isAdminSession && !savedEditingId) return;
+    setEditingId(savedEditingId);
+    if (typeof saved.name === 'string') setName(saved.name);
+    if (typeof saved.email === 'string') setEmail(saved.email);
+    if (typeof saved.username === 'string') setUsername(saved.username);
+    setPassword('');
+    setShowPassword(false);
+    if (
+      saved.role === 'Admin' ||
+      saved.role === 'Guru Mapel' ||
+      saved.role === 'Wali Kelas' ||
+      saved.role === 'Guru BK' ||
+      saved.role === 'Kepala Sekolah' ||
+      saved.role === ''
+    ) {
+      setRole(saved.role);
+    }
+    if (typeof saved.nip === 'string') setNip(saved.nip);
+    if (saved.status === 'Aktif' || saved.status === 'Nonaktif' || saved.status === '') {
+      setStatus(saved.status);
+    }
+    if (typeof saved.signatureImage === 'string') setSignatureImage(saved.signatureImage);
+    if (typeof saved.schoolStampImage === 'string') setSchoolStampImage(saved.schoolStampImage);
+    setFormModalOpen(true);
+  }, [draftStorageKey, isAdminSession]);
+
+  useEffect(() => {
+    if (!formModalOpen) return;
+    writeFormDraft<AccountFormDraft>(
+      draftStorageKey,
+      {
+        open: true,
+        editingId,
+        name,
+        email,
+        username,
+        role,
+        nip,
+        status,
+        signatureImage,
+        schoolStampImage,
+      },
+      (d) => ({
+        ...d,
+        signatureImage: d.signatureImage.startsWith('data:') ? '' : d.signatureImage,
+        schoolStampImage: d.schoolStampImage.startsWith('data:') ? '' : d.schoolStampImage,
+      })
+    );
+  }, [
+    formModalOpen,
+    draftStorageKey,
+    editingId,
+    name,
+    email,
+    username,
+    role,
+    nip,
+    status,
+    signatureImage,
+    schoolStampImage,
+  ]);
 
   const resetForm = () => {
     setEditingId(null);
@@ -261,6 +357,7 @@ export function AccountsView({
         'success',
         editingId ? 'Akun pengguna & kredensial berhasil diperbarui.' : 'Akun pengguna baru berhasil didaftarkan.'
       );
+      clearFormDraft(draftStorageKey);
       resetForm();
       setFormModalOpen(false);
     } finally {
@@ -537,47 +634,48 @@ export function AccountsView({
 
   return (
     <div className="space-y-6">
-      {/* Compact Header Action Bar */}
-      <section className="bg-white border border-slate-200 rounded-xl px-5 py-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
-        <div className="flex items-center gap-2.5">
-          <ShieldCheck className="w-5 h-5 text-indigo-600 shrink-0" />
-          <div>
-            <h2 className="text-base font-bold text-slate-900">
-              Manajemen Akun Pengguna ({accounts.length})
-            </h2>
-            <p className="text-xs text-slate-500 mt-0.5">
-              Kelola akun login Username & Password atau Email Google beserta tanda tangan digital dan stempel sekolah
-            </p>
-          </div>
-        </div>
-        {isAdminSession && (
-          <div className="flex flex-wrap items-center gap-2">
+      {/* Horizontal Sub-Menu & Action Bar */}
+      <nav
+        aria-label="Sub-menu Manajemen Akun Pengguna"
+        className="bg-white border border-slate-200 rounded-xl p-1.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2"
+      >
+        <div className="flex flex-nowrap sm:flex-wrap items-center gap-1.5 overflow-x-auto no-scrollbar">
+          <span className="px-3.5 py-2 min-h-[44px] sm:min-h-0 rounded-lg bg-indigo-600 text-white shadow-xs text-xs sm:text-sm font-semibold inline-flex items-center gap-2 whitespace-nowrap shrink-0">
+            <ShieldCheck className="w-4 h-4 shrink-0" />
+            <span>Daftar Akun Terdaftar</span>
+            <span className="px-1.5 py-0.5 rounded bg-white/20 text-white text-[11px] font-bold tabular-nums">
+              {accounts.length}
+            </span>
+          </span>
+          {isAdminSession && (
             <button
               type="button"
               onClick={() => setImportModalOpen(true)}
-              className="px-3.5 py-2 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs sm:text-sm font-semibold transition-colors inline-flex items-center gap-1.5 whitespace-nowrap"
+              className="px-3.5 py-2 min-h-[44px] sm:min-h-0 app-pressable rounded-lg text-slate-700 hover:bg-slate-100 text-xs sm:text-sm font-semibold transition-colors inline-flex items-center gap-2 whitespace-nowrap shrink-0"
             >
-              <Upload className="w-4 h-4 text-indigo-600" />
+              <Upload className="w-4 h-4 text-indigo-600 shrink-0" />
               <span>Impor Akun Massal</span>
             </button>
-            <button
-              type="button"
-              onClick={() => {
-                resetForm();
-                setFormModalOpen(true);
-              }}
-              className="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs sm:text-sm font-semibold transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shadow-xs"
-            >
-              <UserPlus className="w-4 h-4" />
-              <span>Tambah Akun Pengguna Baru</span>
-            </button>
-          </div>
+          )}
+        </div>
+        {isAdminSession && (
+          <button
+            type="button"
+            onClick={() => {
+              resetForm();
+              setFormModalOpen(true);
+            }}
+            className="w-full sm:w-auto justify-center px-3.5 py-2 min-h-[44px] sm:min-h-0 app-pressable rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs sm:text-sm font-semibold transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 shadow-xs"
+          >
+            <UserPlus className="w-4 h-4 shrink-0" />
+            <span>Tambah Akun Pengguna Baru</span>
+          </button>
         )}
-      </section>
+      </nav>
 
       {/* Tabel Daftar Akun */}
       <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
-        <div className="px-5 py-4 border-b border-slate-200 space-y-3">
+        <div className="px-4 sm:px-5 py-4 border-b border-slate-200 space-y-3">
           <div className="flex flex-col lg:flex-row lg:items-end lg:justify-between gap-3">
             <div>
               <h2 className="text-base font-bold text-slate-900">
@@ -588,7 +686,7 @@ export function AccountsView({
               </p>
             </div>
 
-            <div className="flex flex-wrap items-end gap-2.5">
+            <div className="grid grid-cols-1 min-[430px]:grid-cols-2 sm:flex sm:flex-wrap sm:items-end gap-2.5 w-full lg:w-auto">
               <div>
                 <label htmlFor="acc-filter-role" className="block text-[11px] font-semibold text-slate-600 mb-1">
                   Peran Akun
@@ -598,7 +696,7 @@ export function AccountsView({
                   value={roleFilter}
                   onChange={(e) => setRoleFilter(e.target.value)}
                   aria-label="Filter peran akun"
-                  className="px-3 py-2 text-xs sm:text-sm border border-slate-200 rounded-lg bg-white focus:outline-none focus:border-indigo-600"
+                  className="w-full sm:w-auto px-3 py-2 text-xs sm:text-sm border border-slate-200 rounded-lg bg-white focus:outline-none focus:border-indigo-600"
                 >
                   <option value="">--Pilih Peran--</option>
                   <option value="ALL">Semua Peran</option>
@@ -622,7 +720,7 @@ export function AccountsView({
                     value={searchQuery}
                     onChange={(e) => setSearchQuery(e.target.value)}
                     placeholder="Cari nama / username / email..."
-                    className="pl-9 pr-3 py-2 text-xs sm:text-sm border border-slate-200 rounded-lg focus:outline-none focus:border-indigo-600 w-48 sm:w-60"
+                    className="pl-9 pr-3 py-2 text-xs sm:text-sm border border-slate-200 rounded-lg focus:outline-none focus:border-indigo-600 w-full sm:w-60"
                   />
                 </div>
               </div>
@@ -695,7 +793,170 @@ export function AccountsView({
           </div>
         </div>
 
-        <div className="overflow-x-auto max-h-[420px] table-scroll">
+        {/* Mobile Account Cards */}
+        <div className="md:hidden divide-y divide-slate-100">
+          {filteredAccounts.length > 0 && (
+            <div className="px-4 py-2.5 bg-slate-50 border-b border-slate-200 flex items-center justify-between gap-2">
+              <label className="inline-flex items-center gap-2 text-xs font-semibold text-slate-700 cursor-pointer min-h-[36px]">
+                <input
+                  type="checkbox"
+                  checked={
+                    filteredAccounts.length > 0 &&
+                    filteredAccounts.every((a) => selectedIds.has(a.id))
+                  }
+                  onChange={toggleSelectAll}
+                  className="w-4 h-4 rounded border-slate-300 text-indigo-600 focus:ring-indigo-600"
+                />
+                <span>Pilih Semua ({filteredAccounts.length})</span>
+              </label>
+              {selectedIds.size > 0 && (
+                <span className="text-[11px] font-semibold text-indigo-700 bg-indigo-50 border border-indigo-200 px-2 py-0.5 rounded">
+                  {selectedIds.size} dipilih
+                </span>
+              )}
+            </div>
+          )}
+
+          {filteredAccounts.length === 0 ? (
+            <div className="px-4 py-10 text-center text-sm text-slate-500">
+              Tidak ada akun yang cocok dengan filter.
+            </div>
+          ) : (
+            filteredAccounts.map((acc) => {
+              const isCurrentUser =
+                normalizeEmailId(acc.email) === currentEmailLower ||
+                (Boolean(session.accountId) && acc.id === session.accountId);
+              const canEditRow = isAdminSession || isCurrentUser;
+              const checked = selectedIds.has(acc.id);
+              const isSyntheticEmail = acc.email.endsWith('@akun.portal');
+              return (
+                <div
+                  key={`mob-acc-${acc.id}`}
+                  className={`p-4 space-y-2.5 transition-colors ${checked ? 'bg-indigo-50/40' : ''}`}
+                >
+                  <div className="flex items-start gap-3">
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      onChange={() => toggleSelectRow(acc.id)}
+                      aria-label={`Pilih ${acc.name}`}
+                      className="mt-1 w-5 h-5 rounded border-slate-300 text-indigo-600 focus:ring-indigo-600 shrink-0"
+                    />
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <p className="text-sm font-bold text-slate-900 break-words">
+                            {acc.name}{' '}
+                            {isCurrentUser && (
+                              <span className="text-xs font-semibold text-indigo-600">(Aktif)</span>
+                            )}
+                          </p>
+                          {acc.nip && (
+                            <p className="text-[11px] text-slate-500 font-mono-tabular">NIP {acc.nip}</p>
+                          )}
+                        </div>
+                        <span
+                          className={`px-2 py-0.5 rounded text-[11px] font-semibold shrink-0 border ${
+                            acc.status === 'Aktif'
+                              ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                              : 'bg-rose-50 text-rose-700 border-rose-200'
+                          }`}
+                        >
+                          {acc.status}
+                        </span>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-1.5 mt-1.5">
+                        <span className="px-2 py-0.5 rounded bg-slate-100 text-slate-800 text-[11px] font-semibold">
+                          {acc.role}
+                        </span>
+                        {acc.username && (
+                          <span className="font-mono-tabular font-semibold text-indigo-700 bg-indigo-50 border border-indigo-200 px-1.5 py-0.5 rounded text-[11px]">
+                            @{acc.username}
+                          </span>
+                        )}
+                        {acc.hasPassword && (
+                          <span className="text-[10px] font-semibold text-emerald-700 bg-emerald-50 border border-emerald-200 px-1.5 py-0.5 rounded inline-flex items-center gap-0.5">
+                            <KeyRound className="w-2.5 h-2.5" />
+                            Password Aktif
+                          </span>
+                        )}
+                      </div>
+
+                      <p className="text-xs text-slate-600 mt-1 break-all">
+                        {isSyntheticEmail ? 'Login Username & Password' : acc.email}
+                      </p>
+
+                      <div className="flex flex-wrap items-center justify-between gap-2 mt-2 pt-2 border-t border-slate-100">
+                        <div className="flex items-center gap-2">
+                          {acc.signatureImage ? (
+                            <img
+                              src={acc.signatureImage}
+                              alt={`TTD ${acc.name}`}
+                              className="h-7 max-w-[68px] object-contain border border-slate-200 rounded bg-white px-1"
+                            />
+                          ) : (
+                            <span className="text-[11px] text-slate-400">Tanpa TTD</span>
+                          )}
+                          {acc.role === 'Kepala Sekolah' && acc.schoolStampImage && (
+                            <img
+                              src={acc.schoolStampImage}
+                              alt="Stempel"
+                              className="h-7 w-7 object-contain rounded-full border border-slate-200 bg-white"
+                            />
+                          )}
+                        </div>
+                        <span className="text-[11px] font-mono-tabular text-slate-500">
+                          Login: {acc.lastLogin || '-'}
+                        </span>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-1.5 pt-2">
+                        {isAdminSession && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              void handleToggleStatus(acc);
+                            }}
+                            className="min-h-[44px] app-pressable px-3 py-2 rounded-lg border border-slate-200 text-xs font-medium text-slate-700 hover:bg-slate-100 inline-flex items-center gap-1.5"
+                          >
+                            <Power className="w-3.5 h-3.5" />
+                            <span>{acc.status === 'Aktif' ? 'Nonaktifkan' : 'Aktifkan'}</span>
+                          </button>
+                        )}
+                        {canEditRow ? (
+                          <button
+                            type="button"
+                            onClick={() => handleEdit(acc)}
+                            className="flex-1 min-h-[44px] app-pressable px-3 py-2 rounded-lg border border-slate-200 text-xs font-semibold text-slate-700 hover:bg-slate-100 inline-flex items-center justify-center gap-1.5"
+                          >
+                            <Pencil className="w-3.5 h-3.5" />
+                            <span>Edit Akun &amp; TTD</span>
+                          </button>
+                        ) : (
+                          <span className="text-[11px] text-slate-400 px-1">Hanya Baca</span>
+                        )}
+                        {isAdminSession && (
+                          <button
+                            type="button"
+                            onClick={() => handleDelete(acc)}
+                            aria-label={`Hapus ${acc.name}`}
+                            className="min-w-[44px] min-h-[44px] app-pressable px-3 py-2 rounded-lg border border-rose-200 text-xs font-medium text-rose-700 bg-rose-50/60 hover:bg-rose-100 inline-flex items-center justify-center"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              );
+            })
+          )}
+        </div>
+
+        {/* Desktop Table */}
+        <div className="hidden md:block overflow-x-auto max-h-[420px] table-scroll">
           <table className="w-full text-left border-collapse text-sm">
             <thead className="sticky top-0 z-10 bg-slate-100 text-slate-700 text-xs font-semibold border-b border-slate-200">
               <tr>
@@ -877,11 +1138,12 @@ export function AccountsView({
         subtitle="Isi Username & Password dan/atau Email Google untuk akses masuk, serta TTD & stempel saat cetak"
         maxWidthClass="max-w-4xl"
         onClose={() => {
+          clearFormDraft(draftStorageKey);
           setFormModalOpen(false);
           resetForm();
         }}
       >
-        <form onSubmit={handleSubmit} className="p-5 space-y-4">
+        <form onSubmit={handleSubmit} className="p-4 sm:p-5 space-y-4">
           {teachers.length > 0 && !editingId && (
             <div className="bg-slate-50 border border-slate-200 rounded-lg p-3 flex flex-col sm:flex-row sm:items-center gap-2.5">
               <span className="text-xs font-semibold text-slate-700 whitespace-nowrap">
@@ -995,7 +1257,7 @@ export function AccountsView({
                     type="button"
                     onClick={() => setShowPassword((prev) => !prev)}
                     aria-label={showPassword ? 'Sembunyikan password' : 'Tampilkan password'}
-                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 p-0.5"
+                    className="absolute right-1.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 p-2 rounded-md"
                   >
                     {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                   </button>
@@ -1090,7 +1352,7 @@ export function AccountsView({
               <button
                 type="button"
                 onClick={() => setSigModalOpen(true)}
-                className="w-full px-3 py-1.5 rounded-lg border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-xs font-semibold inline-flex items-center justify-center gap-1.5"
+                className="w-full min-h-[44px] sm:min-h-0 app-pressable px-3 py-2 rounded-lg border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-xs font-semibold inline-flex items-center justify-center gap-1.5"
               >
                 <PenLine className="w-3.5 h-3.5" />
                 Gambar / Unggah TTD Digital
@@ -1137,7 +1399,7 @@ export function AccountsView({
                     <span className="text-xs text-slate-400">Belum ada stempel</span>
                   )}
                 </div>
-                <label className="cursor-pointer w-full px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 text-slate-700 text-xs font-semibold inline-flex items-center justify-center gap-1.5">
+                <label className="cursor-pointer w-full min-h-[44px] sm:min-h-0 app-pressable px-3 py-2 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 text-slate-700 text-xs font-semibold inline-flex items-center justify-center gap-1.5">
                   <Stamp className="w-3.5 h-3.5 text-indigo-600" />
                   Unggah Stempel Kepala Sekolah
                   <input type="file" accept="image/*" className="hidden" onChange={handleStampUpload} />
@@ -1156,28 +1418,29 @@ export function AccountsView({
             )}
           </div>
 
-          <div className="flex justify-end gap-2 pt-2 border-t border-slate-100">
+          <div className="flex flex-col-reverse sm:flex-row sm:justify-end gap-2 pt-3 border-t border-slate-100">
             <button
               type="button"
               onClick={() => {
+                clearFormDraft(draftStorageKey);
                 resetForm();
                 setFormModalOpen(false);
               }}
-              className="px-4 py-2 rounded-lg border border-slate-200 text-sm font-medium text-slate-700 hover:bg-slate-50"
+              className="w-full sm:w-auto justify-center min-h-[44px] sm:min-h-0 app-pressable px-4 py-2 rounded-lg border border-slate-200 text-sm font-medium text-slate-700 hover:bg-slate-50 inline-flex items-center"
             >
               Batal
             </button>
             <button
               type="button"
               onClick={resetForm}
-              className="px-4 py-2 rounded-lg border border-slate-200 text-sm font-medium text-slate-700 hover:bg-slate-50"
+              className="w-full sm:w-auto justify-center min-h-[44px] sm:min-h-0 app-pressable px-4 py-2 rounded-lg border border-slate-200 text-sm font-medium text-slate-700 hover:bg-slate-50 inline-flex items-center"
             >
               Reset
             </button>
             <button
               type="submit"
               disabled={submitting}
-              className="px-5 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 text-white text-sm font-semibold transition-colors inline-flex items-center gap-2"
+              className="w-full sm:w-auto justify-center min-h-[44px] sm:min-h-0 app-pressable px-5 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 text-white text-sm font-semibold transition-colors inline-flex items-center gap-2"
             >
               <UserPlus className="w-4 h-4" />
               {submitting
@@ -1197,12 +1460,12 @@ export function AccountsView({
         maxWidthClass="max-w-2xl"
         onClose={() => setImportModalOpen(false)}
       >
-        <div className="p-5 space-y-4">
-          <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="p-4 sm:p-5 space-y-4">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
             <button
               type="button"
               onClick={handleDownloadTemplate}
-              className="px-3.5 py-2 rounded-lg border border-slate-200 hover:bg-slate-50 text-xs font-semibold text-slate-700"
+              className="w-full sm:w-auto justify-center min-h-[44px] sm:min-h-0 app-pressable px-3.5 py-2 rounded-lg border border-slate-200 hover:bg-slate-50 text-xs font-semibold text-slate-700 inline-flex items-center"
             >
               Unduh Template Excel (.xlsx)
             </button>
@@ -1217,7 +1480,7 @@ export function AccountsView({
               />
               <label
                 htmlFor="account-file-upload"
-                className="cursor-pointer px-3.5 py-2 rounded-lg border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-xs font-semibold text-indigo-700 inline-flex items-center gap-1.5"
+                className="w-full sm:w-auto justify-center min-h-[44px] sm:min-h-0 app-pressable cursor-pointer px-3.5 py-2 rounded-lg border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-xs font-semibold text-indigo-700 inline-flex items-center gap-1.5"
               >
                 <Upload className="w-3.5 h-3.5" />
                 Unggah File Excel / CSV
@@ -1233,18 +1496,18 @@ export function AccountsView({
             className="w-full px-3 py-2 text-xs font-mono-tabular border border-slate-200 rounded-lg focus:outline-none focus:border-indigo-600"
           />
 
-          <div className="flex justify-end gap-2 pt-2 border-t border-slate-100">
+          <div className="flex flex-col-reverse sm:flex-row sm:justify-end gap-2 pt-3 border-t border-slate-100">
             <button
               type="button"
               onClick={() => setImportModalOpen(false)}
-              className="px-4 py-2 rounded-lg border border-slate-200 text-sm font-medium text-slate-700 hover:bg-slate-50"
+              className="w-full sm:w-auto justify-center min-h-[44px] sm:min-h-0 app-pressable px-4 py-2 rounded-lg border border-slate-200 text-sm font-medium text-slate-700 hover:bg-slate-50 inline-flex items-center"
             >
               Batal
             </button>
             <button
               type="button"
               onClick={handleImportPaste}
-              className="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-semibold inline-flex items-center gap-1.5"
+              className="w-full sm:w-auto justify-center min-h-[44px] sm:min-h-0 app-pressable px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-semibold inline-flex items-center gap-1.5"
             >
               <Plus className="w-4 h-4" />
               Proses Impor

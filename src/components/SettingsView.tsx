@@ -6,12 +6,18 @@ import {
   AlignLeft,
   AlignRight,
   Bold,
+  Building2,
+  CalendarDays,
+  CalendarRange,
   Check,
-  ChevronDown,
+  Clock,
+  Database,
   Download,
   FileSpreadsheet,
+  FileText,
   Globe,
   GripVertical,
+  History,
   ImagePlus,
   Italic,
   Layers,
@@ -23,6 +29,8 @@ import {
   RefreshCw,
   RotateCcw,
   Save,
+  Search,
+  ShieldCheck,
   Stamp,
   Trash2,
   Type,
@@ -31,9 +39,16 @@ import {
   X,
 } from 'lucide-react';
 import {
+  AcademicCalendarCategory,
+  AcademicCalendarEvent,
+  AuditLogAction,
+  AuditLogEntity,
+  EffectiveDayMode,
   KopLineKey,
   KopLineStyle,
   KopTextAlign,
+  LessonBreakSlot,
+  LessonPeriodSlot,
   PeriodPullOptions,
   PeriodPullResult,
   PortalDatabase,
@@ -46,23 +61,32 @@ import {
 } from '../types';
 import { exportRowsToXlsx } from '../utils/exportHelpers';
 import {
+  ACADEMIC_EVENT_CATEGORY_META,
+  calculateEffectiveSchoolDays,
   collectAllAcademicYears,
   compareStudentsByClassAndAbsent,
   compressImageFileToDataUrl,
   DEFAULT_KOP_LINE_SPACING,
   DEFAULT_KOP_LINE_STYLES,
+  DEFAULT_LESSON_BREAK_SLOTS,
+  DEFAULT_LESSON_PERIOD_SLOTS,
   formatShortDateId,
+  getDefaultSemesterDateRange,
   getNextAcademicYearSuggestion,
   getPeriodScopedDatabase,
+  getPresetCalendarEventsForPeriod,
   getPrintFontCss,
   getStudentsForClass,
   getTeachersAssignedToClass,
   getTeachersAssignedToSubject,
   getTodayISO,
+  isPlannedJournal,
   isSpecialClass,
   KOP_LINE_KEYS,
   normalizeKopLineSpacing,
   normalizeKopSurat,
+  normalizeLessonBreakSlots,
+  normalizeLessonPeriodSlots,
   removeClassFromTeacher,
   renameClassInTeacher,
   renameSubjectInTeacher,
@@ -81,6 +105,11 @@ interface SettingsViewProps {
   db: PortalDatabase;
   onUpdateSettings: (updater: (prev: SystemSettings) => SystemSettings) => void;
   onBatchUpdateTeachers?: (teachers: Teacher[]) => void;
+  onUpsertAcademicEvent?: (event: AcademicCalendarEvent) => void;
+  onImportAcademicEventsBatch?: (
+    events: Omit<AcademicCalendarEvent, 'id' | 'updatedAt'>[]
+  ) => number;
+  onDeleteAcademicEvent?: (id: string) => void;
   onChangePeriod?: (academicYear: string, semester: SemesterType) => void;
   onPullDataBetweenPeriods?: (options: PeriodPullOptions) => Promise<PeriodPullResult>;
   onClearPeriodData?: (
@@ -458,7 +487,7 @@ function MasterListCard({
       )}
 
       {/* Quick Single-Item Add Bar */}
-      <form onSubmit={handleAdd} className="flex items-center gap-2">
+      <form onSubmit={handleAdd} className="flex flex-col min-[400px]:flex-row items-stretch min-[400px]:items-center gap-2">
         <input
           type="text"
           value={newValue}
@@ -468,7 +497,7 @@ function MasterListCard({
         />
         <button
           type="submit"
-          className="px-3.5 py-2 rounded-full bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold transition-colors inline-flex items-center gap-1 whitespace-nowrap shrink-0 shadow-xs"
+          className="min-h-[44px] sm:min-h-0 justify-center app-pressable px-3.5 py-2 rounded-full bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold transition-colors inline-flex items-center gap-1 whitespace-nowrap shrink-0 shadow-xs"
         >
           <Plus className="w-3.5 h-3.5" />
           <span>Tambah</span>
@@ -578,18 +607,18 @@ function MasterListCard({
                     <button
                       type="button"
                       onClick={() => commitEdit(idx)}
-                      className="p-1 rounded text-emerald-700 hover:bg-emerald-50"
+                      className="min-w-[40px] min-h-[40px] sm:min-w-0 sm:min-h-0 p-2 sm:p-1 flex items-center justify-center rounded text-emerald-700 hover:bg-emerald-50 app-pressable"
                       aria-label="Simpan"
                     >
-                      <Check className="w-3.5 h-3.5" />
+                      <Check className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
                     </button>
                     <button
                       type="button"
                       onClick={() => setEditIdx(null)}
-                      className="p-1 rounded text-slate-500 hover:bg-slate-100"
+                      className="min-w-[40px] min-h-[40px] sm:min-w-0 sm:min-h-0 p-2 sm:p-1 flex items-center justify-center rounded text-slate-500 hover:bg-slate-100 app-pressable"
                       aria-label="Batal"
                     >
-                      <X className="w-3.5 h-3.5" />
+                      <X className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
                     </button>
                   </div>
                 ) : (
@@ -608,7 +637,7 @@ function MasterListCard({
                           type="checkbox"
                           checked={selectedIndices.has(idx)}
                           onChange={() => toggleItemIndex(idx)}
-                          className="w-3.5 h-3.5 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 shrink-0"
+                          className="w-4 h-4 sm:w-3.5 sm:h-3.5 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 shrink-0"
                           aria-label={`Pilih ${item}`}
                         />
                       )}
@@ -617,7 +646,7 @@ function MasterListCard({
                           type="button"
                           onClick={() => onInspectItem(item)}
                           title={`Klik untuk membuka detail ${item}`}
-                          className="text-left text-xs sm:text-sm font-medium text-slate-800 hover:text-indigo-600 hover:underline truncate"
+                          className="text-left text-xs sm:text-sm font-medium text-slate-800 hover:text-indigo-600 hover:underline truncate py-1"
                         >
                           {item}
                         </button>
@@ -639,18 +668,18 @@ function MasterListCard({
                           setEditIdx(idx);
                           setEditVal(item);
                         }}
-                        className="p-1.5 rounded text-slate-500 hover:text-slate-800 hover:bg-slate-100"
+                        className="min-w-[40px] min-h-[40px] sm:min-w-0 sm:min-h-0 p-2 sm:p-1.5 flex items-center justify-center rounded text-slate-500 hover:text-slate-800 hover:bg-slate-100 app-pressable"
                         aria-label={`Edit ${item}`}
                       >
-                        <Pencil className="w-3.5 h-3.5" />
+                        <Pencil className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
                       </button>
                       <button
                         type="button"
                         onClick={() => onDelete(idx)}
-                        className="p-1.5 rounded text-rose-600 hover:bg-rose-50"
+                        className="min-w-[40px] min-h-[40px] sm:min-w-0 sm:min-h-0 p-2 sm:p-1.5 flex items-center justify-center rounded text-rose-600 hover:bg-rose-50 app-pressable"
                         aria-label={`Hapus ${item}`}
                       >
-                        <Trash2 className="w-3.5 h-3.5" />
+                        <Trash2 className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
                       </button>
                     </div>
                   </>
@@ -668,6 +697,9 @@ export function SettingsView({
   db,
   onUpdateSettings,
   onBatchUpdateTeachers,
+  onUpsertAcademicEvent,
+  onImportAcademicEventsBatch,
+  onDeleteAcademicEvent,
   onChangePeriod,
   onPullDataBetweenPeriods,
   onClearPeriodData,
@@ -717,6 +749,16 @@ export function SettingsView({
   const [schoolName, setSchoolName] = useState(settings.schoolName);
   const [email, setEmail] = useState(settings.email);
 
+  // School Lesson Timetable (Master Jam Pelajaran & Istirahat)
+  const [periodSlots, setPeriodSlots] = useState<LessonPeriodSlot[]>(() =>
+    normalizeLessonPeriodSlots(settings.lessonPeriodSlots)
+  );
+  const [breakSlots, setBreakSlots] = useState<LessonBreakSlot[]>(() =>
+    normalizeLessonBreakSlots(settings.lessonBreakSlots)
+  );
+  const [quickFirstStart, setQuickFirstStart] = useState('07:00');
+  const [quickJpMinutes, setQuickJpMinutes] = useState<number>(45);
+
   const prevSettingsRef = useRef(settings);
 
   useEffect(() => {
@@ -764,6 +806,18 @@ export function SettingsView({
     if (teacherNip === prev.teacherNip) setTeacherNip(settings.teacherNip);
     if (schoolName === prev.schoolName) setSchoolName(settings.schoolName);
     if (email === prev.email) setEmail(settings.email);
+    if (
+      JSON.stringify(periodSlots) ===
+      JSON.stringify(normalizeLessonPeriodSlots(prev.lessonPeriodSlots))
+    ) {
+      setPeriodSlots(normalizeLessonPeriodSlots(settings.lessonPeriodSlots));
+    }
+    if (
+      JSON.stringify(breakSlots) ===
+      JSON.stringify(normalizeLessonBreakSlots(prev.lessonBreakSlots))
+    ) {
+      setBreakSlots(normalizeLessonBreakSlots(settings.lessonBreakSlots));
+    }
 
     prevSettingsRef.current = settings;
   }, [
@@ -783,6 +837,8 @@ export function SettingsView({
     teacherNip,
     schoolName,
     email,
+    periodSlots,
+    breakSlots,
   ]);
 
   // Interactive Detail Modals for Master Kelas, Master Mapel & Detail Siswa
@@ -794,11 +850,99 @@ export function SettingsView({
     undefined
   );
 
-  // Collapsible section states (collapsed by default)
-  const [periodExpanded, setPeriodExpanded] = useState(false);
-  const [profileExpanded, setProfileExpanded] = useState(false);
-  const [kopExpanded, setKopExpanded] = useState(false);
-  const [masterDataExpanded, setMasterDataExpanded] = useState(false);
+  // Sub-menu navigasi mendatar Pengaturan Sistem
+  const [activeSubMenu, setActiveSubMenu] = useState<
+    'identity' | 'period' | 'calendar' | 'profile' | 'kop' | 'master' | 'timetable' | 'audit' | 'backup'
+  >('identity');
+
+  // Kalender Akademik & Hari Efektif state
+  const calYear = academicYear || db.session.academicYear;
+  const calSemester = (semester || db.session.semester) as SemesterType;
+  const [calRangeStart, setCalRangeStart] = useState<string>(
+    () => getDefaultSemesterDateRange(calYear, calSemester).startDate
+  );
+  const [calRangeEnd, setCalRangeEnd] = useState<string>(
+    () => getDefaultSemesterDateRange(calYear, calSemester).endDate
+  );
+  useEffect(() => {
+    const defRange = getDefaultSemesterDateRange(calYear, calSemester);
+    setCalRangeStart(defRange.startDate);
+    setCalRangeEnd(defRange.endDate);
+  }, [calYear, calSemester]);
+
+  const [calCategoryFilter, setCalCategoryFilter] = useState<'ALL' | AcademicCalendarCategory>('ALL');
+  const [calEditingId, setCalEditingId] = useState<string | null>(null);
+  const [calForm, setCalForm] = useState<{
+    title: string;
+    startDate: string;
+    endDate: string;
+    category: AcademicCalendarCategory;
+    isHoliday: boolean;
+    description: string;
+  }>(() => ({
+    title: '',
+    startDate: getTodayISO(),
+    endDate: getTodayISO(),
+    category: 'libur_nasional',
+    isHoliday: true,
+    description: '',
+  }));
+
+  const periodCalendarEvents = useMemo(() => {
+    return (db.academicEvents || [])
+      .filter(
+        (ev) =>
+          (!ev.academicYear || ev.academicYear === calYear) &&
+          (!ev.semester || ev.semester === calSemester)
+      )
+      .sort((a, b) => a.startDate.localeCompare(b.startDate));
+  }, [db.academicEvents, calYear, calSemester]);
+
+  const filteredCalendarEvents = useMemo(() => {
+    if (calCategoryFilter === 'ALL') return periodCalendarEvents;
+    return periodCalendarEvents.filter((ev) => ev.category === calCategoryFilter);
+  }, [periodCalendarEvents, calCategoryFilter]);
+
+  const calEffectiveSummary = useMemo(
+    () =>
+      calculateEffectiveSchoolDays({
+        startDate: calRangeStart,
+        endDate: calRangeEnd,
+        events: db.academicEvents,
+        academicYear: calYear,
+        semester: calSemester,
+        effectiveDayMode: settings.effectiveDayMode || '5-hari',
+      }),
+    [
+      calRangeStart,
+      calRangeEnd,
+      db.academicEvents,
+      calYear,
+      calSemester,
+      settings.effectiveDayMode,
+    ]
+  );
+
+  // Audit Log filter state
+  const [auditSearch, setAuditSearch] = useState('');
+  const [auditEntityFilter, setAuditEntityFilter] = useState<'ALL' | AuditLogEntity>('ALL');
+  const [auditActionFilter, setAuditActionFilter] = useState<'ALL' | AuditLogAction>('ALL');
+
+  const filteredAuditLogs = useMemo(() => {
+    const q = auditSearch.trim().toLowerCase();
+    return (db.auditLogs || []).filter((log) => {
+      if (auditEntityFilter !== 'ALL' && log.entityType !== auditEntityFilter) return false;
+      if (auditActionFilter !== 'ALL' && log.action !== auditActionFilter) return false;
+      if (!q) return true;
+      return (
+        log.actorName.toLowerCase().includes(q) ||
+        log.actorEmail.toLowerCase().includes(q) ||
+        log.actorRole.toLowerCase().includes(q) ||
+        log.summary.toLowerCase().includes(q) ||
+        log.entityId.toLowerCase().includes(q)
+      );
+    });
+  }, [db.auditLogs, auditSearch, auditEntityFilter, auditActionFilter]);
 
   const rombelStudents = useMemo(() => {
     if (!detailClass) return [];
@@ -814,6 +958,7 @@ export function SettingsView({
     return scopedDb.journals
       .filter(
         (j) =>
+          !isPlannedJournal(j) &&
           j.subject === detailSubject &&
           j.academicYear === db.session.academicYear &&
           j.semester === db.session.semester
@@ -935,6 +1080,79 @@ export function SettingsView({
       themeId: nextTheme,
     }));
     onToast('success', `Tema tampilan diubah ke "${PORTAL_THEMES[nextTheme].name}".`);
+  };
+
+  const handleSaveTimetable = (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleanedPeriods = normalizeLessonPeriodSlots(periodSlots);
+    const cleanedBreaks = normalizeLessonBreakSlots(breakSlots);
+    setPeriodSlots(cleanedPeriods);
+    setBreakSlots(cleanedBreaks);
+    onUpdateSettings((prev) => ({
+      ...prev,
+      lessonPeriodSlots: cleanedPeriods,
+      lessonBreakSlots: cleanedBreaks,
+    }));
+    onToast(
+      'success',
+      `Master Jam Pelajaran Sekolah (${cleanedPeriods.length} JP, ${cleanedBreaks.length} istirahat) disimpan.`
+    );
+  };
+
+  const handleAutoGeneratePeriodTimes = () => {
+    const startMatch = quickFirstStart.trim().match(/^(\d{1,2}):(\d{2})$/);
+    if (!startMatch) {
+      onToast('error', 'Format jam mulai pertama tidak valid.');
+      return;
+    }
+    const jpDur = Math.max(20, Math.min(90, Math.round(quickJpMinutes || 45)));
+    let cursorMin = Number(startMatch[1]) * 60 + Number(startMatch[2]);
+
+    const parseRangeDuration = (rangeStr: string): number => {
+      const m = rangeStr.match(/(\d{1,2})[:.](\d{2})\s*[-–—]\s*(\d{1,2})[:.](\d{2})/);
+      if (!m) return 15;
+      const a = Number(m[1]) * 60 + Number(m[2]);
+      const b = Number(m[3]) * 60 + Number(m[4]);
+      return b > a ? b - a : 15;
+    };
+    const toClock = (mins: number) => {
+      const clamped = Math.max(0, Math.min(23 * 60 + 59, mins));
+      return `${String(Math.floor(clamped / 60)).padStart(2, '0')}:${String(clamped % 60).padStart(2, '0')}`;
+    };
+
+    const sortedPeriods = [...periodSlots].sort((a, b) => a.period - b.period);
+    const updatedBreaks = [...breakSlots];
+    const nextPeriods: LessonPeriodSlot[] = sortedPeriods.map((slot) => {
+      const startStr = toClock(cursorMin);
+      const endMin = cursorMin + jpDur;
+      const endStr = toClock(endMin);
+      cursorMin = endMin;
+
+      const breaksAfter = updatedBreaks.filter((b) => b.afterPeriod === slot.period);
+      breaksAfter.forEach((brk) => {
+        const dur = parseRangeDuration(brk.timeRange);
+        const bStart = toClock(cursorMin);
+        const bEnd = toClock(cursorMin + dur);
+        brk.timeRange = `${bStart} - ${bEnd}`;
+        cursorMin += dur;
+      });
+
+      return {
+        ...slot,
+        startTime: startStr,
+        endTime: endStr,
+      };
+    });
+
+    setPeriodSlots(nextPeriods);
+    setBreakSlots(updatedBreaks);
+    onToast('info', `Jam reguler ${nextPeriods.length} JP (${jpDur} menit/JP) berhasil dihitung.`);
+  };
+
+  const handleResetTimetableDefault = () => {
+    setPeriodSlots(DEFAULT_LESSON_PERIOD_SLOTS.map((s) => ({ ...s })));
+    setBreakSlots(DEFAULT_LESSON_BREAK_SLOTS.map((b) => ({ ...b })));
+    onToast('info', 'Master jam pelajaran dikembalikan ke jadwal standar (belum disimpan).');
   };
 
   const handleSidebarLogoUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -1297,6 +1515,122 @@ export function SettingsView({
     });
   };
 
+  const resetCalForm = () => {
+    const today = getTodayISO();
+    setCalEditingId(null);
+    setCalForm({
+      title: '',
+      startDate: today,
+      endDate: today,
+      category: 'libur_nasional',
+      isHoliday: true,
+      description: '',
+    });
+  };
+
+  const handleSaveCalendarEvent = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!onUpsertAcademicEvent) return;
+    const cleanTitle = calForm.title.trim();
+    if (!cleanTitle || !calForm.startDate) {
+      onToast('error', 'Judul agenda dan tanggal mulai wajib diisi.');
+      return;
+    }
+    const startIso = calForm.startDate;
+    const endIso =
+      calForm.endDate && calForm.endDate >= startIso ? calForm.endDate : startIso;
+    onUpsertAcademicEvent({
+      id: calEditingId || `cal-${Date.now()}`,
+      title: cleanTitle,
+      startDate: startIso,
+      endDate: endIso,
+      category: calForm.category,
+      isHoliday: calForm.isHoliday,
+      academicYear: calYear,
+      semester: calSemester,
+      description: calForm.description.trim(),
+      updatedAt: new Date().toISOString(),
+    });
+    onToast(
+      'success',
+      calEditingId
+        ? `Agenda "${cleanTitle}" diperbarui.`
+        : `Agenda "${cleanTitle}" ditambahkan ke Kalender Akademik.`
+    );
+    resetCalForm();
+  };
+
+  const handleLoadPresetCalendarEvents = () => {
+    if (!onImportAcademicEventsBatch) return;
+    const presets = getPresetCalendarEventsForPeriod(calYear, calSemester);
+    const added = onImportAcademicEventsBatch(presets);
+    if (added > 0) {
+      onToast(
+        'success',
+        `${added} hari libur nasional & agenda PTS/PAS preset ditambahkan untuk TA ${calYear} (${calSemester}).`
+      );
+    } else {
+      onToast(
+        'info',
+        `Seluruh agenda preset TA ${calYear} (${calSemester}) sudah ada di kalender.`
+      );
+    }
+  };
+
+  const handleDeleteCalendarEvent = (ev: AcademicCalendarEvent) => {
+    if (!onDeleteAcademicEvent) return;
+    onConfirm({
+      title: 'Hapus Agenda Kalender?',
+      description: `Agenda "${ev.title}" (${formatShortDateId(ev.startDate)}) akan dihapus dari kalender akademik.`,
+      confirmLabel: 'Hapus Agenda',
+      danger: true,
+      onConfirm: () => {
+        onDeleteAcademicEvent(ev.id);
+        if (calEditingId === ev.id) resetCalForm();
+        onToast('info', `Agenda "${ev.title}" dihapus.`);
+      },
+    });
+  };
+
+  const handleExportAuditLogsXlsx = () => {
+    const headers = [
+      'No',
+      'Waktu',
+      'Pelaku',
+      'Email',
+      'Peran',
+      'Aksi',
+      'Entitas',
+      'ID Entitas',
+      'Ringkasan',
+      'Tahun Ajaran',
+      'Semester',
+    ];
+    const rows: (string | number)[][] =
+      filteredAuditLogs.length > 0
+        ? filteredAuditLogs.map((log, idx) => [
+            idx + 1,
+            new Date(log.timestamp).toLocaleString('id-ID'),
+            log.actorName,
+            log.actorEmail,
+            log.actorRole,
+            log.action,
+            log.entityType,
+            log.entityId,
+            log.summary,
+            log.academicYear || '-',
+            log.semester || '-',
+          ])
+        : [['-', '-', '-', '-', '-', '-', '-', '-', 'Belum ada catatan aktivitas', '-', '-']];
+    exportRowsToXlsx(
+      'Audit Log',
+      headers,
+      rows,
+      `Audit_Log_Portal_EGuru_${getTodayISO()}.xlsx`
+    );
+    onToast('success', 'Riwayat aktivitas (Audit Log) berhasil diekspor ke Excel.');
+  };
+
   if (!isSessionAdmin(db.session)) {
     return (
       <div className="bg-white border border-slate-200 rounded-2xl p-8 text-center space-y-2">
@@ -1310,8 +1644,177 @@ export function SettingsView({
   }
 
   return (
-    <div className="space-y-8">
+    <div className="space-y-6">
+      {/* Sub-menu Mendatar Pengaturan Sistem */}
+      <nav
+        aria-label="Sub-menu Pengaturan Sistem"
+        className="bg-white border border-slate-200 rounded-xl p-1.5 flex flex-nowrap sm:flex-wrap items-center gap-1.5 overflow-x-auto no-scrollbar"
+      >
+        <button
+          type="button"
+          onClick={() => setActiveSubMenu('identity')}
+          className={`px-3.5 py-2 min-h-[44px] sm:min-h-0 app-pressable rounded-lg text-xs sm:text-sm font-semibold transition-colors inline-flex items-center gap-2 whitespace-nowrap shrink-0 ${
+            activeSubMenu === 'identity'
+              ? 'bg-indigo-600 text-white shadow-xs'
+              : 'text-slate-700 hover:bg-slate-100'
+          }`}
+        >
+          <Globe className="w-4 h-4 shrink-0" />
+          <span>Identitas &amp; Tema</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setActiveSubMenu('period')}
+          className={`px-3.5 py-2 min-h-[44px] sm:min-h-0 app-pressable rounded-lg text-xs sm:text-sm font-semibold transition-colors inline-flex items-center gap-2 whitespace-nowrap shrink-0 ${
+            activeSubMenu === 'period'
+              ? 'bg-indigo-600 text-white shadow-xs'
+              : 'text-slate-700 hover:bg-slate-100'
+          }`}
+        >
+          <CalendarRange className="w-4 h-4 shrink-0" />
+          <span>Periode &amp; Pejabat</span>
+          <span
+            className={`px-1.5 py-0.5 rounded text-[11px] font-bold tabular-nums ${
+              activeSubMenu === 'period'
+                ? 'bg-white/20 text-white'
+                : 'bg-indigo-50 text-indigo-700'
+            }`}
+          >
+            {academicYear || db.session.academicYear}
+          </span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setActiveSubMenu('calendar')}
+          className={`px-3.5 py-2 min-h-[44px] sm:min-h-0 app-pressable rounded-lg text-xs sm:text-sm font-semibold transition-colors inline-flex items-center gap-2 whitespace-nowrap shrink-0 ${
+            activeSubMenu === 'calendar'
+              ? 'bg-indigo-600 text-white shadow-xs'
+              : 'text-slate-700 hover:bg-slate-100'
+          }`}
+        >
+          <CalendarDays className="w-4 h-4 shrink-0" />
+          <span>Kalender Akademik</span>
+          <span
+            className={`px-1.5 py-0.5 rounded text-[11px] font-bold tabular-nums ${
+              activeSubMenu === 'calendar'
+                ? 'bg-white/20 text-white'
+                : 'bg-indigo-50 text-indigo-700'
+            }`}
+          >
+            {periodCalendarEvents.length}
+          </span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setActiveSubMenu('profile')}
+          className={`px-3.5 py-2 min-h-[44px] sm:min-h-0 app-pressable rounded-lg text-xs sm:text-sm font-semibold transition-colors inline-flex items-center gap-2 whitespace-nowrap shrink-0 ${
+            activeSubMenu === 'profile'
+              ? 'bg-indigo-600 text-white shadow-xs'
+              : 'text-slate-700 hover:bg-slate-100'
+          }`}
+        >
+          <Building2 className="w-4 h-4 shrink-0" />
+          <span>Profil &amp; Sekolah</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setActiveSubMenu('kop')}
+          className={`px-3.5 py-2 min-h-[44px] sm:min-h-0 app-pressable rounded-lg text-xs sm:text-sm font-semibold transition-colors inline-flex items-center gap-2 whitespace-nowrap shrink-0 ${
+            activeSubMenu === 'kop'
+              ? 'bg-indigo-600 text-white shadow-xs'
+              : 'text-slate-700 hover:bg-slate-100'
+          }`}
+        >
+          <FileText className="w-4 h-4 shrink-0" />
+          <span>Kop Surat Dinas</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setActiveSubMenu('master')}
+          className={`px-3.5 py-2 min-h-[44px] sm:min-h-0 app-pressable rounded-lg text-xs sm:text-sm font-semibold transition-colors inline-flex items-center gap-2 whitespace-nowrap shrink-0 ${
+            activeSubMenu === 'master'
+              ? 'bg-indigo-600 text-white shadow-xs'
+              : 'text-slate-700 hover:bg-slate-100'
+          }`}
+        >
+          <Layers className="w-4 h-4 shrink-0" />
+          <span>Master Data</span>
+          <span
+            className={`px-1.5 py-0.5 rounded text-[11px] font-bold tabular-nums ${
+              activeSubMenu === 'master'
+                ? 'bg-white/20 text-white'
+                : 'bg-indigo-50 text-indigo-700'
+            }`}
+          >
+            {settings.masterClasses.length + settings.masterSubjects.length}
+          </span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setActiveSubMenu('timetable')}
+          className={`px-3.5 py-2 min-h-[44px] sm:min-h-0 app-pressable rounded-lg text-xs sm:text-sm font-semibold transition-colors inline-flex items-center gap-2 whitespace-nowrap shrink-0 ${
+            activeSubMenu === 'timetable'
+              ? 'bg-indigo-600 text-white shadow-xs'
+              : 'text-slate-700 hover:bg-slate-100'
+          }`}
+        >
+          <Clock className="w-4 h-4 shrink-0" />
+          <span>Jam Pelajaran</span>
+          <span
+            className={`px-1.5 py-0.5 rounded text-[11px] font-bold tabular-nums ${
+              activeSubMenu === 'timetable'
+                ? 'bg-white/20 text-white'
+                : 'bg-indigo-50 text-indigo-700'
+            }`}
+          >
+            {periodSlots.length} JP
+          </span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setActiveSubMenu('audit')}
+          className={`px-3.5 py-2 min-h-[44px] sm:min-h-0 app-pressable rounded-lg text-xs sm:text-sm font-semibold transition-colors inline-flex items-center gap-2 whitespace-nowrap shrink-0 ${
+            activeSubMenu === 'audit'
+              ? 'bg-indigo-600 text-white shadow-xs'
+              : 'text-slate-700 hover:bg-slate-100'
+          }`}
+        >
+          <History className="w-4 h-4 shrink-0" />
+          <span>Audit Log</span>
+          <span
+            className={`px-1.5 py-0.5 rounded text-[11px] font-bold tabular-nums ${
+              activeSubMenu === 'audit'
+                ? 'bg-white/20 text-white'
+                : 'bg-indigo-50 text-indigo-700'
+            }`}
+          >
+            {(db.auditLogs || []).length}
+          </span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setActiveSubMenu('backup')}
+          className={`px-3.5 py-2 min-h-[44px] sm:min-h-0 app-pressable rounded-lg text-xs sm:text-sm font-semibold transition-colors inline-flex items-center gap-2 whitespace-nowrap shrink-0 ${
+            activeSubMenu === 'backup'
+              ? 'bg-indigo-600 text-white shadow-xs'
+              : 'text-slate-700 hover:bg-slate-100'
+          }`}
+        >
+          <Database className="w-4 h-4 shrink-0" />
+          <span>Backup &amp; Sinkron</span>
+        </button>
+      </nav>
+
       {/* Row 0: Identitas Web, Sidebar, Halaman Login & Pilihan Tema Portal */}
+      {activeSubMenu === 'identity' && (
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-stretch">
         <section className="xl:col-span-7 bg-white border border-slate-200 rounded-xl overflow-hidden flex flex-col">
           <div className="px-5 py-4 border-b border-slate-200 flex items-center gap-2.5">
@@ -1461,7 +1964,7 @@ export function SettingsView({
             <div className="pt-2 flex justify-end">
               <button
                 type="submit"
-                className="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-semibold transition-colors inline-flex items-center gap-2"
+                className="w-full sm:w-auto justify-center min-h-[44px] sm:min-h-0 app-pressable px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-semibold transition-colors inline-flex items-center gap-2"
               >
                 <Save className="w-4 h-4" />
                 Simpan Identitas Portal
@@ -1526,42 +2029,27 @@ export function SettingsView({
           </div>
         </section>
       </div>
+      )}
 
-      {/* Row 1: Periode & Pejabat + Profil Guru & Akun */}
-      <div className="grid grid-cols-1 xl:grid-cols-2 gap-6 items-start">
-        {/* Pengaturan Periode Aktif & Pejabat */}
+      {/* Pengaturan Periode Aktif & Pejabat */}
+      {activeSubMenu === 'period' && (
         <section className="bg-white border border-slate-200 rounded-xl overflow-hidden flex flex-col">
-          <div className={`px-5 py-4 ${periodExpanded ? 'border-b border-slate-200' : ''}`}>
-            <button
-              type="button"
-              onClick={() => setPeriodExpanded((prev) => !prev)}
-              aria-expanded={periodExpanded}
-              className="w-full flex items-center justify-between gap-3 text-left group"
-            >
-              <div className="min-w-0">
-                <div className="flex flex-wrap items-center gap-2">
-                  <h2 className="text-base font-bold text-slate-900 group-hover:text-indigo-700 transition-colors">
-                    Periode Aktif &amp; Pejabat Pengesah
-                  </h2>
-                  <span className="text-xs text-slate-500">
-                    · TA {academicYear} ({semester})
-                  </span>
-                </div>
-                <p className="text-xs text-slate-500 mt-0.5">
-                  Menentukan tahun ajaran aktif serta identitas Kepala Sekolah pada dokumen cetak
-                </p>
+          <div className="px-5 py-4 border-b border-slate-200 flex items-center gap-2.5">
+            <CalendarRange className="w-5 h-5 text-indigo-600 shrink-0" />
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 className="text-base font-bold text-slate-900">
+                  Periode Aktif &amp; Pejabat Pengesah
+                </h2>
+                <span className="text-xs text-slate-500">
+                  · TA {academicYear} ({semester})
+                </span>
               </div>
-              <span className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-slate-50 group-hover:bg-slate-100 text-xs font-semibold text-slate-700 whitespace-nowrap shrink-0 transition-colors">
-                <span>{periodExpanded ? 'Ciutkan' : 'Tampilkan'}</span>
-                <ChevronDown
-                  className={`w-4 h-4 text-slate-500 transition-transform duration-150 ${
-                    periodExpanded ? 'rotate-180' : ''
-                  }`}
-                />
-              </span>
-            </button>
+              <p className="text-xs text-slate-500 mt-0.5">
+                Menentukan tahun ajaran aktif serta identitas Kepala Sekolah pada dokumen cetak
+              </p>
+            </div>
           </div>
-          {periodExpanded && (
           <form onSubmit={handleSavePeriodAndOfficials} className="p-5 space-y-4 flex-1 flex flex-col justify-between">
             <div className="space-y-4">
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -1630,7 +2118,7 @@ export function SettingsView({
                   )}
                 </div>
 
-                <div className="flex flex-wrap sm:flex-nowrap items-center gap-2">
+                <div className="flex flex-col sm:flex-row sm:flex-nowrap items-stretch sm:items-center gap-2">
                   <input
                     type="text"
                     value={quickNewYear}
@@ -1643,25 +2131,27 @@ export function SettingsView({
                     }}
                     placeholder={`Tahun ajaran baru (contoh: ${suggestedNextYear})`}
                     aria-label="Tahun ajaran baru"
-                    className="flex-1 min-w-[160px] px-3 py-1.5 text-xs border border-slate-200 rounded-lg bg-white focus:outline-none focus:border-indigo-600"
+                    className="flex-1 min-w-0 sm:min-w-[160px] px-3 py-1.5 text-xs border border-slate-200 rounded-lg bg-white focus:outline-none focus:border-indigo-600"
                   />
-                  <select
-                    value={quickNewSemester}
-                    onChange={(e) => setQuickNewSemester(e.target.value as SemesterType)}
-                    aria-label="Semester baru"
-                    className="px-2.5 py-1.5 text-xs font-semibold border border-slate-200 rounded-lg bg-white focus:outline-none focus:border-indigo-600"
-                  >
-                    <option value="Ganjil">Ganjil</option>
-                    <option value="Genap">Genap</option>
-                  </select>
-                  <button
-                    type="button"
-                    onClick={handleQuickAddAndActivateYear}
-                    className="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold inline-flex items-center gap-1 whitespace-nowrap shrink-0"
-                  >
-                    <Plus className="w-3.5 h-3.5" />
-                    <span>Mulai Baru</span>
-                  </button>
+                  <div className="flex items-center gap-2">
+                    <select
+                      value={quickNewSemester}
+                      onChange={(e) => setQuickNewSemester(e.target.value as SemesterType)}
+                      aria-label="Semester baru"
+                      className="flex-1 sm:flex-none px-2.5 py-1.5 text-xs font-semibold border border-slate-200 rounded-lg bg-white focus:outline-none focus:border-indigo-600"
+                    >
+                      <option value="Ganjil">Ganjil</option>
+                      <option value="Genap">Genap</option>
+                    </select>
+                    <button
+                      type="button"
+                      onClick={handleQuickAddAndActivateYear}
+                      className="flex-1 sm:flex-none justify-center min-h-[44px] sm:min-h-0 app-pressable px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold inline-flex items-center gap-1 whitespace-nowrap shrink-0"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      <span>Mulai Baru</span>
+                    </button>
+                  </div>
                 </div>
 
                 <div className="max-h-56 overflow-y-auto table-scroll divide-y divide-slate-200/70 rounded-lg border border-slate-200 bg-white">
@@ -1878,49 +2368,35 @@ export function SettingsView({
             <div className="pt-2 flex justify-end">
               <button
                 type="submit"
-                className="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-semibold transition-colors inline-flex items-center gap-2"
+                className="w-full sm:w-auto justify-center min-h-[44px] sm:min-h-0 app-pressable px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-semibold transition-colors inline-flex items-center gap-2"
               >
                 <Save className="w-4 h-4" />
                 Simpan Periode, Pejabat &amp; Pengesahan
               </button>
             </div>
           </form>
-          )}
         </section>
+      )}
 
-        {/* Profil Guru Mapel & Identitas Sekolah */}
+      {/* Profil Guru Mapel & Identitas Sekolah */}
+      {activeSubMenu === 'profile' && (
         <section className="bg-white border border-slate-200 rounded-xl overflow-hidden flex flex-col">
-          <div className={`px-5 py-4 ${profileExpanded ? 'border-b border-slate-200' : ''}`}>
-            <button
-              type="button"
-              onClick={() => setProfileExpanded((prev) => !prev)}
-              aria-expanded={profileExpanded}
-              className="w-full flex items-center justify-between gap-3 text-left group"
-            >
-              <div className="min-w-0">
-                <div className="flex flex-wrap items-center gap-2">
-                  <h2 className="text-base font-bold text-slate-900 group-hover:text-indigo-700 transition-colors">
-                    Profil Guru Mapel &amp; Identitas Sekolah
-                  </h2>
-                  <span className="text-xs text-slate-500 truncate max-w-[240px]">
-                    · {teacherName || '-'}
-                  </span>
-                </div>
-                <p className="text-xs text-slate-500 mt-0.5">
-                  Identitas pengajar utama dan informasi satuan pendidikan untuk dokumen laporan
-                </p>
+          <div className="px-5 py-4 border-b border-slate-200 flex items-center gap-2.5">
+            <Building2 className="w-5 h-5 text-indigo-600 shrink-0" />
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 className="text-base font-bold text-slate-900">
+                  Profil Guru Mapel &amp; Identitas Sekolah
+                </h2>
+                <span className="text-xs text-slate-500 truncate max-w-[240px]">
+                  · {teacherName || '-'}
+                </span>
               </div>
-              <span className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-slate-50 group-hover:bg-slate-100 text-xs font-semibold text-slate-700 whitespace-nowrap shrink-0 transition-colors">
-                <span>{profileExpanded ? 'Ciutkan' : 'Tampilkan'}</span>
-                <ChevronDown
-                  className={`w-4 h-4 text-slate-500 transition-transform duration-150 ${
-                    profileExpanded ? 'rotate-180' : ''
-                  }`}
-                />
-              </span>
-            </button>
+              <p className="text-xs text-slate-500 mt-0.5">
+                Identitas pengajar utama dan informasi satuan pendidikan untuk dokumen laporan
+              </p>
+            </div>
           </div>
-          {profileExpanded && (
           <form onSubmit={handleSaveProfileAccount} className="p-5 space-y-4 flex-1 flex flex-col justify-between">
             <div className="space-y-4">
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -1980,57 +2456,42 @@ export function SettingsView({
             <div className="pt-2 flex justify-end">
               <button
                 type="submit"
-                className="px-4 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-sm font-semibold transition-colors inline-flex items-center gap-2"
+                className="w-full sm:w-auto justify-center min-h-[44px] sm:min-h-0 app-pressable px-4 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-sm font-semibold transition-colors inline-flex items-center gap-2"
               >
                 <Save className="w-4 h-4" />
                 Simpan Profil &amp; Akun
               </button>
             </div>
           </form>
-          )}
         </section>
-      </div>
+      )}
 
       {/* Pengaturan Kop Surat Standar Dinas + Live Preview */}
+      {activeSubMenu === 'kop' && (
       <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
-        <div className={`px-5 py-4 ${kopExpanded ? 'border-b border-slate-200' : ''}`}>
-          <button
-            type="button"
-            onClick={() => setKopExpanded((prev) => !prev)}
-            aria-expanded={kopExpanded}
-            className="w-full flex items-center justify-between gap-3 text-left group"
-          >
-            <div className="min-w-0">
-              <div className="flex flex-wrap items-center gap-2">
-                <h2 className="text-base font-bold text-slate-900 group-hover:text-indigo-700 transition-colors">
-                  Pengaturan Kop Surat Standar Dinas
-                </h2>
-                <span className="text-xs text-slate-500">
-                  · {kop.fontFamily || 'Times New Roman'} · Spasi {normalizeKopLineSpacing(kop.lineSpacing).toFixed(2)}x
-                </span>
-              </div>
-              <p className="text-xs text-slate-500 mt-0.5">
-                Atur 6 baris teks kop surat dan unggah logo instansi kiri/kanan beserta pratinjau langsung bergaris ganda
-              </p>
+        <div className="px-5 py-4 border-b border-slate-200 flex items-center gap-2.5">
+          <FileText className="w-5 h-5 text-indigo-600 shrink-0" />
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-2">
+              <h2 className="text-base font-bold text-slate-900">
+                Pengaturan Kop Surat Standar Dinas
+              </h2>
+              <span className="text-xs text-slate-500">
+                · {kop.fontFamily || 'Times New Roman'} · Spasi {normalizeKopLineSpacing(kop.lineSpacing).toFixed(2)}x
+              </span>
             </div>
-            <span className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-slate-50 group-hover:bg-slate-100 text-xs font-semibold text-slate-700 whitespace-nowrap shrink-0 transition-colors">
-              <span>{kopExpanded ? 'Ciutkan' : 'Tampilkan'}</span>
-              <ChevronDown
-                className={`w-4 h-4 text-slate-500 transition-transform duration-150 ${
-                  kopExpanded ? 'rotate-180' : ''
-                }`}
-              />
-            </span>
-          </button>
+            <p className="text-xs text-slate-500 mt-0.5">
+              Atur 6 baris teks kop surat dan unggah logo instansi kiri/kanan beserta pratinjau langsung bergaris ganda
+            </p>
+          </div>
         </div>
 
-        {kopExpanded && (
-        <form onSubmit={handleSaveKopSurat} className="p-5 space-y-6">
+        <form onSubmit={handleSaveKopSurat} className="p-4 sm:p-5 space-y-6">
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
             <div className="lg:col-span-7 space-y-3">
               {/* Pengaturan Jenis Huruf & Perataan Global */}
               <div className="flex flex-wrap items-center justify-between gap-3 p-3 rounded-xl border border-slate-200 bg-slate-50/80">
-                <div className="flex items-center gap-2">
+                <div className="flex items-center gap-2 w-full sm:w-auto">
                   <Type className="w-4 h-4 text-indigo-600 shrink-0" />
                   <label htmlFor="kop-font-family" className="text-xs font-semibold text-slate-700 whitespace-nowrap">
                     Font Kop Surat:
@@ -2044,7 +2505,7 @@ export function SettingsView({
                         fontFamily: e.target.value as PrintFontFamily,
                       }))
                     }
-                    className="px-2.5 py-1.5 text-xs font-medium border border-slate-200 rounded-lg bg-white focus:outline-none focus:border-indigo-600"
+                    className="flex-1 sm:flex-none px-2.5 py-1.5 text-xs font-medium border border-slate-200 rounded-lg bg-white focus:outline-none focus:border-indigo-600"
                   >
                     <option value="">--Pilih Jenis Huruf--</option>
                     <option value="Times New Roman">Times New Roman</option>
@@ -2077,7 +2538,7 @@ export function SettingsView({
                           onClick={() => applyKopAlignAll(align)}
                           title={label}
                           aria-label={label}
-                          className={`p-1.5 transition-colors ${
+                          className={`p-2 sm:p-1.5 min-w-[36px] min-h-[36px] sm:min-w-0 sm:min-h-0 flex items-center justify-center transition-colors ${
                             allMatch
                               ? 'bg-indigo-600 text-white'
                               : 'text-slate-600 hover:bg-slate-100'
@@ -2099,7 +2560,7 @@ export function SettingsView({
                       }));
                       onToast('info', 'Gaya, ukuran huruf & spasi baris kop surat direset ke standar.');
                     }}
-                    className="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 text-[11px] font-semibold text-slate-600 inline-flex items-center gap-1"
+                    className="px-2.5 py-1.5 min-h-[36px] sm:min-h-0 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 text-[11px] font-semibold text-slate-600 inline-flex items-center gap-1"
                   >
                     <RotateCcw className="w-3 h-3" />
                     Reset Font
@@ -2116,7 +2577,7 @@ export function SettingsView({
                       {normalizeKopLineSpacing(kop.lineSpacing).toFixed(2)}x
                     </span>
                   </div>
-                  <div className="flex items-center gap-2 flex-1 min-w-[210px] max-w-sm">
+                  <div className="flex items-center gap-2 w-full sm:w-auto sm:flex-1 sm:min-w-[210px] max-w-sm">
                     <button
                       type="button"
                       onClick={() =>
@@ -2128,7 +2589,7 @@ export function SettingsView({
                         }))
                       }
                       aria-label="Rapatkan spasi baris kop surat"
-                      className="w-6 h-6 rounded border border-slate-200 bg-white hover:bg-slate-100 text-xs font-bold text-slate-700 shrink-0"
+                      className="w-9 h-9 sm:w-6 sm:h-6 rounded border border-slate-200 bg-white hover:bg-slate-100 text-xs font-bold text-slate-700 shrink-0"
                     >
                       -
                     </button>
@@ -2158,7 +2619,7 @@ export function SettingsView({
                         }))
                       }
                       aria-label="Renggangkan spasi baris kop surat"
-                      className="w-6 h-6 rounded border border-slate-200 bg-white hover:bg-slate-100 text-xs font-bold text-slate-700 shrink-0"
+                      className="w-9 h-9 sm:w-6 sm:h-6 rounded border border-slate-200 bg-white hover:bg-slate-100 text-xs font-bold text-slate-700 shrink-0"
                     >
                       +
                     </button>
@@ -2170,7 +2631,7 @@ export function SettingsView({
                           lineSpacing: DEFAULT_KOP_LINE_SPACING,
                         }))
                       }
-                      className="px-2 py-1 rounded border border-slate-200 bg-white hover:bg-slate-100 text-[11px] font-medium text-slate-600 whitespace-nowrap"
+                      className="px-2.5 py-1.5 sm:px-2 sm:py-1 rounded border border-slate-200 bg-white hover:bg-slate-100 text-[11px] font-medium text-slate-600 whitespace-nowrap"
                     >
                       1.25x
                     </button>
@@ -2323,7 +2784,7 @@ export function SettingsView({
 
             <div className="lg:col-span-5 space-y-4">
               {/* Upload Logo Kiri & Kanan */}
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 min-[420px]:grid-cols-2 gap-3">
                 <div className="border border-slate-200 rounded-xl p-3 text-center space-y-2.5">
                   <p className="text-xs font-semibold text-slate-700">Logo Kiri</p>
                   <div className="h-24 bg-slate-50 rounded-lg border border-dashed border-slate-300 flex items-center justify-center overflow-hidden p-2">
@@ -2489,20 +2950,20 @@ export function SettingsView({
                 </div>
               </div>
 
-              <div className="flex items-center justify-between gap-2 pt-1">
+              <div className="flex flex-col-reverse sm:flex-row sm:items-center justify-between gap-2 pt-1">
                 <button
                   type="button"
                   onClick={() => {
                     setKop((prev) => ({ ...prev, logoLeftSize: 72, logoRightSize: 72 }));
                     onToast('info', 'Ukuran logo kop surat dikembalikan ke 72px.');
                   }}
-                  className="px-3 py-2.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 whitespace-nowrap"
+                  className="w-full sm:w-auto justify-center min-h-[44px] sm:min-h-0 app-pressable px-3 py-2.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 whitespace-nowrap inline-flex items-center"
                 >
                   Reset Ukuran Logo
                 </button>
                 <button
                   type="submit"
-                  className="flex-1 py-2.5 px-4 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-semibold transition-colors inline-flex items-center justify-center gap-2"
+                  className="w-full sm:flex-1 min-h-[44px] sm:min-h-0 app-pressable py-2.5 px-4 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-semibold transition-colors inline-flex items-center justify-center gap-2"
                 >
                   <Save className="w-4 h-4" />
                   Simpan Pengaturan Kop Surat
@@ -2610,42 +3071,28 @@ export function SettingsView({
             </div>
           </div>
         </form>
-        )}
       </section>
+      )}
 
       {/* 4 Kartu Master Data */}
+      {activeSubMenu === 'master' && (
       <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
-        <div className={`px-5 py-4 ${masterDataExpanded ? 'border-b border-slate-200' : ''}`}>
-          <button
-            type="button"
-            onClick={() => setMasterDataExpanded((prev) => !prev)}
-            aria-expanded={masterDataExpanded}
-            className="w-full flex items-center justify-between gap-3 text-left group"
-          >
-            <div className="min-w-0">
-              <div className="flex flex-wrap items-center gap-2">
-                <h2 className="text-base font-bold text-slate-900 group-hover:text-indigo-700 transition-colors">
-                  Master Data Referensi
-                </h2>
-                <span className="text-xs text-slate-500 tabular-nums">
-                  · {settings.masterClasses.length} kelas · {settings.masterSubjects.length} mapel · {settings.masterExamTypes.length} ujian · {settings.masterAcademicYears.length} TA
-                </span>
-              </div>
-              <p className="text-xs text-slate-500 mt-0.5">
-                Kelola daftar kelas, mata pelajaran, jenis ujian, dan tahun ajaran beserta fitur template, impor massal/Excel, dan ekspor
-              </p>
+        <div className="px-5 py-4 border-b border-slate-200 flex items-center gap-2.5">
+          <Layers className="w-5 h-5 text-indigo-600 shrink-0" />
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-2">
+              <h2 className="text-base font-bold text-slate-900">
+                Master Data Referensi
+              </h2>
+              <span className="text-xs text-slate-500 tabular-nums">
+                · {settings.masterClasses.length} kelas · {settings.masterSubjects.length} mapel · {settings.masterExamTypes.length} ujian · {settings.masterAcademicYears.length} TA
+              </span>
             </div>
-            <span className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-slate-50 group-hover:bg-slate-100 text-xs font-semibold text-slate-700 whitespace-nowrap shrink-0 transition-colors">
-              <span>{masterDataExpanded ? 'Ciutkan' : 'Tampilkan'}</span>
-              <ChevronDown
-                className={`w-4 h-4 text-slate-500 transition-transform duration-150 ${
-                  masterDataExpanded ? 'rotate-180' : ''
-                }`}
-              />
-            </span>
-          </button>
+            <p className="text-xs text-slate-500 mt-0.5">
+              Kelola daftar kelas, mata pelajaran, jenis ujian, dan tahun ajaran beserta fitur template, impor massal/Excel, dan ekspor
+            </p>
+          </div>
         </div>
-        {masterDataExpanded && (
         <div className="p-5 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-indigo-200/80 bg-indigo-50/40 px-4 py-3">
             <div className="min-w-0">
@@ -2749,11 +3196,407 @@ export function SettingsView({
           />
         </div>
         </div>
-        )}
       </section>
+      )}
+
+      {/* Pengaturan Master Jam Pelajaran Sekolah */}
+      {activeSubMenu === 'timetable' && (
+      <form onSubmit={handleSaveTimetable} className="space-y-5">
+        <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+          <div className="px-4 sm:px-5 py-4 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+            <div className="flex items-center gap-2.5">
+              <Clock className="w-5 h-5 text-indigo-600 shrink-0" />
+              <div>
+                <h2 className="text-base font-bold text-slate-900">
+                  Master Jam Pelajaran Sekolah ({periodSlots.length} JP)
+                </h2>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Atur jam mulai–selesai reguler, jam khusus hari Jumat, dan jam istirahat agar form jadwal, matriks mingguan, serta hasil unduhan otomatis memakai jam resmi sekolah.
+                </p>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={handleResetTimetableDefault}
+                className="min-h-[40px] sm:min-h-0 app-pressable px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 inline-flex items-center gap-1.5"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                <span>Reset Standar</span>
+              </button>
+              <button
+                type="submit"
+                className="min-h-[40px] sm:min-h-0 app-pressable px-4 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs sm:text-sm font-semibold inline-flex items-center gap-1.5"
+              >
+                <Save className="w-4 h-4" />
+                <span>Simpan Jam Pelajaran</span>
+              </button>
+            </div>
+          </div>
+
+          <div className="p-4 sm:p-5 space-y-5">
+            {/* Quick Generator */}
+            <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 flex flex-col lg:flex-row lg:items-end justify-between gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 flex-1">
+                <div>
+                  <label htmlFor="tt-quick-start" className="block text-[11px] font-semibold text-slate-700 mb-1">
+                    Mulai Jam ke-1 (Generator Otomatis)
+                  </label>
+                  <input
+                    id="tt-quick-start"
+                    type="time"
+                    value={quickFirstStart}
+                    onChange={(e) => setQuickFirstStart(e.target.value)}
+                    className="w-full px-3 py-2 text-xs sm:text-sm font-mono-tabular border border-slate-200 rounded-lg bg-white focus:outline-none focus:border-indigo-600"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="tt-quick-dur" className="block text-[11px] font-semibold text-slate-700 mb-1">
+                    Durasi per Jam Pelajaran (Menit)
+                  </label>
+                  <select
+                    id="tt-quick-dur"
+                    value={quickJpMinutes}
+                    onChange={(e) => setQuickJpMinutes(Number(e.target.value))}
+                    className="w-full px-3 py-2 text-xs sm:text-sm border border-slate-200 rounded-lg bg-white focus:outline-none focus:border-indigo-600"
+                  >
+                    <option value={30}>30 menit / JP</option>
+                    <option value={35}>35 menit / JP</option>
+                    <option value={40}>40 menit / JP</option>
+                    <option value={45}>45 menit / JP (SMA Standar)</option>
+                    <option value={50}>50 menit / JP</option>
+                  </select>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={handleAutoGeneratePeriodTimes}
+                className="w-full lg:w-auto justify-center min-h-[42px] sm:min-h-0 app-pressable px-4 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                <span>Isi Jam Reguler Otomatis</span>
+              </button>
+            </div>
+
+            {/* Period Rows */}
+            <div className="space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-sm font-bold text-slate-900">Daftar Jam Ke- (1 s.d. {periodSlots.length})</h3>
+                  <p className="text-[11px] text-slate-500">
+                    Kolom Jumat opsional — isi hanya jika durasi/jam hari Jumat berbeda dari Senin–Kamis.
+                  </p>
+                </div>
+                <div className="flex items-center gap-2">
+                  {periodSlots.length > 1 && (
+                    <button
+                      type="button"
+                      onClick={() => setPeriodSlots((prev) => prev.slice(0, -1))}
+                      className="min-h-[38px] sm:min-h-0 px-3 py-1.5 rounded-lg border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 text-xs font-semibold inline-flex items-center gap-1"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      <span>Kurangi JP Terakhir</span>
+                    </button>
+                  )}
+                  {periodSlots.length < 16 && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setPeriodSlots((prev) => {
+                          const nextNum = (prev[prev.length - 1]?.period || 0) + 1;
+                          const lastEnd = prev[prev.length - 1]?.endTime || '15:30';
+                          const m = lastEnd.match(/^(\d{2}):(\d{2})$/);
+                          const startMin = m ? Number(m[1]) * 60 + Number(m[2]) : 15 * 60 + 30;
+                          const endMin = Math.min(23 * 60 + 55, startMin + (quickJpMinutes || 45));
+                          const fmt = (val: number) =>
+                            `${String(Math.floor(val / 60)).padStart(2, '0')}:${String(val % 60).padStart(2, '0')}`;
+                          return [
+                            ...prev,
+                            { period: nextNum, startTime: fmt(startMin), endTime: fmt(endMin) },
+                          ];
+                        })
+                      }
+                      className="min-h-[38px] sm:min-h-0 px-3 py-1.5 rounded-lg border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-xs font-semibold inline-flex items-center gap-1"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      <span>Tambah Jam ke-{periodSlots.length + 1}</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <div className="border border-slate-200 rounded-xl overflow-hidden">
+                <div className="hidden md:grid md:grid-cols-12 gap-3 px-4 py-2.5 bg-slate-50 border-b border-slate-200 text-[11px] font-semibold text-slate-600">
+                  <div className="col-span-2">Jam Ke-</div>
+                  <div className="col-span-2">Mulai (Reguler)</div>
+                  <div className="col-span-2">Selesai (Reguler)</div>
+                  <div className="col-span-3">Khusus Jumat: Mulai (Opsional)</div>
+                  <div className="col-span-3">Khusus Jumat: Selesai (Opsional)</div>
+                </div>
+                <div className="divide-y divide-slate-100">
+                  {periodSlots.map((slot) => (
+                    <div
+                      key={slot.period}
+                      className="p-3 md:px-4 md:py-2.5 grid grid-cols-2 md:grid-cols-12 gap-2.5 items-center bg-white"
+                    >
+                      <div className="col-span-2 flex items-center justify-between md:justify-start">
+                        <span className="text-xs sm:text-sm font-bold text-slate-900 font-mono-tabular">
+                          Jam ke-{slot.period}
+                        </span>
+                        <span className="md:hidden text-[11px] font-mono-tabular text-slate-500">
+                          {slot.startTime} - {slot.endTime}
+                        </span>
+                      </div>
+
+                      <div className="md:col-span-2">
+                        <label className="md:hidden block text-[10px] font-semibold text-slate-500 mb-0.5">
+                          Mulai Reguler
+                        </label>
+                        <input
+                          type="time"
+                          value={slot.startTime}
+                          onChange={(e) =>
+                            setPeriodSlots((prev) =>
+                              prev.map((p) =>
+                                p.period === slot.period ? { ...p, startTime: e.target.value } : p
+                              )
+                            )
+                          }
+                          aria-label={`Mulai reguler jam ke-${slot.period}`}
+                          className="w-full px-2.5 py-1.5 text-xs sm:text-sm font-mono-tabular border border-slate-200 rounded-lg focus:outline-none focus:border-indigo-600"
+                        />
+                      </div>
+
+                      <div className="md:col-span-2">
+                        <label className="md:hidden block text-[10px] font-semibold text-slate-500 mb-0.5">
+                          Selesai Reguler
+                        </label>
+                        <input
+                          type="time"
+                          value={slot.endTime}
+                          onChange={(e) =>
+                            setPeriodSlots((prev) =>
+                              prev.map((p) =>
+                                p.period === slot.period ? { ...p, endTime: e.target.value } : p
+                              )
+                            )
+                          }
+                          aria-label={`Selesai reguler jam ke-${slot.period}`}
+                          className="w-full px-2.5 py-1.5 text-xs sm:text-sm font-mono-tabular border border-slate-200 rounded-lg focus:outline-none focus:border-indigo-600"
+                        />
+                      </div>
+
+                      <div className="md:col-span-3">
+                        <label className="md:hidden block text-[10px] font-semibold text-slate-500 mb-0.5">
+                          Jumat Mulai (Opsional)
+                        </label>
+                        <input
+                          type="time"
+                          value={slot.fridayStartTime || ''}
+                          onChange={(e) =>
+                            setPeriodSlots((prev) =>
+                              prev.map((p) =>
+                                p.period === slot.period
+                                  ? { ...p, fridayStartTime: e.target.value }
+                                  : p
+                              )
+                            )
+                          }
+                          aria-label={`Mulai Jumat jam ke-${slot.period}`}
+                          className="w-full px-2.5 py-1.5 text-xs sm:text-sm font-mono-tabular border border-slate-200 rounded-lg focus:outline-none focus:border-indigo-600"
+                        />
+                      </div>
+
+                      <div className="md:col-span-3">
+                        <label className="md:hidden block text-[10px] font-semibold text-slate-500 mb-0.5">
+                          Jumat Selesai (Opsional)
+                        </label>
+                        <input
+                          type="time"
+                          value={slot.fridayEndTime || ''}
+                          onChange={(e) =>
+                            setPeriodSlots((prev) =>
+                              prev.map((p) =>
+                                p.period === slot.period
+                                  ? { ...p, fridayEndTime: e.target.value }
+                                  : p
+                              )
+                            )
+                          }
+                          aria-label={`Selesai Jumat jam ke-${slot.period}`}
+                          className="w-full px-2.5 py-1.5 text-xs sm:text-sm font-mono-tabular border border-slate-200 rounded-lg focus:outline-none focus:border-indigo-600"
+                        />
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+
+            {/* Jam Istirahat */}
+            <div className="space-y-3 pt-2 border-t border-slate-200">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-sm font-bold text-slate-900">
+                    Jam Istirahat Sekolah ({breakSlots.length})
+                  </h3>
+                  <p className="text-[11px] text-slate-500">
+                    Ditampilkan sebagai catatan resmi pada pratinjau dan ekspor Matriks Jadwal Mingguan.
+                  </p>
+                </div>
+                {breakSlots.length < 10 && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setBreakSlots((prev) => [
+                        ...prev,
+                        {
+                          id: `brk-${Date.now()}`,
+                          afterPeriod: Math.min(periodSlots.length, Math.max(1, prev.length > 0 ? prev[prev.length - 1].afterPeriod + 2 : 4)),
+                          label: `Istirahat ${prev.length + 1}`,
+                          timeRange: '10:00 - 10:15',
+                          fridayTimeRange: '',
+                        },
+                      ])
+                    }
+                    className="min-h-[38px] sm:min-h-0 px-3 py-1.5 rounded-lg border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-xs font-semibold inline-flex items-center gap-1"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>Tambah Istirahat</span>
+                  </button>
+                )}
+              </div>
+
+              {breakSlots.length === 0 ? (
+                <div className="rounded-xl border border-dashed border-slate-200 p-5 text-center text-xs text-slate-500">
+                  Belum ada jam istirahat yang dikonfigurasi.
+                </div>
+              ) : (
+                <div className="space-y-2.5">
+                  {breakSlots.map((brk) => (
+                    <div
+                      key={brk.id}
+                      className="rounded-xl border border-slate-200 bg-slate-50/50 p-3 grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-end"
+                    >
+                      <div className="sm:col-span-2">
+                        <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                          Setelah JP ke-
+                        </label>
+                        <select
+                          value={brk.afterPeriod}
+                          onChange={(e) =>
+                            setBreakSlots((prev) =>
+                              prev.map((item) =>
+                                item.id === brk.id
+                                  ? { ...item, afterPeriod: Number(e.target.value) }
+                                  : item
+                              )
+                            )
+                          }
+                          className="w-full px-2.5 py-2 text-xs sm:text-sm border border-slate-200 rounded-lg bg-white focus:outline-none focus:border-indigo-600"
+                        >
+                          {periodSlots.map((p) => (
+                            <option key={p.period} value={p.period}>
+                              Jam ke-{p.period}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      <div className="sm:col-span-4">
+                        <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                          Nama / Label Istirahat
+                        </label>
+                        <input
+                          type="text"
+                          value={brk.label}
+                          onChange={(e) =>
+                            setBreakSlots((prev) =>
+                              prev.map((item) =>
+                                item.id === brk.id ? { ...item, label: e.target.value } : item
+                              )
+                            )
+                          }
+                          placeholder="Contoh: Istirahat 1 / Ishoma"
+                          className="w-full px-2.5 py-2 text-xs sm:text-sm border border-slate-200 rounded-lg bg-white focus:outline-none focus:border-indigo-600"
+                        />
+                      </div>
+
+                      <div className="sm:col-span-3">
+                        <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                          Waktu Reguler
+                        </label>
+                        <input
+                          type="text"
+                          value={brk.timeRange}
+                          onChange={(e) =>
+                            setBreakSlots((prev) =>
+                              prev.map((item) =>
+                                item.id === brk.id ? { ...item, timeRange: e.target.value } : item
+                              )
+                            )
+                          }
+                          placeholder="10:00 - 10:20"
+                          className="w-full px-2.5 py-2 text-xs sm:text-sm font-mono-tabular border border-slate-200 rounded-lg bg-white focus:outline-none focus:border-indigo-600"
+                        />
+                      </div>
+
+                      <div className="sm:col-span-2">
+                        <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                          Waktu Jumat (Opsional)
+                        </label>
+                        <input
+                          type="text"
+                          value={brk.fridayTimeRange || ''}
+                          onChange={(e) =>
+                            setBreakSlots((prev) =>
+                              prev.map((item) =>
+                                item.id === brk.id
+                                  ? { ...item, fridayTimeRange: e.target.value }
+                                  : item
+                              )
+                            )
+                          }
+                          placeholder="11:30 - 13:00"
+                          className="w-full px-2.5 py-2 text-xs sm:text-sm font-mono-tabular border border-slate-200 rounded-lg bg-white focus:outline-none focus:border-indigo-600"
+                        />
+                      </div>
+
+                      <div className="sm:col-span-1 flex justify-end">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setBreakSlots((prev) => prev.filter((item) => item.id !== brk.id))
+                          }
+                          aria-label={`Hapus ${brk.label}`}
+                          className="min-h-[38px] sm:min-h-[36px] px-2.5 py-1.5 rounded-lg border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 text-xs font-semibold inline-flex items-center justify-center"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <div className="flex justify-end pt-2 border-t border-slate-100">
+              <button
+                type="submit"
+                className="w-full sm:w-auto justify-center min-h-[44px] sm:min-h-0 app-pressable px-5 py-2.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-semibold inline-flex items-center gap-2"
+              >
+                <Save className="w-4 h-4" />
+                <span>Simpan Master Jam Pelajaran Sekolah</span>
+              </button>
+            </div>
+          </div>
+        </section>
+      </form>
+      )}
 
       {/* Utilitas Manajemen Data Cloud */}
-      <section className="bg-white border border-slate-200 rounded-xl p-5 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
+      {activeSubMenu === 'backup' && (
+      <section className="bg-white border border-slate-200 rounded-xl p-4 sm:p-5 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
         <div>
           <h2 className="text-base font-bold text-slate-900">Utilitas Manajemen Data (Cloud Backup & Sinkronisasi)</h2>
           <p className="text-xs text-slate-500 mt-0.5">
@@ -2768,13 +3611,13 @@ export function SettingsView({
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2.5">
+        <div className="flex flex-col sm:flex-row sm:flex-wrap items-stretch sm:items-center gap-2.5">
           {onSyncNow && (
             <button
               type="button"
               onClick={onSyncNow}
               disabled={syncing}
-              className="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:opacity-75 disabled:cursor-wait text-white text-xs sm:text-sm font-semibold transition-colors inline-flex items-center gap-2 whitespace-nowrap shrink-0"
+              className="w-full sm:w-auto justify-center min-h-[44px] sm:min-h-0 app-pressable px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:opacity-75 disabled:cursor-wait text-white text-xs sm:text-sm font-semibold transition-colors inline-flex items-center gap-2 whitespace-nowrap shrink-0"
             >
               <RefreshCw className={`w-4 h-4 shrink-0 ${syncing ? 'animate-spin' : ''}`} />
               {syncing ? 'Menyinkronkan Database...' : 'Sinkron Cloud Aktif (Draf & Deploy)'}
@@ -2784,7 +3627,7 @@ export function SettingsView({
           <button
             type="button"
             onClick={handleExportJson}
-            className="px-4 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs sm:text-sm font-semibold transition-colors inline-flex items-center gap-2 whitespace-nowrap"
+            className="w-full sm:w-auto justify-center min-h-[44px] sm:min-h-0 app-pressable px-4 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs sm:text-sm font-semibold transition-colors inline-flex items-center gap-2 whitespace-nowrap"
           >
             <Download className="w-4 h-4" />
             Ekspor Backup JSON
@@ -2800,7 +3643,7 @@ export function SettingsView({
           />
           <label
             htmlFor="restore-json-input"
-            className="cursor-pointer px-4 py-2 rounded-lg border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-xs sm:text-sm font-semibold transition-colors inline-flex items-center gap-2 whitespace-nowrap"
+            className="w-full sm:w-auto justify-center min-h-[44px] sm:min-h-0 app-pressable cursor-pointer px-4 py-2 rounded-lg border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-xs sm:text-sm font-semibold transition-colors inline-flex items-center gap-2 whitespace-nowrap"
           >
             <Upload className="w-4 h-4" />
             Impor Restore JSON
@@ -2809,13 +3652,610 @@ export function SettingsView({
           <button
             type="button"
             onClick={handleResetLocal}
-            className="px-4 py-2 rounded-lg border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 text-xs sm:text-sm font-semibold transition-colors inline-flex items-center gap-2 whitespace-nowrap"
+            className="w-full sm:w-auto justify-center min-h-[44px] sm:min-h-0 app-pressable px-4 py-2 rounded-lg border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 text-xs sm:text-sm font-semibold transition-colors inline-flex items-center gap-2 whitespace-nowrap"
           >
             <RotateCcw className="w-4 h-4" />
             Reset Data Sekolah
           </button>
         </div>
       </section>
+      )}
+
+      {/* Kalender Akademik & Hari Efektif Sekolah */}
+      {activeSubMenu === 'calendar' && (
+        <div className="space-y-6">
+          <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+            <div className="px-4 sm:px-5 py-4 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <CalendarDays className="w-5 h-5 text-indigo-600 shrink-0" />
+                <div>
+                  <h2 className="text-base font-bold text-slate-900">
+                    Kalender Akademik &amp; Hari Efektif Sekolah
+                  </h2>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    Periode TA {calYear} ({calSemester}) · Menentukan tanggal libur, agenda ujian/rapat &amp; perhitungan persentase hari efektif laporan
+                  </p>
+                </div>
+              </div>
+              {onImportAcademicEventsBatch && (
+                <button
+                  type="button"
+                  onClick={handleLoadPresetCalendarEvents}
+                  className="w-full sm:w-auto justify-center min-h-[44px] sm:min-h-0 app-pressable px-3.5 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs sm:text-sm font-semibold transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                >
+                  <Plus className="w-4 h-4 shrink-0" />
+                  <span>Isi Libur Nasional &amp; PTS/PAS Preset</span>
+                </button>
+              )}
+            </div>
+
+            <div className="p-5 space-y-5">
+              {/* Mode Hari Sekolah + Kalkulator Hari Efektif */}
+              <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
+                <div className="lg:col-span-4 rounded-xl border border-slate-200 bg-slate-50/70 p-4 space-y-2.5">
+                  <p className="text-xs font-bold text-slate-800">
+                    Mode Hari Kerja Sekolah
+                  </p>
+                  <p className="text-[11px] text-slate-500">
+                    Menentukan apakah hari Sabtu dihitung sebagai hari efektif KBM atau akhir pekan libur.
+                  </p>
+                  <div className="grid grid-cols-2 gap-2 pt-1">
+                    {(['5-hari', '6-hari'] as EffectiveDayMode[]).map((mode) => {
+                      const active = (settings.effectiveDayMode || '5-hari') === mode;
+                      return (
+                        <button
+                          key={mode}
+                          type="button"
+                          onClick={() => {
+                            onUpdateSettings((prev) => ({
+                              ...prev,
+                              effectiveDayMode: mode,
+                            }));
+                            onToast(
+                              'success',
+                              `Mode hari sekolah diubah ke ${
+                                mode === '5-hari' ? '5 Hari (Senin–Jumat)' : '6 Hari (Senin–Sabtu)'
+                              }.`
+                            );
+                          }}
+                          className={`px-3 py-2 rounded-lg border text-xs font-semibold transition-colors whitespace-nowrap ${
+                            active
+                              ? 'bg-indigo-600 border-indigo-600 text-white shadow-xs'
+                              : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-100'
+                          }`}
+                        >
+                          {mode === '5-hari' ? '5 Hari (Sen–Jum)' : '6 Hari (Sen–Sab)'}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div className="lg:col-span-8 rounded-xl border border-indigo-200 bg-indigo-50/40 p-4 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <p className="text-xs font-bold text-indigo-950">
+                      Ringkasan &amp; Simulasi Hari Efektif Sekolah
+                    </p>
+                    <div className="flex flex-wrap items-center gap-2 text-xs">
+                      <input
+                        type="date"
+                        value={calRangeStart}
+                        onChange={(e) => setCalRangeStart(e.target.value)}
+                        aria-label="Tanggal mulai kalkulasi hari efektif"
+                        className="px-2.5 py-1 border border-slate-200 rounded-lg bg-white text-xs"
+                      />
+                      <span className="text-slate-400">s/d</span>
+                      <input
+                        type="date"
+                        value={calRangeEnd}
+                        onChange={(e) => setCalRangeEnd(e.target.value)}
+                        aria-label="Tanggal selesai kalkulasi hari efektif"
+                        className="px-2.5 py-1 border border-slate-200 rounded-lg bg-white text-xs"
+                      />
+                    </div>
+                  </div>
+                  <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5 tabular-nums">
+                    <div className="bg-white rounded-lg border border-slate-200 p-2.5">
+                      <p className="text-[11px] text-slate-500">Hari Kerja</p>
+                      <p className="text-base font-bold text-slate-900">
+                        {calEffectiveSummary.schoolWeekdays} hari
+                      </p>
+                    </div>
+                    <div className="bg-white rounded-lg border border-rose-200 p-2.5">
+                      <p className="text-[11px] text-rose-600">Libur Kalender</p>
+                      <p className="text-base font-bold text-rose-700">
+                        {calEffectiveSummary.holidayWeekdayCount} hari
+                      </p>
+                    </div>
+                    <div className="bg-white rounded-lg border border-emerald-200 p-2.5">
+                      <p className="text-[11px] text-emerald-700">Efektif KBM</p>
+                      <p className="text-base font-bold text-emerald-700">
+                        {calEffectiveSummary.effectiveDays} hari
+                      </p>
+                    </div>
+                    <div className="bg-white rounded-lg border border-indigo-200 p-2.5">
+                      <p className="text-[11px] text-indigo-700">Persentase</p>
+                      <p className="text-base font-bold text-indigo-700">
+                        {calEffectiveSummary.effectivePercent}%
+                      </p>
+                    </div>
+                    <div className="bg-white rounded-lg border border-amber-200 p-2.5">
+                      <p className="text-[11px] text-amber-700">Ujian / Rapat</p>
+                      <p className="text-base font-bold text-amber-800">
+                        {calEffectiveSummary.examDaysCount} / {calEffectiveSummary.meetingDaysCount} hr
+                      </p>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              {/* Form Tambah / Edit Agenda Kalender */}
+              <form
+                onSubmit={handleSaveCalendarEvent}
+                className="rounded-xl border border-slate-200 bg-slate-50/60 p-4 space-y-3"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <h3 className="text-xs sm:text-sm font-bold text-slate-900">
+                    {calEditingId ? 'Edit Agenda Kalender' : '+ Tambah Agenda / Hari Libur Kalender'}
+                  </h3>
+                  {calEditingId && (
+                    <button
+                      type="button"
+                      onClick={resetCalForm}
+                      className="text-xs font-semibold text-slate-500 hover:text-slate-700 inline-flex items-center gap-1"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                      Batal Edit
+                    </button>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-12 gap-3">
+                  <div className="md:col-span-4">
+                    <label htmlFor="cal-title" className="block text-[11px] font-semibold text-slate-700 mb-1">
+                      Judul Libur / Agenda
+                    </label>
+                    <input
+                      id="cal-title"
+                      type="text"
+                      value={calForm.title}
+                      onChange={(e) => setCalForm((f) => ({ ...f, title: e.target.value }))}
+                      placeholder="Contoh: Libur Hari Raya / PTS Ganjil / Rapat Pleno"
+                      className="w-full px-3 py-2 text-xs sm:text-sm border border-slate-200 rounded-lg bg-white focus:outline-none focus:border-indigo-600"
+                    />
+                  </div>
+                  <div className="md:col-span-2">
+                    <label htmlFor="cal-cat" className="block text-[11px] font-semibold text-slate-700 mb-1">
+                      Kategori
+                    </label>
+                    <select
+                      id="cal-cat"
+                      value={calForm.category}
+                      onChange={(e) => {
+                        const cat = e.target.value as AcademicCalendarCategory;
+                        setCalForm((f) => ({
+                          ...f,
+                          category: cat,
+                          isHoliday: ACADEMIC_EVENT_CATEGORY_META[cat].defaultIsHoliday,
+                        }));
+                      }}
+                      className="w-full px-2.5 py-2 text-xs sm:text-sm border border-slate-200 rounded-lg bg-white focus:outline-none focus:border-indigo-600"
+                    >
+                      {(Object.keys(ACADEMIC_EVENT_CATEGORY_META) as AcademicCalendarCategory[]).map(
+                        (cat) => (
+                          <option key={cat} value={cat}>
+                            {ACADEMIC_EVENT_CATEGORY_META[cat].label}
+                          </option>
+                        )
+                      )}
+                    </select>
+                  </div>
+                  <div className="md:col-span-2">
+                    <label htmlFor="cal-start" className="block text-[11px] font-semibold text-slate-700 mb-1">
+                      Tanggal Mulai
+                    </label>
+                    <input
+                      id="cal-start"
+                      type="date"
+                      value={calForm.startDate}
+                      onChange={(e) =>
+                        setCalForm((f) => ({
+                          ...f,
+                          startDate: e.target.value,
+                          endDate: !f.endDate || f.endDate < e.target.value ? e.target.value : f.endDate,
+                        }))
+                      }
+                      className="w-full px-2.5 py-2 text-xs sm:text-sm border border-slate-200 rounded-lg bg-white focus:outline-none focus:border-indigo-600"
+                    />
+                  </div>
+                  <div className="md:col-span-2">
+                    <label htmlFor="cal-end" className="block text-[11px] font-semibold text-slate-700 mb-1">
+                      Tanggal Selesai
+                    </label>
+                    <input
+                      id="cal-end"
+                      type="date"
+                      value={calForm.endDate}
+                      min={calForm.startDate}
+                      onChange={(e) => setCalForm((f) => ({ ...f, endDate: e.target.value }))}
+                      className="w-full px-2.5 py-2 text-xs sm:text-sm border border-slate-200 rounded-lg bg-white focus:outline-none focus:border-indigo-600"
+                    />
+                  </div>
+                  <div className="md:col-span-2 flex items-end">
+                    <label className="w-full px-3 py-2 rounded-lg border border-slate-200 bg-white text-xs font-semibold text-slate-700 inline-flex items-center gap-2 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={calForm.isHoliday}
+                        onChange={(e) => setCalForm((f) => ({ ...f, isHoliday: e.target.checked }))}
+                        className="rounded border-slate-300 text-rose-600 focus:ring-rose-500"
+                      />
+                      <span>Hari Libur KBM</span>
+                    </label>
+                  </div>
+                </div>
+
+                <div className="flex flex-col sm:flex-row sm:items-center gap-3">
+                  <input
+                    type="text"
+                    value={calForm.description}
+                    onChange={(e) => setCalForm((f) => ({ ...f, description: e.target.value }))}
+                    placeholder="Keterangan singkat (opsional)..."
+                    aria-label="Keterangan agenda kalender"
+                    className="flex-1 px-3 py-2 text-xs sm:text-sm border border-slate-200 rounded-lg bg-white focus:outline-none focus:border-indigo-600"
+                  />
+                  <button
+                    type="submit"
+                    className="w-full sm:w-auto justify-center min-h-[44px] sm:min-h-0 app-pressable px-4 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs sm:text-sm font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                  >
+                    <Save className="w-4 h-4" />
+                    <span>{calEditingId ? 'Simpan Perubahan' : 'Simpan Agenda'}</span>
+                  </button>
+                </div>
+              </form>
+
+              {/* Filter & Daftar Agenda Kalender */}
+              <div className="space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex flex-nowrap sm:flex-wrap items-center gap-1.5 overflow-x-auto no-scrollbar w-full">
+                    <button
+                      type="button"
+                      onClick={() => setCalCategoryFilter('ALL')}
+                      className={`px-3 py-1.5 min-h-[40px] sm:min-h-0 app-pressable shrink-0 rounded-lg text-xs font-semibold border transition-colors whitespace-nowrap ${
+                        calCategoryFilter === 'ALL'
+                          ? 'bg-slate-900 border-slate-900 text-white'
+                          : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                      }`}
+                    >
+                      Semua ({periodCalendarEvents.length})
+                    </button>
+                    {(Object.keys(ACADEMIC_EVENT_CATEGORY_META) as AcademicCalendarCategory[]).map(
+                      (cat) => {
+                        const count = periodCalendarEvents.filter((e) => e.category === cat).length;
+                        return (
+                          <button
+                            key={cat}
+                            type="button"
+                            onClick={() => setCalCategoryFilter(cat)}
+                            className={`px-3 py-1.5 min-h-[40px] sm:min-h-0 app-pressable shrink-0 rounded-lg text-xs font-semibold border transition-colors whitespace-nowrap ${
+                              calCategoryFilter === cat
+                                ? 'bg-indigo-600 border-indigo-600 text-white'
+                                : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                            }`}
+                          >
+                            {ACADEMIC_EVENT_CATEGORY_META[cat].label} ({count})
+                          </button>
+                        );
+                      }
+                    )}
+                  </div>
+                </div>
+
+                {filteredCalendarEvents.length === 0 ? (
+                  <div className="rounded-xl border border-dashed border-slate-200 p-8 text-center text-xs sm:text-sm text-slate-500">
+                    Belum ada agenda kalender pada kategori &amp; periode ini. Gunakan tombol preset atau formulir di atas untuk menambahkan.
+                  </div>
+                ) : (
+                  <div className="divide-y divide-slate-200 rounded-xl border border-slate-200 overflow-hidden">
+                    {filteredCalendarEvents.map((ev) => {
+                      const meta = ACADEMIC_EVENT_CATEGORY_META[ev.category];
+                      const dateText =
+                        ev.endDate && ev.endDate !== ev.startDate
+                          ? `${formatShortDateId(ev.startDate)} – ${formatShortDateId(ev.endDate)}`
+                          : formatShortDateId(ev.startDate);
+                      return (
+                        <div
+                          key={ev.id}
+                          className="px-4 py-3 bg-white hover:bg-slate-50/70 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5"
+                        >
+                          <div className="min-w-0 space-y-1">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span
+                                className={`px-2 py-0.5 rounded text-[11px] font-semibold border ${meta.badgeClass}`}
+                              >
+                                {meta.label}
+                              </span>
+                              {ev.isHoliday && (
+                                <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-rose-100 text-rose-700 border border-rose-200">
+                                  Libur KBM
+                                </span>
+                              )}
+                              <span className="text-xs font-bold text-slate-900">{ev.title}</span>
+                            </div>
+                            <p className="text-xs text-slate-500 tabular-nums">
+                              {dateText}
+                              {ev.description ? ` · ${ev.description}` : ''}
+                            </p>
+                          </div>
+
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setCalEditingId(ev.id);
+                                setCalForm({
+                                  title: ev.title,
+                                  startDate: ev.startDate,
+                                  endDate: ev.endDate || ev.startDate,
+                                  category: ev.category,
+                                  isHoliday: ev.isHoliday,
+                                  description: ev.description || '',
+                                });
+                              }}
+                              className="min-h-[40px] sm:min-h-0 app-pressable px-3 sm:px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-indigo-50 text-indigo-700 text-xs font-semibold inline-flex items-center gap-1 whitespace-nowrap"
+                            >
+                              <Pencil className="w-3.5 h-3.5" />
+                              Edit
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteCalendarEvent(ev)}
+                              className="min-h-[40px] sm:min-h-0 app-pressable px-3 sm:px-2.5 py-1.5 rounded-lg border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 text-xs font-semibold inline-flex items-center gap-1 whitespace-nowrap"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                              Hapus
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            </div>
+          </section>
+        </div>
+      )}
+
+      {/* Riwayat Aktivitas (Audit Log) & Keamanan */}
+      {activeSubMenu === 'audit' && (
+        <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+          <div className="px-4 sm:px-5 py-4 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+            <div className="flex items-center gap-2.5">
+              <ShieldCheck className="w-5 h-5 text-indigo-600 shrink-0" />
+              <div>
+                <h2 className="text-base font-bold text-slate-900">
+                  Riwayat Aktivitas (Audit Log) &amp; Keamanan
+                </h2>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Rekam jejak otomatis perubahan nilai, jurnal, jadwal, siswa, kalender &amp; pengaturan (append-only di server)
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={handleExportAuditLogsXlsx}
+              className="w-full sm:w-auto justify-center min-h-[44px] sm:min-h-0 app-pressable px-3.5 py-2 rounded-lg border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 text-xs sm:text-sm font-semibold transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+            >
+              <FileSpreadsheet className="w-4 h-4 shrink-0" />
+              <span>Ekspor Excel (.xlsx)</span>
+            </button>
+          </div>
+
+          <div className="p-4 sm:p-5 space-y-4">
+            <div className="grid grid-cols-1 md:grid-cols-12 gap-3">
+              <div className="md:col-span-6 relative">
+                <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={auditSearch}
+                  onChange={(e) => setAuditSearch(e.target.value)}
+                  placeholder="Cari nama guru/admin, email, atau ringkasan perubahan..."
+                  aria-label="Cari audit log"
+                  className="w-full pl-9 pr-3 py-2 text-xs sm:text-sm border border-slate-200 rounded-lg bg-white focus:outline-none focus:border-indigo-600"
+                />
+              </div>
+              <div className="md:col-span-3">
+                <select
+                  value={auditEntityFilter}
+                  onChange={(e) => setAuditEntityFilter(e.target.value as 'ALL' | AuditLogEntity)}
+                  aria-label="Filter entitas audit log"
+                  className="w-full px-3 py-2 text-xs sm:text-sm border border-slate-200 rounded-lg bg-white focus:outline-none focus:border-indigo-600"
+                >
+                  <option value="ALL">Semua Modul Data</option>
+                  <option value="grade">Nilai Siswa</option>
+                  <option value="journal">Jurnal &amp; Presensi</option>
+                  <option value="schedule">Jadwal Mengajar</option>
+                  <option value="student">Data Siswa</option>
+                  <option value="teacher">Data Guru</option>
+                  <option value="calendar">Kalender Akademik</option>
+                  <option value="account">Akun Pengguna</option>
+                  <option value="settings">Pengaturan Sistem</option>
+                  <option value="period">Periode Akademik</option>
+                  <option value="database">Database &amp; Backup</option>
+                </select>
+              </div>
+              <div className="md:col-span-3">
+                <select
+                  value={auditActionFilter}
+                  onChange={(e) => setAuditActionFilter(e.target.value as 'ALL' | AuditLogAction)}
+                  aria-label="Filter jenis aksi audit log"
+                  className="w-full px-3 py-2 text-xs sm:text-sm border border-slate-200 rounded-lg bg-white focus:outline-none focus:border-indigo-600"
+                >
+                  <option value="ALL">Semua Jenis Aksi</option>
+                  <option value="create">Tambah (Create)</option>
+                  <option value="update">Ubah (Update)</option>
+                  <option value="delete">Hapus (Delete)</option>
+                  <option value="import">Impor Massal</option>
+                  <option value="sync">Sinkronisasi</option>
+                  <option value="period_transfer">Tarik Periode</option>
+                  <option value="restore">Restore Backup</option>
+                  <option value="reset">Reset Data</option>
+                </select>
+              </div>
+            </div>
+
+            {/* Mobile Audit Log Cards */}
+            <div className="md:hidden divide-y divide-slate-200 rounded-xl border border-slate-200 overflow-hidden bg-white">
+              {filteredAuditLogs.length === 0 ? (
+                <div className="py-10 px-4 text-center text-xs sm:text-sm text-slate-500">
+                  Belum ada catatan aktivitas yang cocok dengan filter pencarian.
+                </div>
+              ) : (
+                filteredAuditLogs.map((log) => {
+                  const actionBadge: Record<AuditLogAction, { label: string; cls: string }> = {
+                    create: { label: 'Tambah', cls: 'bg-emerald-50 text-emerald-700 border-emerald-200' },
+                    update: { label: 'Ubah', cls: 'bg-indigo-50 text-indigo-700 border-indigo-200' },
+                    delete: { label: 'Hapus', cls: 'bg-rose-50 text-rose-700 border-rose-200' },
+                    import: { label: 'Impor', cls: 'bg-sky-50 text-sky-700 border-sky-200' },
+                    sync: { label: 'Sinkron', cls: 'bg-teal-50 text-teal-700 border-teal-200' },
+                    period_transfer: { label: 'Tarik Data', cls: 'bg-violet-50 text-violet-700 border-violet-200' },
+                    restore: { label: 'Restore', cls: 'bg-amber-50 text-amber-800 border-amber-200' },
+                    reset: { label: 'Reset', cls: 'bg-rose-100 text-rose-800 border-rose-300' },
+                  };
+                  const entityLabels: Record<AuditLogEntity, string> = {
+                    journal: 'Jurnal',
+                    schedule: 'Jadwal',
+                    grade: 'Nilai',
+                    student: 'Siswa',
+                    teacher: 'Guru',
+                    account: 'Akun',
+                    settings: 'Pengaturan',
+                    calendar: 'Kalender',
+                    period: 'Periode',
+                    database: 'Database',
+                  };
+                  const meta = actionBadge[log.action] || actionBadge.update;
+                  return (
+                    <div key={`mob-log-${log.id}`} className="p-3.5 space-y-1.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-1.5">
+                          <span className={`inline-flex px-2 py-0.5 rounded text-[11px] font-semibold border ${meta.cls}`}>
+                            {meta.label}
+                          </span>
+                          <span className="px-2 py-0.5 rounded bg-slate-100 text-slate-700 text-[11px] font-semibold">
+                            {entityLabels[log.entityType] || log.entityType}
+                          </span>
+                        </div>
+                        <span className="text-[11px] text-slate-500 tabular-nums">
+                          {new Date(log.timestamp).toLocaleString('id-ID', {
+                            dateStyle: 'short',
+                            timeStyle: 'short',
+                          })}
+                        </span>
+                      </div>
+                      <p className="text-xs text-slate-800 leading-relaxed">{log.summary}</p>
+                      <div className="flex flex-wrap items-center justify-between gap-1 text-[11px] text-slate-500 pt-1">
+                        <span className="font-semibold text-slate-700">
+                          {log.actorName} ({log.actorRole})
+                        </span>
+                        {log.academicYear && (
+                          <span>
+                            TA {log.academicYear} ({log.semester})
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+
+            {/* Desktop Audit Log Table */}
+            <div className="hidden md:block overflow-x-auto table-scroll rounded-xl border border-slate-200">
+              <table className="w-full text-left border-collapse text-xs sm:text-sm">
+                <thead>
+                  <tr className="bg-slate-50 border-b border-slate-200 text-slate-600 text-[11px] uppercase tracking-wider">
+                    <th className="py-2.5 px-3 whitespace-nowrap">Waktu</th>
+                    <th className="py-2.5 px-3 whitespace-nowrap">Pelaku</th>
+                    <th className="py-2.5 px-3 whitespace-nowrap">Aksi</th>
+                    <th className="py-2.5 px-3 whitespace-nowrap">Modul</th>
+                    <th className="py-2.5 px-3">Ringkasan Aktivitas</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-200 bg-white">
+                  {filteredAuditLogs.length === 0 ? (
+                    <tr>
+                      <td colSpan={5} className="py-10 text-center text-xs sm:text-sm text-slate-500">
+                        Belum ada catatan aktivitas yang cocok dengan filter pencarian.
+                      </td>
+                    </tr>
+                  ) : (
+                    filteredAuditLogs.map((log) => {
+                      const actionBadge: Record<AuditLogAction, { label: string; cls: string }> = {
+                        create: { label: 'Tambah', cls: 'bg-emerald-50 text-emerald-700 border-emerald-200' },
+                        update: { label: 'Ubah', cls: 'bg-indigo-50 text-indigo-700 border-indigo-200' },
+                        delete: { label: 'Hapus', cls: 'bg-rose-50 text-rose-700 border-rose-200' },
+                        import: { label: 'Impor', cls: 'bg-sky-50 text-sky-700 border-sky-200' },
+                        sync: { label: 'Sinkron', cls: 'bg-teal-50 text-teal-700 border-teal-200' },
+                        period_transfer: { label: 'Tarik Data', cls: 'bg-violet-50 text-violet-700 border-violet-200' },
+                        restore: { label: 'Restore', cls: 'bg-amber-50 text-amber-800 border-amber-200' },
+                        reset: { label: 'Reset', cls: 'bg-rose-100 text-rose-800 border-rose-300' },
+                      };
+                      const entityLabels: Record<AuditLogEntity, string> = {
+                        journal: 'Jurnal',
+                        schedule: 'Jadwal',
+                        grade: 'Nilai',
+                        student: 'Siswa',
+                        teacher: 'Guru',
+                        account: 'Akun',
+                        settings: 'Pengaturan',
+                        calendar: 'Kalender',
+                        period: 'Periode',
+                        database: 'Database',
+                      };
+                      const meta = actionBadge[log.action] || actionBadge.update;
+                      return (
+                        <tr key={log.id} className="hover:bg-slate-50/70 align-top">
+                          <td className="py-2.5 px-3 whitespace-nowrap text-xs text-slate-600 tabular-nums">
+                            {new Date(log.timestamp).toLocaleString('id-ID', {
+                              dateStyle: 'short',
+                              timeStyle: 'medium',
+                            })}
+                          </td>
+                          <td className="py-2.5 px-3 whitespace-nowrap">
+                            <p className="text-xs font-semibold text-slate-900">{log.actorName}</p>
+                            <p className="text-[11px] text-slate-500">
+                              {log.actorRole} · {log.actorEmail}
+                            </p>
+                          </td>
+                          <td className="py-2.5 px-3 whitespace-nowrap">
+                            <span
+                              className={`inline-flex px-2 py-0.5 rounded text-[11px] font-semibold border ${meta.cls}`}
+                            >
+                              {meta.label}
+                            </span>
+                          </td>
+                          <td className="py-2.5 px-3 whitespace-nowrap text-xs font-medium text-slate-700">
+                            {entityLabels[log.entityType] || log.entityType}
+                          </td>
+                          <td className="py-2.5 px-3 text-xs text-slate-800 leading-relaxed">
+                            <p>{log.summary}</p>
+                            {log.academicYear && (
+                              <span className="text-[11px] text-slate-400">
+                                TA {log.academicYear} ({log.semester})
+                              </span>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+      )}
 
       <SignaturePadModal
         open={sigModalOpen}
@@ -2835,11 +4275,11 @@ export function SettingsView({
 
       {/* Modal Detail Rombel (Master Daftar Kelas) */}
       {detailClass && (
-        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-[1px] flex items-center justify-center p-4">
-          <div className="bg-white border border-slate-200 rounded-2xl max-w-3xl w-full shadow-xl overflow-hidden">
-            <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between gap-3">
-              <div>
-                <h3 className="text-base font-bold text-slate-900 flex items-center gap-2">
+        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-[1px] flex items-end sm:items-center justify-center p-0 sm:p-4">
+          <div className="bg-white border border-slate-200 rounded-t-3xl sm:rounded-2xl max-w-3xl w-full max-h-[92dvh] flex flex-col shadow-xl overflow-hidden">
+            <div className="px-4 sm:px-5 py-3.5 sm:py-4 border-b border-slate-200 flex items-center justify-between gap-3 shrink-0">
+              <div className="min-w-0">
+                <h3 className="text-base font-bold text-slate-900 flex flex-wrap items-center gap-2">
                   <span>Detail Rombel: {detailClass}</span>
                   {isSpecialClass(detailClass, settings.specialClassMemberships) && (
                     <span className="px-2 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-800 text-[11px] font-semibold">
@@ -2857,16 +4297,16 @@ export function SettingsView({
               <button
                 type="button"
                 onClick={() => setDetailClass(null)}
-                className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-100"
+                className="min-w-[44px] min-h-[44px] sm:min-w-0 sm:min-h-0 flex items-center justify-center p-2 sm:p-1.5 rounded-lg text-slate-500 hover:bg-slate-100 app-pressable shrink-0"
                 aria-label="Tutup"
               >
-                <X className="w-4 h-4" />
+                <X className="w-5 h-5 sm:w-4 sm:h-4" />
               </button>
             </div>
             {(() => {
               const assignedClassTeachers = getTeachersAssignedToClass(scopedDb.teachers, detailClass);
               return (
-                <div className="px-5 py-2.5 bg-slate-50/80 border-b border-slate-200 flex flex-wrap items-center gap-1.5 text-xs">
+                <div className="px-4 sm:px-5 py-2.5 bg-slate-50/80 border-b border-slate-200 flex flex-wrap items-center gap-1.5 text-xs shrink-0">
                   <span className="font-semibold text-slate-700 mr-1">Guru Pengampu:</span>
                   {assignedClassTeachers.length === 0 ? (
                     <span className="text-slate-400">Belum ada guru pengampu terhubung di Data Guru.</span>
@@ -2884,8 +4324,50 @@ export function SettingsView({
                 </div>
               );
             })()}
-            <div className="max-h-[420px] overflow-y-auto table-scroll">
-              <table className="w-full text-left border-collapse text-xs sm:text-sm">
+            <div className="flex-1 min-h-0 overflow-y-auto table-scroll">
+              {/* Mobile Student List */}
+              <div className="md:hidden divide-y divide-slate-100">
+                {rombelStudents.length === 0 ? (
+                  <div className="px-4 py-8 text-center text-xs text-slate-400">
+                    Belum ada siswa yang terdaftar pada rombel {detailClass}. Jika ini kelas khusus (seperti TKA), klik &ldquo;Atur Anggota Kelas Khusus&rdquo; di bawah untuk memilih siswa dari kelas reguler.
+                  </div>
+                ) : (
+                  rombelStudents.map((st, idx) => (
+                    <div key={`mob-cls-st-${st.id}`} className="px-4 py-3 space-y-1">
+                      <div className="flex items-start justify-between gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setDetailStudent(st)}
+                          className="text-left text-sm font-semibold text-indigo-700 hover:underline min-h-[36px] flex items-center"
+                        >
+                          <span className="text-slate-400 font-mono-tabular mr-1.5">
+                            {st.absentNo || idx + 1}.
+                          </span>
+                          <span>{st.name}</span>
+                        </button>
+                        <span className="px-2 py-0.5 rounded bg-slate-100 text-slate-700 text-[11px] font-semibold shrink-0">
+                          {st.gender} · {st.status}
+                        </span>
+                      </div>
+                      <div className="flex flex-wrap items-center justify-between gap-1 text-[11px] text-slate-500">
+                        <span className="font-mono-tabular">
+                          NIS {st.nis}
+                          {st.nisn ? ` / ${st.nisn}` : ''}
+                        </span>
+                        <span>Wali: {st.homeroomTeacher || '-'}</span>
+                      </div>
+                      {st.className !== detailClass && (
+                        <span className="inline-block px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 text-[10px] font-semibold">
+                          Asal: {st.className}
+                        </span>
+                      )}
+                    </div>
+                  ))
+                )}
+              </div>
+
+              {/* Desktop Student Table */}
+              <table className="hidden md:table w-full text-left border-collapse text-xs sm:text-sm">
                 <thead className="sticky top-0 bg-slate-50 border-b border-slate-200 z-10">
                   <tr>
                     <th className="px-4 py-2.5 font-semibold text-slate-700 w-14">Absen</th>
@@ -2937,7 +4419,7 @@ export function SettingsView({
                 </tbody>
               </table>
             </div>
-            <div className="px-5 py-3 border-t border-slate-200 flex items-center justify-between gap-2">
+            <div className="px-4 sm:px-5 py-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] border-t border-slate-200 flex flex-col-reverse sm:flex-row sm:items-center justify-between gap-2 shrink-0 bg-white">
               <button
                 type="button"
                 onClick={() => {
@@ -2946,7 +4428,7 @@ export function SettingsView({
                   setSpecialModalInitialClass(target || undefined);
                   setSpecialModalOpen(true);
                 }}
-                className="px-3.5 py-1.5 rounded-lg border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-xs font-semibold inline-flex items-center gap-1.5"
+                className="w-full sm:w-auto justify-center min-h-[44px] sm:min-h-0 app-pressable px-3.5 py-2 sm:py-1.5 rounded-lg border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-xs font-semibold inline-flex items-center gap-1.5"
               >
                 <Layers className="w-3.5 h-3.5" />
                 <span>
@@ -2958,7 +4440,7 @@ export function SettingsView({
               <button
                 type="button"
                 onClick={() => setDetailClass(null)}
-                className="px-4 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold"
+                className="w-full sm:w-auto justify-center min-h-[44px] sm:min-h-0 app-pressable px-4 py-2 sm:py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold inline-flex items-center"
               >
                 Tutup
               </button>
@@ -2969,11 +4451,11 @@ export function SettingsView({
 
       {/* Modal Rekap KBM (Master Mata Pelajaran) */}
       {detailSubject && (
-        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-[1px] flex items-center justify-center p-4">
-          <div className="bg-white border border-slate-200 rounded-2xl max-w-3xl w-full shadow-xl overflow-hidden">
-            <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between gap-3">
-              <div>
-                <h3 className="text-base font-bold text-slate-900">
+        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-[1px] flex items-end sm:items-center justify-center p-0 sm:p-4">
+          <div className="bg-white border border-slate-200 rounded-t-3xl sm:rounded-2xl max-w-3xl w-full max-h-[92dvh] flex flex-col shadow-xl overflow-hidden">
+            <div className="px-4 sm:px-5 py-3.5 sm:py-4 border-b border-slate-200 flex items-center justify-between gap-3 shrink-0">
+              <div className="min-w-0">
+                <h3 className="text-base font-bold text-slate-900 truncate">
                   Rekap KBM: {detailSubject}
                 </h3>
                 <p className="text-xs text-slate-500 mt-0.5 tabular-nums">
@@ -2983,10 +4465,10 @@ export function SettingsView({
               <button
                 type="button"
                 onClick={() => setDetailSubject(null)}
-                className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-100"
+                className="min-w-[44px] min-h-[44px] sm:min-w-0 sm:min-h-0 flex items-center justify-center p-2 sm:p-1.5 rounded-lg text-slate-500 hover:bg-slate-100 app-pressable shrink-0"
                 aria-label="Tutup"
               >
-                <X className="w-4 h-4" />
+                <X className="w-5 h-5 sm:w-4 sm:h-4" />
               </button>
             </div>
             {(() => {
@@ -2995,7 +4477,7 @@ export function SettingsView({
                 detailSubject
               );
               return (
-                <div className="px-5 py-2.5 bg-slate-50/80 border-b border-slate-200 flex flex-wrap items-center gap-1.5 text-xs">
+                <div className="px-4 sm:px-5 py-2.5 bg-slate-50/80 border-b border-slate-200 flex flex-wrap items-center gap-1.5 text-xs shrink-0">
                   <span className="font-semibold text-slate-700 mr-1">Guru Pengampu:</span>
                   {assignedSubjectTeachers.length === 0 ? (
                     <span className="text-slate-400">Belum ada guru pengampu terdaftar pada Data Guru.</span>
@@ -3015,8 +4497,43 @@ export function SettingsView({
                 </div>
               );
             })()}
-            <div className="max-h-[420px] overflow-y-auto table-scroll">
-              <table className="w-full text-left border-collapse text-xs sm:text-sm">
+            <div className="flex-1 min-h-0 overflow-y-auto table-scroll">
+              {/* Mobile Subject Journals */}
+              <div className="md:hidden divide-y divide-slate-100">
+                {subjectJournals.length === 0 ? (
+                  <div className="px-4 py-8 text-center text-xs text-slate-400">
+                    Belum ada jurnal mengajar untuk mata pelajaran {detailSubject} pada periode aktif.
+                  </div>
+                ) : (
+                  subjectJournals.map((j) => {
+                    const vals = Object.values(j.attendance || {});
+                    const h = vals.filter((a) => a.status === 'H').length;
+                    const s = vals.filter((a) => a.status === 'S').length;
+                    const i = vals.filter((a) => a.status === 'I').length;
+                    const a = vals.filter((a) => a.status === 'A').length;
+                    const d = vals.filter((a) => a.status === 'D').length;
+                    return (
+                      <div key={`mob-subj-j-${j.id}`} className="px-4 py-3 space-y-1">
+                        <div className="flex items-center justify-between gap-2 text-xs">
+                          <span className="font-bold text-slate-900">
+                            {j.className} · Jam {j.jamKe}
+                          </span>
+                          <span className="font-mono-tabular text-slate-500">
+                            {formatShortDateId(j.date)}
+                          </span>
+                        </div>
+                        <p className="text-xs text-slate-700">{j.topic}</p>
+                        <p className="text-[11px] font-mono-tabular text-slate-500">
+                          H:{h} · S:{s} · I:{i} · A:{a} · D:{d}
+                        </p>
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+
+              {/* Desktop Subject Journals Table */}
+              <table className="hidden md:table w-full text-left border-collapse text-xs sm:text-sm">
                 <thead className="sticky top-0 bg-slate-50 border-b border-slate-200 z-10">
                   <tr>
                     <th className="px-4 py-2.5 font-semibold text-slate-700">Tanggal</th>
@@ -3059,11 +4576,11 @@ export function SettingsView({
                 </tbody>
               </table>
             </div>
-            <div className="px-5 py-3 border-t border-slate-200 flex justify-end">
+            <div className="px-4 sm:px-5 py-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] border-t border-slate-200 flex justify-end shrink-0 bg-white">
               <button
                 type="button"
                 onClick={() => setDetailSubject(null)}
-                className="px-4 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold"
+                className="w-full sm:w-auto justify-center min-h-[44px] sm:min-h-0 app-pressable px-4 py-2 sm:py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold inline-flex items-center"
               >
                 Tutup
               </button>
