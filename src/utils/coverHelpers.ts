@@ -488,6 +488,7 @@ export async function drawPdfCoverPage(params: {
   }
 
   // 4. Title Block
+  let titleBottomMm = 0;
   {
     const tb = resolveBlockRect(layout.title);
     const fontSize = (isLandscape ? 21 : 26) * tb.scale;
@@ -503,9 +504,12 @@ export async function drawPdfCoverPage(params: {
         ty += step;
       });
     });
+    const lastBaseline = ty - step;
+    titleBottomMm = lastBaseline + fontSize * 0.352778 * 0.35;
   }
 
   // 5. Semester & Academic Year Block
+  let periodBottomMm = 0;
   {
     const pb = resolveBlockRect(layout.period);
     const fontSize = (isLandscape ? 12.5 : 14.5) * pb.scale;
@@ -513,7 +517,8 @@ export async function drawPdfCoverPage(params: {
     doc.setFont('helvetica', 'bold');
     doc.setFontSize(fontSize);
     doc.setTextColor(17, 24, 39);
-    let py = pb.yMm + fontSize * 0.352778 * 0.85;
+    const safeTopMm = Math.max(pb.yMm, titleBottomMm + 4);
+    let py = safeTopMm + fontSize * 0.352778 * 0.85;
     [cover.semesterDisplay, cover.academicYearDisplay].forEach((line) => {
       const wrapped = doc.splitTextToSize(line, pb.wMm) as string[];
       wrapped.forEach((wLine) => {
@@ -521,14 +526,18 @@ export async function drawPdfCoverPage(params: {
         py += step;
       });
     });
+    const lastBaseline = py - step;
+    periodBottomMm = lastBaseline + fontSize * 0.352778 * 0.35;
   }
 
   // 6. Teacher Block
+  let teacherBottomMm = 0;
   {
     const trb = resolveBlockRect(layout.teacher);
     const lblSize = (isLandscape ? 12 : 13.5) * trb.scale;
     const nameSize = (isLandscape ? 16 : 19) * trb.scale;
-    let tryY = trb.yMm + lblSize * 0.352778 * 0.85;
+    const safeTopMm = Math.max(trb.yMm, periodBottomMm + 4.5);
+    let tryY = safeTopMm + lblSize * 0.352778 * 0.85;
     doc.setFont('helvetica', 'bold');
     doc.setFontSize(lblSize);
     doc.setTextColor(109, 40, 217); // #6d28d9
@@ -544,6 +553,8 @@ export async function drawPdfCoverPage(params: {
       doc.text(nLine, trb.xMm, tryY);
       tryY += nameStep;
     });
+    const lastBaseline = tryY - nameStep;
+    teacherBottomMm = lastBaseline + nameSize * 0.352778 * 0.35;
   }
 
   // 7. Assignments List Block
@@ -552,7 +563,8 @@ export async function drawPdfCoverPage(params: {
     const denseMode = cover.assignmentRows.length > 5;
     const lblSize = (denseMode ? 10.5 : 12) * ab.scale;
     const valSize = (denseMode ? 9.5 : 11) * ab.scale;
-    let ay = ab.yMm + lblSize * 0.352778 * 0.85;
+    const safeTopMm = Math.max(ab.yMm, teacherBottomMm + 4);
+    let ay = safeTopMm + lblSize * 0.352778 * 0.85;
 
     cover.assignmentRows.forEach((row) => {
       if (ay > pageH - 6) return;

@@ -3595,7 +3595,9 @@ export function ReportsView({
         font: pdfFont,
         fontSize: 8,
         textColor: 0 as const,
-        cellPadding: 1.4,
+        cellPadding: 1.45,
+        valign: 'middle' as const,
+        overflow: 'linebreak' as const,
         lineColor: [0, 0, 0] as [number, number, number],
         lineWidth: 0.2,
       };
@@ -3604,6 +3606,7 @@ export function ReportsView({
         fillColor: [241, 245, 249] as [number, number, number],
         textColor: 0 as const,
         fontStyle: 'bold' as const,
+        valign: 'middle' as const,
         lineColor: [0, 0, 0] as [number, number, number],
         lineWidth: 0.2,
       };
@@ -3801,45 +3804,130 @@ export function ReportsView({
           cursorY += 1.5;
         };
 
+        const maxSingleSigHeightMm = Math.max(
+          36,
+          Math.ceil(Math.max(kepsekSigPx, guruSigPx) * PX_TO_MM + 24)
+        );
+        const bothSigShown = showTtdKepsek && showTtdGuru;
+        const neededSigH = !bothSigShown
+          ? maxSingleSigHeightMm
+          : sigPos.preset === 'kiri' || sigPos.preset === 'kanan'
+          ? 36 + maxSingleSigHeightMm
+          : sigPos.preset === 'bebas'
+          ? Math.max(
+              maxSingleSigHeightMm,
+              Math.ceil(Math.max(sigPos.principalY, sigPos.teacherY) * PX_TO_MM + maxSingleSigHeightMm)
+            )
+          : maxSingleSigHeightMm;
+
+        const runTableWithSigGuard = (
+          tableConfig: Parameters<typeof autoTable>[1],
+          isFinalTableOfSheet: boolean
+        ) => {
+          const finalConfig: Parameters<typeof autoTable>[1] = {
+            rowPageBreak: 'avoid',
+            ...tableConfig,
+          };
+          const bodyArr = Array.isArray(finalConfig.body) ? finalConfig.body : [];
+          if (
+            isFinalTableOfSheet &&
+            (showTtdKepsek || showTtdGuru) &&
+            bodyArr.length >= 2
+          ) {
+            const probeDoc = new jsPDF({
+              orientation: sheetOrient,
+              unit: 'mm',
+              format: paperCfg.jsPdfFormat,
+            });
+            autoTable(probeDoc, { ...finalConfig });
+            const probeFinalY =
+              (probeDoc as unknown as { lastAutoTable: { finalY: number } }).lastAutoTable
+                ?.finalY ?? cursorY;
+            if (probeFinalY > pageHeight - neededSigH - 12) {
+              const tailCount = bodyArr.length >= 7 ? 3 : bodyArr.length >= 4 ? 2 : 1;
+              const headRows = bodyArr.slice(0, bodyArr.length - tailCount);
+              const tailRows = bodyArr.slice(bodyArr.length - tailCount);
+              autoTable(doc, { ...finalConfig, body: headRows });
+              doc.addPage(paperCfg.jsPdfFormat, sheetOrient);
+              cursorY = 16;
+              doc.setFont(pdfFont, 'italic');
+              doc.setFontSize(7.8);
+              doc.setTextColor(71, 85, 105);
+              doc.text(
+                'Sambungan baris akhir tabel & lembar pengesahan:',
+                marginX,
+                cursorY
+              );
+              doc.setTextColor(0, 0, 0);
+              cursorY += 3.5;
+              autoTable(doc, {
+                ...finalConfig,
+                startY: cursorY,
+                body: tailRows,
+              });
+              cursorY =
+                (doc as unknown as { lastAutoTable: { finalY: number } }).lastAutoTable
+                  .finalY + 6;
+              return;
+            }
+          }
+          autoTable(doc, finalConfig);
+          cursorY =
+            (doc as unknown as { lastAutoTable: { finalY: number } }).lastAutoTable
+              .finalY + 6;
+        };
+
         if (sheet.reportType === 'journal' && cls) {
           drawEffectiveDaysPdfNote();
           const classJournals = getJournalsForClassAndSubject(cls, subjFilter);
-          autoTable(doc, {
-            startY: cursorY,
-            margin: { left: marginX, right: marginX, top: 14, bottom: 14 },
-            styles: commonTableStyles,
-            headStyles: commonHeadStyles,
-            head: [
-              [
-                'No',
-                'Tanggal',
-                'Jam',
-                'Kelas',
-                'Mata Pelajaran',
-                'Materi Pokok',
-                'Kegiatan Pembelajaran',
-                'H/S/I/A/D',
+          runTableWithSigGuard(
+            {
+              startY: cursorY,
+              margin: { left: marginX, right: marginX, top: 14, bottom: 14 },
+              styles: commonTableStyles,
+              headStyles: commonHeadStyles,
+              columnStyles: {
+                0: { halign: 'center', cellWidth: 8 },
+                1: { cellWidth: 21 },
+                2: { halign: 'center', cellWidth: 11 },
+                3: { halign: 'center', cellWidth: 18 },
+                4: { cellWidth: 28 },
+                5: { cellWidth: 'auto' },
+                6: { cellWidth: 'auto' },
+                7: { halign: 'center', cellWidth: 21 },
+              },
+              head: [
+                [
+                  'No',
+                  'Tanggal',
+                  'Jam',
+                  'Kelas',
+                  'Mata Pelajaran',
+                  'Materi Pokok',
+                  'Kegiatan Pembelajaran',
+                  'H/S/I/A/D',
+                ],
               ],
-            ],
-            body:
-              classJournals.length === 0
-                ? [['-', '-', '-', cls, subjFilter || '-', `Belum ada data jurnal untuk kelas ${cls}${subjFilter ? ` (${subjFilter})` : ''}`, '-', '-']]
-                : classJournals.map((j, idx) => {
-                    const sum = summarizeJournalRow(j);
-                    return [
-                      idx + 1,
-                      formatShortDateId(j.date),
-                      j.jamKe,
-                      j.className,
-                      j.subject,
-                      j.topic,
-                      j.activity,
-                      `${sum.counts.H}/${sum.counts.S}/${sum.counts.I}/${sum.counts.A}/${sum.counts.D}`,
-                    ];
-                  }),
-          });
-          cursorY =
-            (doc as unknown as { lastAutoTable: { finalY: number } }).lastAutoTable.finalY + 8;
+              body:
+                classJournals.length === 0
+                  ? [['-', '-', '-', cls, subjFilter || '-', `Belum ada data jurnal untuk kelas ${cls}${subjFilter ? ` (${subjFilter})` : ''}`, '-', '-']]
+                  : classJournals.map((j, idx) => {
+                      const sum = summarizeJournalRow(j);
+                      return [
+                        idx + 1,
+                        formatShortDateId(j.date),
+                        j.jamKe,
+                        j.className,
+                        j.subject,
+                        j.topic,
+                        j.activity,
+                        `${sum.counts.H}/${sum.counts.S}/${sum.counts.I}/${sum.counts.A}/${sum.counts.D}`,
+                      ];
+                    }),
+            },
+            true
+          );
+          cursorY += 2;
         }
 
         if (sheet.reportType === 'attendance' && cls) {
@@ -3895,64 +3983,85 @@ export function ReportsView({
               ...(chunk.includeSummary ? ['H', 'S', 'I', 'A', 'D', '%'] : []),
             ];
 
-            autoTable(doc, {
-              startY: cursorY,
-              margin: { left: marginX, right: marginX, top: 14, bottom: 14 },
-              horizontalPageBreak: chunk.items.length > 12,
-              horizontalPageBreakRepeat: chunk.items.length > 12 ? [0, 1, 2, 3] : undefined,
-              styles: { ...commonTableStyles, fontSize: 7.5, cellPadding: 1.2 },
-              headStyles: commonHeadStyles,
-              columnStyles: {
-                0: { halign: 'center', cellWidth: 7.5 },
-                1: { cellWidth: 'wrap' },
-                2: { cellWidth: 'wrap' },
-                3: { cellWidth: Math.min(nameMaxMm, 52) },
-              },
-              head: [headRow],
-              body:
-                classStudents.length === 0
-                  ? [['-', '-', '-', 'Belum ada siswa di kelas ini']]
-                  : classStudents.map((st, idx) => {
-                      const totalCounts: Record<AttendanceStatus, number> = {
-                        H: 0,
-                        S: 0,
-                        I: 0,
-                        A: 0,
-                        D: 0,
-                      };
-                      if (chunk.includeSummary) {
-                        classJournals.forEach((j) => {
-                          const code = j.attendance[st.id]?.status ?? 'H';
-                          totalCounts[code] += 1;
-                        });
-                      }
-                      const cells = chunk.items.map((j) => j.attendance[st.id]?.status ?? 'H');
-                      const pct =
-                        classJournals.length > 0
-                          ? `${((totalCounts.H / classJournals.length) * 100).toFixed(0)}%`
-                          : '-';
-                      return [
-                        idx + 1,
-                        st.nis,
-                        st.nisn || '-',
-                        st.name,
-                        ...cells,
-                        ...(chunk.includeSummary
-                          ? [
-                              totalCounts.H,
-                              totalCounts.S,
-                              totalCounts.I,
-                              totalCounts.A,
-                              totalCounts.D,
-                              pct,
-                            ]
-                          : []),
-                      ];
-                    }),
-            });
+            const attColStyles: Record<number, { halign?: 'left' | 'center' | 'right'; cellWidth?: number | 'auto' | 'wrap' }> = {
+              0: { halign: 'center', cellWidth: 7.5 },
+              1: { halign: 'center', cellWidth: 16.5 },
+              2: { halign: 'center', cellWidth: 24 },
+              3: { cellWidth: 'auto' },
+            };
+            for (let ci = 0; ci < chunk.items.length; ci++) {
+              attColStyles[4 + ci] = { halign: 'center', cellWidth: 9.2 };
+            }
+            if (chunk.includeSummary) {
+              const baseSum = 4 + chunk.items.length;
+              attColStyles[baseSum] = { halign: 'center', cellWidth: 6.5 };
+              attColStyles[baseSum + 1] = { halign: 'center', cellWidth: 6.5 };
+              attColStyles[baseSum + 2] = { halign: 'center', cellWidth: 6.5 };
+              attColStyles[baseSum + 3] = { halign: 'center', cellWidth: 6.5 };
+              attColStyles[baseSum + 4] = { halign: 'center', cellWidth: 6.5 };
+              attColStyles[baseSum + 5] = { halign: 'right', cellWidth: 10.5 };
+            }
+            const attFixedWidth =
+              7.5 +
+              16.5 +
+              24 +
+              chunk.items.length * 9.2 +
+              (chunk.includeSummary ? 43 : 0);
+            const needHorizBreak = attFixedWidth + Math.min(nameMaxMm, 44) > usableWidth + 1;
 
-            cursorY =
-              (doc as unknown as { lastAutoTable: { finalY: number } }).lastAutoTable.finalY + 6;
+            runTableWithSigGuard(
+              {
+                startY: cursorY,
+                margin: { left: marginX, right: marginX, top: 14, bottom: 14 },
+                horizontalPageBreak: needHorizBreak,
+                horizontalPageBreakRepeat: needHorizBreak ? [0, 1, 2, 3] : undefined,
+                styles: { ...commonTableStyles, fontSize: 7.5, cellPadding: 1.2 },
+                headStyles: commonHeadStyles,
+                columnStyles: attColStyles,
+                head: [headRow],
+                body:
+                  classStudents.length === 0
+                    ? [['-', '-', '-', 'Belum ada siswa di kelas ini']]
+                    : classStudents.map((st, idx) => {
+                        const totalCounts: Record<AttendanceStatus, number> = {
+                          H: 0,
+                          S: 0,
+                          I: 0,
+                          A: 0,
+                          D: 0,
+                        };
+                        if (chunk.includeSummary) {
+                          classJournals.forEach((j) => {
+                            const code = j.attendance[st.id]?.status ?? 'H';
+                            totalCounts[code] += 1;
+                          });
+                        }
+                        const cells = chunk.items.map((j) => j.attendance[st.id]?.status ?? 'H');
+                        const pct =
+                          classJournals.length > 0
+                            ? `${((totalCounts.H / classJournals.length) * 100).toFixed(0)}%`
+                            : '-';
+                        return [
+                          idx + 1,
+                          st.nis,
+                          st.nisn || '-',
+                          st.name,
+                          ...cells,
+                          ...(chunk.includeSummary
+                            ? [
+                                totalCounts.H,
+                                totalCounts.S,
+                                totalCounts.I,
+                                totalCounts.A,
+                                totalCounts.D,
+                                pct,
+                              ]
+                            : []),
+                        ];
+                      }),
+              },
+              chunkIdx === attChunks.length - 1
+            );
 
             if (chunkIdx < attChunks.length - 1) {
               doc.setFont(pdfFont, 'italic');
@@ -3976,52 +4085,73 @@ export function ReportsView({
             `Rekap Presensi Bulanan — Kelas ${cls}${subjFilter ? ` (${subjFilter})` : ''}`
           );
           drawEffectiveDaysPdfNote();
-          autoTable(doc, {
-            startY: cursorY,
-            margin: { left: marginX, right: marginX, top: 14, bottom: 14 },
-            horizontalPageBreak: 11 + months.length > 10,
-            horizontalPageBreakRepeat: 11 + months.length > 10 ? [0, 1, 2, 3] : undefined,
-            styles: commonTableStyles,
-            headStyles: commonHeadStyles,
-            head: [
-              [
-                'No',
-                'NIS',
-                'NISN',
-                'Nama Siswa',
-                ...months.map((m) => formatMonthLabelId(m)),
-                'Pertemuan',
-                'H',
-                'S',
-                'I',
-                'A',
-                'D',
-                '% Hadir',
+          const monthlyCols: Record<number, { halign?: 'left' | 'center' | 'right'; cellWidth?: number | 'auto' | 'wrap' }> = {
+            0: { halign: 'center', cellWidth: 7.5 },
+            1: { halign: 'center', cellWidth: 16.5 },
+            2: { halign: 'center', cellWidth: 24 },
+            3: { cellWidth: 'auto' },
+          };
+          const baseMonthly = 4 + months.length;
+          for (let mi = 0; mi < months.length; mi++) {
+            monthlyCols[4 + mi] = { halign: 'center', cellWidth: 16.5 };
+          }
+          monthlyCols[baseMonthly] = { halign: 'center', cellWidth: 22 };
+          for (let si = 1; si <= 5; si++) {
+            monthlyCols[baseMonthly + si] = { halign: 'center', cellWidth: 7.5 };
+          }
+          monthlyCols[baseMonthly + 6] = { halign: 'right', cellWidth: 16 };
+          const monthlyFixedW = 7.5 + 16.5 + 24 + months.length * 16.5 + 22 + 5 * 7.5 + 16;
+          const monthlyNeedsBreak = monthlyFixedW + 40 > usableWidth;
+
+          runTableWithSigGuard(
+            {
+              startY: cursorY,
+              margin: { left: marginX, right: marginX, top: 14, bottom: 14 },
+              horizontalPageBreak: monthlyNeedsBreak,
+              horizontalPageBreakRepeat: monthlyNeedsBreak ? [0, 1, 2, 3] : undefined,
+              styles: commonTableStyles,
+              headStyles: commonHeadStyles,
+              columnStyles: monthlyCols,
+              head: [
+                [
+                  'No',
+                  'NIS',
+                  'NISN',
+                  'Nama Siswa',
+                  ...months.map((m) => formatMonthLabelId(m)),
+                  'Pertemuan',
+                  'H',
+                  'S',
+                  'I',
+                  'A',
+                  'D',
+                  '% Hadir',
+                ],
               ],
-            ],
-            body:
-              rows.length === 0
-                ? [['-', '-', '-', 'Belum ada siswa di kelas ini']]
-                : rows.map((r) => [
-                    r.no,
-                    r.nis,
-                    r.nisn,
-                    r.name,
-                    ...months.map((m) => {
-                      const mc = r.monthCounts[m];
-                      return mc && mc.total > 0 ? `${mc.h}/${mc.total}` : '-';
-                    }),
-                    r.totalMeetings,
-                    r.totals.H,
-                    r.totals.S,
-                    r.totals.I,
-                    r.totals.A,
-                    r.totals.D,
-                    r.pct !== null ? `${r.pct.toFixed(0)}%` : '-',
-                  ]),
-          });
-          cursorY =
-            (doc as unknown as { lastAutoTable: { finalY: number } }).lastAutoTable.finalY + 8;
+              body:
+                rows.length === 0
+                  ? [['-', '-', '-', 'Belum ada siswa di kelas ini']]
+                  : rows.map((r) => [
+                      r.no,
+                      r.nis,
+                      r.nisn,
+                      r.name,
+                      ...months.map((m) => {
+                        const mc = r.monthCounts[m];
+                        return mc && mc.total > 0 ? `${mc.h}/${mc.total}` : '-';
+                      }),
+                      r.totalMeetings,
+                      r.totals.H,
+                      r.totals.S,
+                      r.totals.I,
+                      r.totals.A,
+                      r.totals.D,
+                      r.pct !== null ? `${r.pct.toFixed(0)}%` : '-',
+                    ]),
+            },
+            true
+          );
+          cursorY += 2;
         }
 
         if (sheet.reportType === 'attendance_monitoring' && cls) {
@@ -4031,9 +4161,22 @@ export function ReportsView({
           );
           autoTable(doc, {
             startY: cursorY,
+            rowPageBreak: 'avoid',
             margin: { left: marginX, right: marginX, top: 14, bottom: 14 },
             styles: commonTableStyles,
             headStyles: commonHeadStyles,
+            columnStyles: {
+              0: { halign: 'center', cellWidth: 8 },
+              1: { halign: 'center', cellWidth: 16.5 },
+              2: { cellWidth: 'auto' },
+              3: { halign: 'center', cellWidth: 18 },
+              4: { halign: 'center', cellWidth: 7.5 },
+              5: { halign: 'center', cellWidth: 7.5 },
+              6: { halign: 'center', cellWidth: 7.5 },
+              7: { halign: 'center', cellWidth: 7.5 },
+              8: { halign: 'center', cellWidth: 11.5 },
+              9: { cellWidth: 'auto' },
+            },
             head: [['No', 'NIS', 'Nama Siswa', 'Kelas', 'S', 'I', 'A', 'D', 'Total', 'Pembinaan']],
             body:
               clsMonitoring.summary.length === 0
@@ -4057,28 +4200,40 @@ export function ReportsView({
           drawSectionTitle(
             `Kronologi Ketidakhadiran (S/I/A/D) — Kelas ${cls}${subjFilter ? ` (${subjFilter})` : ''}`
           );
-          autoTable(doc, {
-            startY: cursorY,
-            margin: { left: marginX, right: marginX, top: 14, bottom: 14 },
-            styles: commonTableStyles,
-            headStyles: commonHeadStyles,
-            head: [['No', 'Tanggal', 'Jam', 'Kelas', 'Mapel', 'Nama Siswa', 'Status', 'Keterangan']],
-            body:
-              clsMonitoring.chronology.length === 0
-                ? [['-', '-', '-', cls, subjFilter || '-', `Belum ada catatan ketidakhadiran di kelas ${cls}${subjFilter ? ` (${subjFilter})` : ''}`, '-', '-']]
-                : clsMonitoring.chronology.map((c, idx) => [
-                    idx + 1,
-                    formatShortDateId(c.date),
-                    c.jamKe,
-                    c.className,
-                    c.subject,
-                    c.studentName,
-                    c.status,
-                    c.note,
-                  ]),
-          });
-          cursorY =
-            (doc as unknown as { lastAutoTable: { finalY: number } }).lastAutoTable.finalY + 8;
+          runTableWithSigGuard(
+            {
+              startY: cursorY,
+              margin: { left: marginX, right: marginX, top: 14, bottom: 14 },
+              styles: commonTableStyles,
+              headStyles: commonHeadStyles,
+              columnStyles: {
+                0: { halign: 'center', cellWidth: 8 },
+                1: { cellWidth: 21 },
+                2: { halign: 'center', cellWidth: 10 },
+                3: { halign: 'center', cellWidth: 15 },
+                4: { cellWidth: 24 },
+                5: { cellWidth: 'auto' },
+                6: { halign: 'center', cellWidth: 12 },
+                7: { cellWidth: 'auto' },
+              },
+              head: [['No', 'Tanggal', 'Jam', 'Kelas', 'Mapel', 'Nama Siswa', 'Status', 'Keterangan']],
+              body:
+                clsMonitoring.chronology.length === 0
+                  ? [['-', '-', '-', cls, subjFilter || '-', `Belum ada catatan ketidakhadiran di kelas ${cls}${subjFilter ? ` (${subjFilter})` : ''}`, '-', '-']]
+                  : clsMonitoring.chronology.map((c, idx) => [
+                      idx + 1,
+                      formatShortDateId(c.date),
+                      c.jamKe,
+                      c.className,
+                      c.subject,
+                      c.studentName,
+                      c.status,
+                      c.note,
+                    ]),
+            },
+            true
+          );
+          cursorY += 2;
         }
 
         if (sheet.reportType === 'grades_daily' && cls) {
@@ -4104,41 +4259,56 @@ export function ReportsView({
               );
               cursorY += 12;
             } else {
-              autoTable(doc, {
-                startY: cursorY,
-                margin: { left: marginX, right: marginX, top: 14, bottom: 14 },
-                horizontalPageBreak: 6 + sessions.length > 10,
-                horizontalPageBreakRepeat: 6 + sessions.length > 10 ? [0, 1, 2, 3] : undefined,
-                styles: commonTableStyles,
-                headStyles: commonHeadStyles,
-                head: [
-                  [
-                    'No',
-                    'NIS',
-                    'NISN',
-                    'Nama Siswa',
-                    ...sessions.map((s) => s.columnLabel),
-                    'Rata-rata',
-                    'Status',
+              const dailyCols: Record<number, { halign?: 'left' | 'center' | 'right'; cellWidth?: number | 'auto' | 'wrap' }> = {
+                0: { halign: 'center', cellWidth: 8 },
+                1: { halign: 'center', cellWidth: 16.5 },
+                2: { halign: 'center', cellWidth: 24 },
+                3: { cellWidth: 'auto' },
+              };
+              for (let si = 0; si < sessions.length; si++) {
+                dailyCols[4 + si] = { halign: 'center', cellWidth: 13.5 };
+              }
+              dailyCols[4 + sessions.length] = { halign: 'right', cellWidth: 16.5 };
+              dailyCols[5 + sessions.length] = { halign: 'center', cellWidth: 18.5 };
+
+              runTableWithSigGuard(
+                {
+                  startY: cursorY,
+                  margin: { left: marginX, right: marginX, top: 14, bottom: 14 },
+                  horizontalPageBreak: 6 + sessions.length > 10,
+                  horizontalPageBreakRepeat: 6 + sessions.length > 10 ? [0, 1, 2, 3] : undefined,
+                  styles: commonTableStyles,
+                  headStyles: commonHeadStyles,
+                  columnStyles: dailyCols,
+                  head: [
+                    [
+                      'No',
+                      'NIS',
+                      'NISN',
+                      'Nama Siswa',
+                      ...sessions.map((s) => s.columnLabel),
+                      'Rata-rata',
+                      'Status',
+                    ],
                   ],
-                ],
-                body:
-                  rows.length === 0
-                    ? [['-', '-', '-', `Belum ada siswa di kelas ${cls}`]]
-                    : rows.map((r) => [
-                        r.no,
-                        r.nis,
-                        r.nisn,
-                        r.name,
-                        ...sessions.map((s) =>
-                          r.scores[s.examType] !== null ? String(r.scores[s.examType]) : '-'
-                        ),
-                        r.avg !== null ? r.avg.toFixed(1) : '-',
-                        r.status,
-                      ]),
-              });
-              cursorY =
-                (doc as unknown as { lastAutoTable: { finalY: number } }).lastAutoTable.finalY + 8;
+                  body:
+                    rows.length === 0
+                      ? [['-', '-', '-', `Belum ada siswa di kelas ${cls}`]]
+                      : rows.map((r) => [
+                          r.no,
+                          r.nis,
+                          r.nisn,
+                          r.name,
+                          ...sessions.map((s) =>
+                            r.scores[s.examType] !== null ? String(r.scores[s.examType]) : '-'
+                          ),
+                          r.avg !== null ? r.avg.toFixed(1) : '-',
+                          r.status,
+                        ]),
+                },
+                true
+              );
+              cursorY += 2;
             }
           }
         }
@@ -4156,31 +4326,46 @@ export function ReportsView({
           } else {
             const { rows, examColumns } = getGradeBlockForClassAndSubject(cls, subjFilter);
             drawSectionTitle(`Rekap Nilai Mapel — Kelas ${cls} (${subjFilter})`);
-            autoTable(doc, {
-              startY: cursorY,
-              margin: { left: marginX, right: marginX, top: 14, bottom: 14 },
-              horizontalPageBreak: 6 + examColumns.length > 10,
-              horizontalPageBreakRepeat: 6 + examColumns.length > 10 ? [0, 1, 2, 3] : undefined,
-              styles: commonTableStyles,
-              headStyles: commonHeadStyles,
-              head: [['No', 'NIS', 'NISN', 'Nama Siswa', ...examColumns, 'Rata-rata', 'Status']],
-              body:
-                rows.length === 0
-                  ? [['-', '-', '-', `Belum ada siswa di kelas ${cls}`]]
-                  : rows.map((r) => [
-                      r.no,
-                      r.nis,
-                      r.nisn,
-                      r.name,
-                      ...examColumns.map((ex) =>
-                        r.scores[ex] !== null ? String(r.scores[ex]) : '-'
-                      ),
-                      r.avg !== null ? r.avg.toFixed(1) : '-',
-                      r.status,
-                    ]),
-            });
-            cursorY =
-              (doc as unknown as { lastAutoTable: { finalY: number } }).lastAutoTable.finalY + 8;
+            const gradeCols: Record<number, { halign?: 'left' | 'center' | 'right'; cellWidth?: number | 'auto' | 'wrap' }> = {
+              0: { halign: 'center', cellWidth: 8 },
+              1: { halign: 'center', cellWidth: 16.5 },
+              2: { halign: 'center', cellWidth: 24 },
+              3: { cellWidth: 'auto' },
+            };
+            for (let ei = 0; ei < examColumns.length; ei++) {
+              gradeCols[4 + ei] = { halign: 'center', cellWidth: 14.5 };
+            }
+            gradeCols[4 + examColumns.length] = { halign: 'right', cellWidth: 16.5 };
+            gradeCols[5 + examColumns.length] = { halign: 'center', cellWidth: 18.5 };
+
+            runTableWithSigGuard(
+              {
+                startY: cursorY,
+                margin: { left: marginX, right: marginX, top: 14, bottom: 14 },
+                horizontalPageBreak: 6 + examColumns.length > 10,
+                horizontalPageBreakRepeat: 6 + examColumns.length > 10 ? [0, 1, 2, 3] : undefined,
+                styles: commonTableStyles,
+                headStyles: commonHeadStyles,
+                columnStyles: gradeCols,
+                head: [['No', 'NIS', 'NISN', 'Nama Siswa', ...examColumns, 'Rata-rata', 'Status']],
+                body:
+                  rows.length === 0
+                    ? [['-', '-', '-', `Belum ada siswa di kelas ${cls}`]]
+                    : rows.map((r) => [
+                        r.no,
+                        r.nis,
+                        r.nisn,
+                        r.name,
+                        ...examColumns.map((ex) =>
+                          r.scores[ex] !== null ? String(r.scores[ex]) : '-'
+                        ),
+                        r.avg !== null ? r.avg.toFixed(1) : '-',
+                        r.status,
+                      ]),
+              },
+              true
+            );
+            cursorY += 2;
           }
         }
 
@@ -4200,120 +4385,178 @@ export function ReportsView({
             drawSectionTitle(
               `Ketuntasan & Remedial (< KKM 75) — ${cls} (${subjFilter}) · Daya Serap: ${dayaLabel} (${rem.tuntasCount}/${rem.assessedCount})`
             );
-            autoTable(doc, {
-              startY: cursorY,
-              margin: { left: marginX, right: marginX, top: 14, bottom: 14 },
-              styles: commonTableStyles,
-              headStyles: commonHeadStyles,
-              head: [
-                [
-                  'No',
-                  'NIS',
-                  'Nama Siswa',
-                  'Max',
-                  'Min',
-                  'Komponen < KKM',
-                  'Rata-rata',
-                  'Selisih',
-                  'Rekomendasi',
+            runTableWithSigGuard(
+              {
+                startY: cursorY,
+                margin: { left: marginX, right: marginX, top: 14, bottom: 14 },
+                styles: commonTableStyles,
+                headStyles: commonHeadStyles,
+                columnStyles: {
+                  0: { halign: 'center', cellWidth: 8 },
+                  1: { halign: 'center', cellWidth: 16.5 },
+                  2: { cellWidth: 'auto' },
+                  3: { halign: 'center', cellWidth: 11 },
+                  4: { halign: 'center', cellWidth: 11 },
+                  5: { cellWidth: 'auto' },
+                  6: { halign: 'right', cellWidth: 16.5 },
+                  7: { halign: 'right', cellWidth: 14 },
+                  8: { cellWidth: 'auto' },
+                },
+                head: [
+                  [
+                    'No',
+                    'NIS',
+                    'Nama Siswa',
+                    'Max',
+                    'Min',
+                    'Komponen < KKM',
+                    'Rata-rata',
+                    'Selisih',
+                    'Rekomendasi',
+                  ],
                 ],
-              ],
-              body:
-                rem.assessedCount === 0
-                  ? [['-', '-', `Belum ada nilai tercatat untuk kelas ${cls} (${subjFilter})`, '-', '-', '-', '-', '-', '-']]
-                  : rem.remedialList.length === 0
-                  ? [['-', '-', 'Seluruh siswa yang dinilai sudah tuntas (>= KKM 75)', '-', '-', '-', '-', '-', '-']]
-                  : rem.remedialList.map((r) => [
-                      r.no,
-                      r.nis,
-                      r.name,
-                      r.maxScore,
-                      r.minScore,
-                      r.belowItems,
-                      r.avg.toFixed(1),
-                      `-${r.gap.toFixed(1)}`,
-                      r.rekomendasi,
-                    ]),
-            });
-            cursorY =
-              (doc as unknown as { lastAutoTable: { finalY: number } }).lastAutoTable.finalY + 8;
+                body:
+                  rem.assessedCount === 0
+                    ? [['-', '-', `Belum ada nilai tercatat untuk kelas ${cls} (${subjFilter})`, '-', '-', '-', '-', '-', '-']]
+                    : rem.remedialList.length === 0
+                    ? [['-', '-', 'Seluruh siswa yang dinilai sudah tuntas (>= KKM 75)', '-', '-', '-', '-', '-', '-']]
+                    : rem.remedialList.map((r) => [
+                        r.no,
+                        r.nis,
+                        r.name,
+                        r.maxScore,
+                        r.minScore,
+                        r.belowItems,
+                        r.avg.toFixed(1),
+                        `-${r.gap.toFixed(1)}`,
+                        r.rekomendasi,
+                      ]),
+              },
+              true
+            );
+            cursorY += 2;
           }
         }
 
         if (sheet.reportType === 'grades_leger' && cls) {
           const { subjects, rows } = getCombinedLegerForClass(cls);
           drawSectionTitle(`Leger Gabungan Kelas & Peringkat — Kelas ${cls}`);
-          autoTable(doc, {
-            startY: cursorY,
-            margin: { left: marginX, right: marginX, top: 14, bottom: 14 },
-            horizontalPageBreak: 6 + subjects.length > 10,
-            horizontalPageBreakRepeat: 6 + subjects.length > 10 ? [0, 1, 2] : undefined,
-            styles: { ...commonTableStyles, fontSize: 7.5 },
-            headStyles: commonHeadStyles,
-            head: [['Rank', 'NIS', 'Nama Siswa', ...subjects, 'Jumlah', 'Rata-rata', 'Status']],
-            body:
-              rows.length === 0
-                ? [['-', '-', `Belum ada siswa di kelas ${cls}`]]
-                : rows.map((r) => [
-                    r.rank ?? '-',
-                    r.nis,
-                    r.name,
-                    ...subjects.map((s) =>
-                      r.subjAvgs[s] !== null ? (r.subjAvgs[s] as number).toFixed(1) : '-'
-                    ),
-                    r.totalScore !== null ? r.totalScore.toFixed(1) : '-',
-                    r.overallAvg !== null ? r.overallAvg.toFixed(1) : '-',
-                    r.status,
-                  ]),
-          });
-          cursorY =
-            (doc as unknown as { lastAutoTable: { finalY: number } }).lastAutoTable.finalY + 8;
+          const legerCols: Record<number, { halign?: 'left' | 'center' | 'right'; cellWidth?: number | 'auto' | 'wrap' }> = {
+            0: { halign: 'center', cellWidth: 10 },
+            1: { halign: 'center', cellWidth: 16.5 },
+            2: { cellWidth: 'auto' },
+          };
+          for (let si = 0; si < subjects.length; si++) {
+            legerCols[3 + si] = { halign: 'center', cellWidth: 14.5 };
+          }
+          legerCols[3 + subjects.length] = { halign: 'right', cellWidth: 15 };
+          legerCols[4 + subjects.length] = { halign: 'right', cellWidth: 16 };
+          legerCols[5 + subjects.length] = { halign: 'center', cellWidth: 17 };
+
+          runTableWithSigGuard(
+            {
+              startY: cursorY,
+              margin: { left: marginX, right: marginX, top: 14, bottom: 14 },
+              horizontalPageBreak: 6 + subjects.length > 10,
+              horizontalPageBreakRepeat: 6 + subjects.length > 10 ? [0, 1, 2] : undefined,
+              styles: { ...commonTableStyles, fontSize: 7.5 },
+              headStyles: commonHeadStyles,
+              columnStyles: legerCols,
+              head: [['Rank', 'NIS', 'Nama Siswa', ...subjects, 'Jumlah', 'Rata-rata', 'Status']],
+              body:
+                rows.length === 0
+                  ? [['-', '-', `Belum ada siswa di kelas ${cls}`]]
+                  : rows.map((r) => [
+                      r.rank ?? '-',
+                      r.nis,
+                      r.name,
+                      ...subjects.map((s) =>
+                        r.subjAvgs[s] !== null ? (r.subjAvgs[s] as number).toFixed(1) : '-'
+                      ),
+                      r.totalScore !== null ? r.totalScore.toFixed(1) : '-',
+                      r.overallAvg !== null ? r.overallAvg.toFixed(1) : '-',
+                      r.status,
+                    ]),
+            },
+            true
+          );
+          cursorY += 2;
         }
 
         if (sheet.reportType === 'students_roster' && cls) {
           const clsStudents = getRosterStudentsForClass(cls);
           drawSectionTitle(`Daftar Peserta Didik & Wali Kelas — Kelas ${cls} (${clsStudents.length} Siswa)`);
-          autoTable(doc, {
-            startY: cursorY,
-            margin: { left: marginX, right: marginX, top: 14, bottom: 14 },
-            horizontalPageBreak: true,
-            horizontalPageBreakRepeat: [0, 1, 2],
-            styles: { ...commonTableStyles, fontSize: 7.5 },
-            headStyles: commonHeadStyles,
-            head: [
-              [
-                'No',
-                'NIS / NISN',
-                'Nama Siswa',
-                'L/P',
-                'Kelas',
-                'Abs',
-                'TTL',
-                'No. HP',
-                'Wali Kelas',
-                'Guru BK',
-                'Status',
+          const rosterWide = usableWidth >= 230;
+          runTableWithSigGuard(
+            {
+              startY: cursorY,
+              margin: { left: marginX, right: marginX, top: 14, bottom: 14 },
+              horizontalPageBreak: !rosterWide,
+              horizontalPageBreakRepeat: !rosterWide ? [0, 1, 2] : undefined,
+              styles: { ...commonTableStyles, fontSize: 7.5 },
+              headStyles: commonHeadStyles,
+              columnStyles: rosterWide
+                ? {
+                    0: { halign: 'center', cellWidth: 8 },
+                    1: { halign: 'center', cellWidth: 25 },
+                    2: { cellWidth: 'auto' },
+                    3: { halign: 'center', cellWidth: 8.5 },
+                    4: { halign: 'center', cellWidth: 22 },
+                    5: { halign: 'center', cellWidth: 8.5 },
+                    6: { cellWidth: 38 },
+                    7: { halign: 'center', cellWidth: 24 },
+                    8: { cellWidth: 36 },
+                    9: { cellWidth: 34 },
+                    10: { halign: 'center', cellWidth: 14 },
+                  }
+                : {
+                    0: { halign: 'center', cellWidth: 7 },
+                    1: { halign: 'center', cellWidth: 22 },
+                    2: { cellWidth: 'auto' },
+                    3: { halign: 'center', cellWidth: 7.5 },
+                    4: { halign: 'center', cellWidth: 15 },
+                    5: { halign: 'center', cellWidth: 7.5 },
+                    6: { cellWidth: 26 },
+                    7: { halign: 'center', cellWidth: 21 },
+                    8: { cellWidth: 25 },
+                    9: { cellWidth: 24 },
+                    10: { halign: 'center', cellWidth: 12 },
+                  },
+              head: [
+                [
+                  'No',
+                  'NIS / NISN',
+                  'Nama Siswa',
+                  'L/P',
+                  'Kelas',
+                  'Abs',
+                  'TTL',
+                  'No. HP',
+                  'Wali Kelas',
+                  'Guru BK',
+                  'Status',
+                ],
               ],
-            ],
-            body:
-              clsStudents.length === 0
-                ? [['-', '-', `Belum ada data peserta didik di kelas ${cls}`]]
-                : clsStudents.map((st, idx) => [
-                    idx + 1,
-                    `${st.nis} / ${st.nisn || '-'}`,
-                    st.name,
-                    st.gender,
-                    st.className !== cls ? `${cls} (Asal: ${st.className})` : st.className,
-                    st.absentNo || '-',
-                    formatBirthPlaceDate(st.birthPlace, st.birthDate),
-                    st.phone || '-',
-                    st.homeroomTeacher || '-',
-                    st.counselorTeacher || '-',
-                    st.status,
-                  ]),
-          });
-          cursorY =
-            (doc as unknown as { lastAutoTable: { finalY: number } }).lastAutoTable.finalY + 8;
+              body:
+                clsStudents.length === 0
+                  ? [['-', '-', `Belum ada data peserta didik di kelas ${cls}`]]
+                  : clsStudents.map((st, idx) => [
+                      idx + 1,
+                      `${st.nis} / ${st.nisn || '-'}`,
+                      st.name,
+                      st.gender,
+                      st.className !== cls ? `${cls} (Asal: ${st.className})` : st.className,
+                      st.absentNo || '-',
+                      formatBirthPlaceDate(st.birthPlace, st.birthDate),
+                      st.phone || '-',
+                      st.homeroomTeacher || '-',
+                      st.counselorTeacher || '-',
+                      st.status,
+                    ]),
+            },
+            true
+          );
+          cursorY += 2;
         }
 
         if (sheet.reportType === 'teacher_activity') {
@@ -4321,9 +4564,22 @@ export function ReportsView({
           drawEffectiveDaysPdfNote();
           autoTable(doc, {
             startY: cursorY,
+            rowPageBreak: 'avoid',
             margin: { left: marginX, right: marginX, top: 14, bottom: 14 },
-            styles: commonTableStyles,
+            styles: { ...commonTableStyles, fontSize: 7.5 },
             headStyles: commonHeadStyles,
+            columnStyles: {
+              0: { halign: 'center', cellWidth: 7.5 },
+              1: { halign: 'center', cellWidth: 30 },
+              2: { cellWidth: 33 },
+              3: { cellWidth: 'auto' },
+              4: { halign: 'center', cellWidth: 11.5 },
+              5: { halign: 'center', cellWidth: 11.5 },
+              6: { halign: 'center', cellWidth: 12.5 },
+              7: { halign: 'center', cellWidth: 11.5 },
+              8: { halign: 'right', cellWidth: 14 },
+              9: { halign: 'center', cellWidth: 20 },
+            },
             head: [
               [
                 'No',
@@ -4355,27 +4611,38 @@ export function ReportsView({
             (doc as unknown as { lastAutoTable: { finalY: number } }).lastAutoTable.finalY + 6;
 
           drawSectionTitle('Riwayat Pelaksanaan KBM Terbaru');
-          autoTable(doc, {
-            startY: cursorY,
-            margin: { left: marginX, right: marginX, top: 14, bottom: 14 },
-            styles: commonTableStyles,
-            headStyles: commonHeadStyles,
-            head: [['No', 'Tanggal', 'Jam', 'Kelas', 'Mata Pelajaran', 'Materi Pokok', '% Hadir']],
-            body:
-              teacherActivityData.recentKbm.length === 0
-                ? [['-', '-', '-', '-', '-', 'Belum ada riwayat KBM pada periode filter ini', '-']]
-                : teacherActivityData.recentKbm.map((r) => [
-                    r.no,
-                    formatShortDateId(r.date),
-                    r.jamKe,
-                    r.className,
-                    r.subject,
-                    r.topic,
-                    `${r.pct.toFixed(0)}%`,
-                  ]),
-          });
-          cursorY =
-            (doc as unknown as { lastAutoTable: { finalY: number } }).lastAutoTable.finalY + 8;
+          runTableWithSigGuard(
+            {
+              startY: cursorY,
+              margin: { left: marginX, right: marginX, top: 14, bottom: 14 },
+              styles: commonTableStyles,
+              headStyles: commonHeadStyles,
+              columnStyles: {
+                0: { halign: 'center', cellWidth: 8 },
+                1: { cellWidth: 21 },
+                2: { halign: 'center', cellWidth: 11 },
+                3: { halign: 'center', cellWidth: 16 },
+                4: { cellWidth: 28 },
+                5: { cellWidth: 'auto' },
+                6: { halign: 'right', cellWidth: 14 },
+              },
+              head: [['No', 'Tanggal', 'Jam', 'Kelas', 'Mata Pelajaran', 'Materi Pokok', '% Hadir']],
+              body:
+                teacherActivityData.recentKbm.length === 0
+                  ? [['-', '-', '-', '-', '-', 'Belum ada riwayat KBM pada periode filter ini', '-']]
+                  : teacherActivityData.recentKbm.map((r) => [
+                      r.no,
+                      formatShortDateId(r.date),
+                      r.jamKe,
+                      r.className,
+                      r.subject,
+                      r.topic,
+                      `${r.pct.toFixed(0)}%`,
+                    ]),
+            },
+            true
+          );
+          cursorY += 2;
         }
 
         if (sheet.reportType === 'charts') {
@@ -4433,13 +4700,7 @@ export function ReportsView({
 
         // Signature Block matching Preview & sigPos 1:1 on each sheet
         if (showTtdKepsek || showTtdGuru) {
-          const neededH =
-            sigPos.preset === 'kiri' || sigPos.preset === 'kanan'
-              ? 76
-              : sigPos.preset === 'bebas'
-              ? Math.max(48, Math.max(sigPos.principalY, sigPos.teacherY) * PX_TO_MM + 42)
-              : 48;
-          if (cursorY > pageHeight - neededH) {
+          if (cursorY > pageHeight - neededSigH) {
             doc.addPage(paperCfg.jsPdfFormat, sheetOrient);
             cursorY = 14;
           }
@@ -7851,9 +8112,9 @@ export function ReportsView({
                 };
 
                 const freeMinHeight = Math.max(
-                  215,
+                  155,
                   Math.max(sigPos.principalY, sigPos.teacherY) +
-                    Math.max(155, kepsekSigSizePx + 100, guruSigSizePx + 100, stampSizePx + 100)
+                    Math.max(130, kepsekSigSizePx + 78, guruSigSizePx + 78, stampSizePx + 78)
                 );
 
                 return (
@@ -7861,7 +8122,7 @@ export function ReportsView({
                     data-sig-zone="true"
                     onClick={() => setSelectedMedia(null)}
                     className="print-avoid-break group/sigzone relative"
-                    style={{ marginTop: '24px', paddingTop: '8px' }}
+                    style={{ marginTop: '16px', paddingTop: '6px' }}
                   >
                     {/* Preview-only Interactive Free Drag & Resize Bar (excluded from Print, PDF, Word) */}
                     <div
@@ -8107,11 +8368,11 @@ export function ReportsView({
                           <table data-layout-table="true" style={{ width: '100%', borderCollapse: 'collapse' }}>
                             <tbody>
                               <tr>
-                                <td style={{ width: '50%', verticalAlign: 'top', paddingLeft: '16px', border: 'none' }}>
+                                <td style={{ width: '50%', verticalAlign: 'top', paddingLeft: '12px', border: 'none' }}>
                                   {showTtdGuru && renderInteractiveBlock('guru')}
                                 </td>
-                                <td style={{ width: '50%', verticalAlign: 'top', paddingLeft: '18%', border: 'none' }}>
-                                  {showTtdKepsek && renderInteractiveBlock('kepsek')}
+                                <td style={{ width: '50%', verticalAlign: 'top', textAlign: 'right', paddingRight: '12px', border: 'none' }}>
+                                  {showTtdKepsek && renderInteractiveBlock('kepsek', { display: 'inline-block', textAlign: 'left' })}
                                 </td>
                               </tr>
                             </tbody>
@@ -8120,11 +8381,11 @@ export function ReportsView({
                           <table data-layout-table="true" style={{ width: '100%', borderCollapse: 'collapse' }}>
                             <tbody>
                               <tr>
-                                <td style={{ width: '50%', verticalAlign: 'top', paddingLeft: '16px', border: 'none' }}>
+                                <td style={{ width: '50%', verticalAlign: 'top', paddingLeft: '12px', border: 'none' }}>
                                   {showTtdKepsek && renderInteractiveBlock('kepsek')}
                                 </td>
-                                <td style={{ width: '50%', verticalAlign: 'top', paddingLeft: '18%', border: 'none' }}>
-                                  {showTtdGuru && renderInteractiveBlock('guru')}
+                                <td style={{ width: '50%', verticalAlign: 'top', textAlign: 'right', paddingRight: '12px', border: 'none' }}>
+                                  {showTtdGuru && renderInteractiveBlock('guru', { display: 'inline-block', textAlign: 'left' })}
                                 </td>
                               </tr>
                             </tbody>
@@ -8824,14 +9085,14 @@ export function ReportsView({
                         <table className="report-data-table" style={{ width: '100%', borderCollapse: 'collapse', fontSize: '8pt' }}>
                           <thead>
                             <tr style={{ backgroundColor: '#f1f5f9' }}>
-                              <th style={{ border: '1px solid #000', padding: '5px 6px', textAlign: 'center', width: '30px' }}>No</th>
-                              <th style={{ border: '1px solid #000', padding: '5px 6px', whiteSpace: 'nowrap' }}>Tanggal</th>
-                              <th style={{ border: '1px solid #000', padding: '5px 6px', textAlign: 'center', whiteSpace: 'nowrap' }}>Jam</th>
-                              <th style={{ border: '1px solid #000', padding: '5px 6px', whiteSpace: 'nowrap' }}>Kelas</th>
-                              <th style={{ border: '1px solid #000', padding: '5px 6px', whiteSpace: 'nowrap' }}>Mata Pelajaran</th>
+                              <th data-nowrap="true" style={{ border: '1px solid #000', padding: '5px 4px', textAlign: 'center', width: '28px' }}>No</th>
+                              <th data-nowrap="true" style={{ border: '1px solid #000', padding: '5px 6px', whiteSpace: 'nowrap', width: '74px' }}>Tanggal</th>
+                              <th data-nowrap="true" style={{ border: '1px solid #000', padding: '5px 4px', textAlign: 'center', whiteSpace: 'nowrap', width: '38px' }}>Jam</th>
+                              <th data-nowrap="true" style={{ border: '1px solid #000', padding: '5px 6px', textAlign: 'center', whiteSpace: 'nowrap', width: '56px' }}>Kelas</th>
+                              <th style={{ border: '1px solid #000', padding: '5px 6px', width: '105px' }}>Mata Pelajaran</th>
                               <th style={{ border: '1px solid #000', padding: '5px 6px' }}>Materi Pokok</th>
                               <th style={{ border: '1px solid #000', padding: '5px 6px' }}>Kegiatan Pembelajaran</th>
-                              <th style={{ border: '1px solid #000', padding: '5px 6px', textAlign: 'center', whiteSpace: 'nowrap' }}>H/S/I/A/D</th>
+                              <th data-nowrap="true" style={{ border: '1px solid #000', padding: '5px 6px', textAlign: 'center', whiteSpace: 'nowrap', width: '74px' }}>H/S/I/A/D</th>
                             </tr>
                           </thead>
                           <tbody>
@@ -8846,24 +9107,24 @@ export function ReportsView({
                                 const sum = summarizeJournalRow(j);
                                 return (
                                   <tr key={j.id}>
-                                    <td style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'center' }} className="tabular-nums">
+                                    <td data-nowrap="true" style={{ border: '1px solid #000', padding: '4px', textAlign: 'center' }} className="tabular-nums">
                                       {idx + 1}
                                     </td>
-                                    <td style={{ border: '1px solid #000', padding: '4px 6px', whiteSpace: 'nowrap' }} className="tabular-nums">
+                                    <td data-nowrap="true" style={{ border: '1px solid #000', padding: '4px 6px', whiteSpace: 'nowrap' }} className="tabular-nums">
                                       {formatShortDateId(j.date)}
                                     </td>
-                                    <td style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'center' }} className="tabular-nums">
+                                    <td data-nowrap="true" style={{ border: '1px solid #000', padding: '4px', textAlign: 'center' }} className="tabular-nums">
                                       {j.jamKe}
                                     </td>
-                                    <td style={{ border: '1px solid #000', padding: '4px 6px', whiteSpace: 'nowrap', fontWeight: 600 }}>
+                                    <td data-nowrap="true" style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'center', whiteSpace: 'nowrap', fontWeight: 600 }}>
                                       {j.className}
                                     </td>
-                                    <td style={{ border: '1px solid #000', padding: '4px 6px', whiteSpace: 'nowrap' }}>
+                                    <td style={{ border: '1px solid #000', padding: '4px 6px' }}>
                                       {j.subject}
                                     </td>
                                     <td style={{ border: '1px solid #000', padding: '4px 6px' }}>{j.topic}</td>
                                     <td style={{ border: '1px solid #000', padding: '4px 6px' }}>{j.activity}</td>
-                                    <td style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'center', whiteSpace: 'nowrap' }} className="tabular-nums">
+                                    <td data-nowrap="true" style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'center', whiteSpace: 'nowrap' }} className="tabular-nums">
                                       {sum.counts.H}/{sum.counts.S}/{sum.counts.I}/{sum.counts.A}/{sum.counts.D}
                                     </td>
                                   </tr>
@@ -8902,22 +9163,22 @@ export function ReportsView({
                         <table className="report-data-table" style={{ width: '100%', borderCollapse: 'collapse', fontSize: '8pt' }}>
                           <thead>
                             <tr style={{ backgroundColor: '#f1f5f9' }}>
-                              <th style={{ border: '1px solid #000', padding: '4px', textAlign: 'center', width: '28px' }}>No</th>
-                              <th style={{ border: '1px solid #000', padding: '4px', whiteSpace: 'nowrap' }}>NIS</th>
-                              <th style={{ border: '1px solid #000', padding: '4px', whiteSpace: 'nowrap' }}>NISN</th>
-                              <th style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'left' }}>Nama Siswa</th>
+                              <th data-nowrap="true" style={{ border: '1px solid #000', padding: '4px', textAlign: 'center', width: '28px' }}>No</th>
+                              <th data-nowrap="true" style={{ border: '1px solid #000', padding: '4px', whiteSpace: 'nowrap' }}>NIS</th>
+                              <th data-nowrap="true" style={{ border: '1px solid #000', padding: '4px', whiteSpace: 'nowrap' }}>NISN</th>
+                              <th style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'left', minWidth: '125px' }}>Nama Siswa</th>
                               {months.map((m) => (
-                                <th key={m} style={{ border: '1px solid #000', padding: '4px', textAlign: 'center', whiteSpace: 'nowrap' }}>
+                                <th key={m} data-nowrap="true" style={{ border: '1px solid #000', padding: '4px', textAlign: 'center', whiteSpace: 'nowrap' }}>
                                   {formatMonthLabelId(m)}
                                 </th>
                               ))}
-                              <th style={{ border: '1px solid #000', padding: '4px', textAlign: 'center', whiteSpace: 'nowrap' }}>Sesi</th>
-                              <th style={{ border: '1px solid #000', padding: '4px', textAlign: 'center' }}>H</th>
-                              <th style={{ border: '1px solid #000', padding: '4px', textAlign: 'center' }}>S</th>
-                              <th style={{ border: '1px solid #000', padding: '4px', textAlign: 'center' }}>I</th>
-                              <th style={{ border: '1px solid #000', padding: '4px', textAlign: 'center' }}>A</th>
-                              <th style={{ border: '1px solid #000', padding: '4px', textAlign: 'center' }}>D</th>
-                              <th style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'right', whiteSpace: 'nowrap' }}>% Hadir</th>
+                              <th data-nowrap="true" style={{ border: '1px solid #000', padding: '4px', textAlign: 'center', whiteSpace: 'nowrap', width: '44px' }}>Sesi</th>
+                              <th data-nowrap="true" style={{ border: '1px solid #000', padding: '4px', textAlign: 'center', width: '26px' }}>H</th>
+                              <th data-nowrap="true" style={{ border: '1px solid #000', padding: '4px', textAlign: 'center', width: '26px' }}>S</th>
+                              <th data-nowrap="true" style={{ border: '1px solid #000', padding: '4px', textAlign: 'center', width: '26px' }}>I</th>
+                              <th data-nowrap="true" style={{ border: '1px solid #000', padding: '4px', textAlign: 'center', width: '26px' }}>A</th>
+                              <th data-nowrap="true" style={{ border: '1px solid #000', padding: '4px', textAlign: 'center', width: '26px' }}>D</th>
+                              <th data-nowrap="true" style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'right', whiteSpace: 'nowrap', width: '46px' }}>% Hadir</th>
                             </tr>
                           </thead>
                           <tbody>
@@ -8930,25 +9191,25 @@ export function ReportsView({
                             ) : (
                               rows.map((r) => (
                                 <tr key={`m-${cls}-${subjFilter || 'all'}-${r.nis}-${r.no}`}>
-                                  <td style={{ border: '1px solid #000', padding: '4px', textAlign: 'center' }} className="tabular-nums">{r.no}</td>
-                                  <td style={{ border: '1px solid #000', padding: '4px', whiteSpace: 'nowrap' }} className="tabular-nums">{r.nis}</td>
-                                  <td style={{ border: '1px solid #000', padding: '4px', whiteSpace: 'nowrap' }} className="tabular-nums">{r.nisn}</td>
-                                  <td style={{ border: '1px solid #000', padding: '4px 6px', whiteSpace: 'nowrap' }}>{r.name}</td>
+                                  <td data-nowrap="true" style={{ border: '1px solid #000', padding: '4px', textAlign: 'center' }} className="tabular-nums">{r.no}</td>
+                                  <td data-nowrap="true" style={{ border: '1px solid #000', padding: '4px', whiteSpace: 'nowrap' }} className="tabular-nums">{r.nis}</td>
+                                  <td data-nowrap="true" style={{ border: '1px solid #000', padding: '4px', whiteSpace: 'nowrap' }} className="tabular-nums">{r.nisn}</td>
+                                  <td style={{ border: '1px solid #000', padding: '4px 6px', wordBreak: 'normal', overflowWrap: 'break-word' }}>{r.name}</td>
                                   {months.map((m) => {
                                     const mc = r.monthCounts[m];
                                     return (
-                                      <td key={m} style={{ border: '1px solid #000', padding: '4px', textAlign: 'center' }} className="tabular-nums">
+                                      <td key={m} data-nowrap="true" style={{ border: '1px solid #000', padding: '4px', textAlign: 'center', whiteSpace: 'nowrap' }} className="tabular-nums">
                                         {mc && mc.total > 0 ? `${mc.h}/${mc.total}` : '-'}
                                       </td>
                                     );
                                   })}
-                                  <td style={{ border: '1px solid #000', padding: '4px', textAlign: 'center' }} className="tabular-nums">{r.totalMeetings}</td>
-                                  <td style={{ border: '1px solid #000', padding: '4px', textAlign: 'center' }}>{r.totals.H}</td>
-                                  <td style={{ border: '1px solid #000', padding: '4px', textAlign: 'center' }}>{r.totals.S}</td>
-                                  <td style={{ border: '1px solid #000', padding: '4px', textAlign: 'center' }}>{r.totals.I}</td>
-                                  <td style={{ border: '1px solid #000', padding: '4px', textAlign: 'center' }}>{r.totals.A}</td>
-                                  <td style={{ border: '1px solid #000', padding: '4px', textAlign: 'center' }}>{r.totals.D}</td>
-                                  <td style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'right', fontWeight: 700 }}>
+                                  <td data-nowrap="true" style={{ border: '1px solid #000', padding: '4px', textAlign: 'center' }} className="tabular-nums">{r.totalMeetings}</td>
+                                  <td data-nowrap="true" style={{ border: '1px solid #000', padding: '4px', textAlign: 'center' }}>{r.totals.H}</td>
+                                  <td data-nowrap="true" style={{ border: '1px solid #000', padding: '4px', textAlign: 'center' }}>{r.totals.S}</td>
+                                  <td data-nowrap="true" style={{ border: '1px solid #000', padding: '4px', textAlign: 'center' }}>{r.totals.I}</td>
+                                  <td data-nowrap="true" style={{ border: '1px solid #000', padding: '4px', textAlign: 'center' }}>{r.totals.A}</td>
+                                  <td data-nowrap="true" style={{ border: '1px solid #000', padding: '4px', textAlign: 'center' }}>{r.totals.D}</td>
+                                  <td data-nowrap="true" style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'right', fontWeight: 700, whiteSpace: 'nowrap' }}>
                                     {r.pct !== null ? `${r.pct.toFixed(0)}%` : '-'}
                                   </td>
                                 </tr>
@@ -8973,16 +9234,16 @@ export function ReportsView({
                           <table className="report-data-table" style={{ width: '100%', borderCollapse: 'collapse', fontSize: '8pt' }}>
                             <thead>
                               <tr style={{ backgroundColor: '#f1f5f9' }}>
-                                <th style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'center', width: '28px' }}>No</th>
-                                <th style={{ border: '1px solid #000', padding: '4px 6px', whiteSpace: 'nowrap' }}>NIS</th>
-                                <th style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'left' }}>Nama Siswa</th>
-                                <th style={{ border: '1px solid #000', padding: '4px 6px', whiteSpace: 'nowrap' }}>Kelas</th>
-                                <th style={{ border: '1px solid #000', padding: '4px', textAlign: 'center' }}>S</th>
-                                <th style={{ border: '1px solid #000', padding: '4px', textAlign: 'center' }}>I</th>
-                                <th style={{ border: '1px solid #000', padding: '4px', textAlign: 'center' }}>A</th>
-                                <th style={{ border: '1px solid #000', padding: '4px', textAlign: 'center' }}>D</th>
-                                <th style={{ border: '1px solid #000', padding: '4px', textAlign: 'center' }}>Total</th>
-                                <th style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'left', whiteSpace: 'nowrap' }}>Status Pembinaan</th>
+                                <th data-nowrap="true" style={{ border: '1px solid #000', padding: '4px', textAlign: 'center', width: '28px' }}>No</th>
+                                <th data-nowrap="true" style={{ border: '1px solid #000', padding: '4px 6px', whiteSpace: 'nowrap' }}>NIS</th>
+                                <th style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'left', minWidth: '130px' }}>Nama Siswa</th>
+                                <th data-nowrap="true" style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'center', whiteSpace: 'nowrap', width: '56px' }}>Kelas</th>
+                                <th data-nowrap="true" style={{ border: '1px solid #000', padding: '4px', textAlign: 'center', width: '26px' }}>S</th>
+                                <th data-nowrap="true" style={{ border: '1px solid #000', padding: '4px', textAlign: 'center', width: '26px' }}>I</th>
+                                <th data-nowrap="true" style={{ border: '1px solid #000', padding: '4px', textAlign: 'center', width: '26px' }}>A</th>
+                                <th data-nowrap="true" style={{ border: '1px solid #000', padding: '4px', textAlign: 'center', width: '26px' }}>D</th>
+                                <th data-nowrap="true" style={{ border: '1px solid #000', padding: '4px', textAlign: 'center', width: '36px' }}>Total</th>
+                                <th style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'left' }}>Status Pembinaan</th>
                               </tr>
                             </thead>
                             <tbody>
@@ -8995,16 +9256,16 @@ export function ReportsView({
                               ) : (
                                 clsMonitoring.summary.map((it, idx) => (
                                   <tr key={it.studentId}>
-                                    <td style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'center' }}>{idx + 1}</td>
-                                    <td style={{ border: '1px solid #000', padding: '4px 6px', whiteSpace: 'nowrap' }}>{it.nis}</td>
-                                    <td style={{ border: '1px solid #000', padding: '4px 6px', whiteSpace: 'nowrap' }}>{it.name}</td>
-                                    <td style={{ border: '1px solid #000', padding: '4px 6px', whiteSpace: 'nowrap' }}>{it.className}</td>
-                                    <td style={{ border: '1px solid #000', padding: '4px', textAlign: 'center' }}>{it.S}</td>
-                                    <td style={{ border: '1px solid #000', padding: '4px', textAlign: 'center' }}>{it.I}</td>
-                                    <td style={{ border: '1px solid #000', padding: '4px', textAlign: 'center', fontWeight: 700 }}>{it.A}</td>
-                                    <td style={{ border: '1px solid #000', padding: '4px', textAlign: 'center' }}>{it.D}</td>
-                                    <td style={{ border: '1px solid #000', padding: '4px', textAlign: 'center', fontWeight: 700 }}>{it.total}</td>
-                                    <td style={{ border: '1px solid #000', padding: '4px 6px', whiteSpace: 'nowrap' }}>{it.action}</td>
+                                    <td data-nowrap="true" style={{ border: '1px solid #000', padding: '4px', textAlign: 'center' }}>{idx + 1}</td>
+                                    <td data-nowrap="true" style={{ border: '1px solid #000', padding: '4px 6px', whiteSpace: 'nowrap' }}>{it.nis}</td>
+                                    <td style={{ border: '1px solid #000', padding: '4px 6px', wordBreak: 'normal', overflowWrap: 'break-word' }}>{it.name}</td>
+                                    <td data-nowrap="true" style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'center', whiteSpace: 'nowrap' }}>{it.className}</td>
+                                    <td data-nowrap="true" style={{ border: '1px solid #000', padding: '4px', textAlign: 'center' }}>{it.S}</td>
+                                    <td data-nowrap="true" style={{ border: '1px solid #000', padding: '4px', textAlign: 'center' }}>{it.I}</td>
+                                    <td data-nowrap="true" style={{ border: '1px solid #000', padding: '4px', textAlign: 'center', fontWeight: 700 }}>{it.A}</td>
+                                    <td data-nowrap="true" style={{ border: '1px solid #000', padding: '4px', textAlign: 'center' }}>{it.D}</td>
+                                    <td data-nowrap="true" style={{ border: '1px solid #000', padding: '4px', textAlign: 'center', fontWeight: 700 }}>{it.total}</td>
+                                    <td style={{ border: '1px solid #000', padding: '4px 6px' }}>{it.action}</td>
                                   </tr>
                                 ))
                               )}
@@ -9019,13 +9280,13 @@ export function ReportsView({
                           <table className="report-data-table" style={{ width: '100%', borderCollapse: 'collapse', fontSize: '8pt' }}>
                             <thead>
                               <tr style={{ backgroundColor: '#f1f5f9' }}>
-                                <th style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'center', width: '28px' }}>No</th>
-                                <th style={{ border: '1px solid #000', padding: '4px 6px', whiteSpace: 'nowrap' }}>Tanggal</th>
-                                <th style={{ border: '1px solid #000', padding: '4px', textAlign: 'center' }}>Jam</th>
-                                <th style={{ border: '1px solid #000', padding: '4px 6px', whiteSpace: 'nowrap' }}>Kelas</th>
-                                <th style={{ border: '1px solid #000', padding: '4px 6px', whiteSpace: 'nowrap' }}>Mata Pelajaran</th>
-                                <th style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'left' }}>Nama Siswa</th>
-                                <th style={{ border: '1px solid #000', padding: '4px', textAlign: 'center' }}>Status</th>
+                                <th data-nowrap="true" style={{ border: '1px solid #000', padding: '4px', textAlign: 'center', width: '28px' }}>No</th>
+                                <th data-nowrap="true" style={{ border: '1px solid #000', padding: '4px 6px', whiteSpace: 'nowrap', width: '74px' }}>Tanggal</th>
+                                <th data-nowrap="true" style={{ border: '1px solid #000', padding: '4px', textAlign: 'center', width: '36px' }}>Jam</th>
+                                <th data-nowrap="true" style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'center', whiteSpace: 'nowrap', width: '56px' }}>Kelas</th>
+                                <th style={{ border: '1px solid #000', padding: '4px 6px', width: '95px' }}>Mata Pelajaran</th>
+                                <th style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'left', minWidth: '115px' }}>Nama Siswa</th>
+                                <th data-nowrap="true" style={{ border: '1px solid #000', padding: '4px', textAlign: 'center', width: '42px' }}>Status</th>
                                 <th style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'left' }}>Keterangan</th>
                               </tr>
                             </thead>
@@ -9039,13 +9300,13 @@ export function ReportsView({
                               ) : (
                                 clsMonitoring.chronology.map((c, idx) => (
                                   <tr key={`${c.date}-${c.nis}-${idx}`}>
-                                    <td style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'center' }}>{idx + 1}</td>
-                                    <td style={{ border: '1px solid #000', padding: '4px 6px', whiteSpace: 'nowrap' }}>{formatShortDateId(c.date)}</td>
-                                    <td style={{ border: '1px solid #000', padding: '4px', textAlign: 'center' }}>{c.jamKe}</td>
-                                    <td style={{ border: '1px solid #000', padding: '4px 6px', whiteSpace: 'nowrap' }}>{c.className}</td>
-                                    <td style={{ border: '1px solid #000', padding: '4px 6px', whiteSpace: 'nowrap' }}>{c.subject}</td>
-                                    <td style={{ border: '1px solid #000', padding: '4px 6px', whiteSpace: 'nowrap' }}>{c.studentName}</td>
-                                    <td style={{ border: '1px solid #000', padding: '4px', textAlign: 'center', fontWeight: 700 }}>{c.status}</td>
+                                    <td data-nowrap="true" style={{ border: '1px solid #000', padding: '4px', textAlign: 'center' }}>{idx + 1}</td>
+                                    <td data-nowrap="true" style={{ border: '1px solid #000', padding: '4px 6px', whiteSpace: 'nowrap' }}>{formatShortDateId(c.date)}</td>
+                                    <td data-nowrap="true" style={{ border: '1px solid #000', padding: '4px', textAlign: 'center' }}>{c.jamKe}</td>
+                                    <td data-nowrap="true" style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'center', whiteSpace: 'nowrap' }}>{c.className}</td>
+                                    <td style={{ border: '1px solid #000', padding: '4px 6px' }}>{c.subject}</td>
+                                    <td style={{ border: '1px solid #000', padding: '4px 6px', wordBreak: 'normal', overflowWrap: 'break-word' }}>{c.studentName}</td>
+                                    <td data-nowrap="true" style={{ border: '1px solid #000', padding: '4px', textAlign: 'center', fontWeight: 700 }}>{c.status}</td>
                                     <td style={{ border: '1px solid #000', padding: '4px 6px' }}>{c.note}</td>
                                   </tr>
                                 ))
@@ -9090,17 +9351,17 @@ export function ReportsView({
                         <table className="report-data-table" style={{ width: '100%', borderCollapse: 'collapse', fontSize: '8pt' }}>
                           <thead>
                             <tr style={{ backgroundColor: '#f1f5f9' }}>
-                              <th style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'center', width: '30px' }}>No</th>
-                              <th style={{ border: '1px solid #000', padding: '4px 6px', whiteSpace: 'nowrap' }}>NIS</th>
-                              <th style={{ border: '1px solid #000', padding: '4px 6px', whiteSpace: 'nowrap' }}>NISN</th>
-                              <th style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'left' }}>Nama Siswa</th>
+                              <th data-nowrap="true" style={{ border: '1px solid #000', padding: '4px', textAlign: 'center', width: '28px' }}>No</th>
+                              <th data-nowrap="true" style={{ border: '1px solid #000', padding: '4px 6px', whiteSpace: 'nowrap' }}>NIS</th>
+                              <th data-nowrap="true" style={{ border: '1px solid #000', padding: '4px 6px', whiteSpace: 'nowrap' }}>NISN</th>
+                              <th style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'left', minWidth: '130px' }}>Nama Siswa</th>
                               {sessions.map((sess) => (
-                                <th key={sess.examType} style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'center' }}>
+                                <th key={sess.examType} style={{ border: '1px solid #000', padding: '4px 5px', textAlign: 'center', minWidth: '42px' }}>
                                   {sess.columnLabel}
                                 </th>
                               ))}
-                              <th style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'right', whiteSpace: 'nowrap' }}>Rata-rata</th>
-                              <th style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'left', whiteSpace: 'nowrap' }}>Status</th>
+                              <th data-nowrap="true" style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'right', whiteSpace: 'nowrap', width: '58px' }}>Rata-rata</th>
+                              <th data-nowrap="true" style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'center', whiteSpace: 'nowrap', width: '64px' }}>Status</th>
                             </tr>
                           </thead>
                           <tbody>
@@ -9116,19 +9377,19 @@ export function ReportsView({
                             ) : (
                               rows.map((r, idx) => (
                                 <tr key={`${cls}-${subj}-daily-${r.studentId}-${idx}`}>
-                                  <td style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'center' }}>{r.no}</td>
-                                  <td style={{ border: '1px solid #000', padding: '4px 6px', whiteSpace: 'nowrap' }}>{r.nis}</td>
-                                  <td style={{ border: '1px solid #000', padding: '4px 6px', whiteSpace: 'nowrap' }} className="tabular-nums">{r.nisn}</td>
-                                  <td style={{ border: '1px solid #000', padding: '4px 6px', whiteSpace: 'nowrap' }}>{r.name}</td>
+                                  <td data-nowrap="true" style={{ border: '1px solid #000', padding: '4px', textAlign: 'center' }}>{r.no}</td>
+                                  <td data-nowrap="true" style={{ border: '1px solid #000', padding: '4px 6px', whiteSpace: 'nowrap' }}>{r.nis}</td>
+                                  <td data-nowrap="true" style={{ border: '1px solid #000', padding: '4px 6px', whiteSpace: 'nowrap' }} className="tabular-nums">{r.nisn}</td>
+                                  <td style={{ border: '1px solid #000', padding: '4px 6px', wordBreak: 'normal', overflowWrap: 'break-word' }}>{r.name}</td>
                                   {sessions.map((sess) => (
-                                    <td key={sess.examType} style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'center' }}>
+                                    <td key={sess.examType} data-nowrap="true" style={{ border: '1px solid #000', padding: '4px 5px', textAlign: 'center' }}>
                                       {r.scores[sess.examType] !== null ? r.scores[sess.examType] : '-'}
                                     </td>
                                   ))}
-                                  <td style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'right', fontWeight: 700 }}>
+                                  <td data-nowrap="true" style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'right', fontWeight: 700, whiteSpace: 'nowrap' }}>
                                     {r.avg !== null ? r.avg.toFixed(1) : '-'}
                                   </td>
-                                  <td style={{ border: '1px solid #000', padding: '4px 6px', whiteSpace: 'nowrap' }}>{r.status}</td>
+                                  <td data-nowrap="true" style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'center', whiteSpace: 'nowrap' }}>{r.status}</td>
                                 </tr>
                               ))
                             )}
@@ -9159,17 +9420,17 @@ export function ReportsView({
                         <table className="report-data-table" style={{ width: '100%', borderCollapse: 'collapse', fontSize: '8pt' }}>
                           <thead>
                             <tr style={{ backgroundColor: '#f1f5f9' }}>
-                              <th style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'center', width: '30px' }}>No</th>
-                              <th style={{ border: '1px solid #000', padding: '4px 6px', whiteSpace: 'nowrap' }}>NIS</th>
-                              <th style={{ border: '1px solid #000', padding: '4px 6px', whiteSpace: 'nowrap' }}>NISN</th>
-                              <th style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'left' }}>Nama Siswa</th>
+                              <th data-nowrap="true" style={{ border: '1px solid #000', padding: '4px', textAlign: 'center', width: '28px' }}>No</th>
+                              <th data-nowrap="true" style={{ border: '1px solid #000', padding: '4px 6px', whiteSpace: 'nowrap' }}>NIS</th>
+                              <th data-nowrap="true" style={{ border: '1px solid #000', padding: '4px 6px', whiteSpace: 'nowrap' }}>NISN</th>
+                              <th style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'left', minWidth: '130px' }}>Nama Siswa</th>
                               {examColumns.map((ex) => (
-                                <th key={ex} style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'center', whiteSpace: 'nowrap' }}>
+                                <th key={ex} style={{ border: '1px solid #000', padding: '4px 5px', textAlign: 'center', minWidth: '42px' }}>
                                   {ex}
                                 </th>
                               ))}
-                              <th style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'right', whiteSpace: 'nowrap' }}>Rata-rata</th>
-                              <th style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'left', whiteSpace: 'nowrap' }}>Status</th>
+                              <th data-nowrap="true" style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'right', whiteSpace: 'nowrap', width: '58px' }}>Rata-rata</th>
+                              <th data-nowrap="true" style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'center', whiteSpace: 'nowrap', width: '64px' }}>Status</th>
                             </tr>
                           </thead>
                           <tbody>
@@ -9185,19 +9446,19 @@ export function ReportsView({
                             ) : (
                               rows.map((r, idx) => (
                                 <tr key={`${cls}-${subj}-${r.studentId}-${idx}`}>
-                                  <td style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'center' }}>{r.no}</td>
-                                  <td style={{ border: '1px solid #000', padding: '4px 6px', whiteSpace: 'nowrap' }}>{r.nis}</td>
-                                  <td style={{ border: '1px solid #000', padding: '4px 6px', whiteSpace: 'nowrap' }} className="tabular-nums">{r.nisn}</td>
-                                  <td style={{ border: '1px solid #000', padding: '4px 6px', whiteSpace: 'nowrap' }}>{r.name}</td>
+                                  <td data-nowrap="true" style={{ border: '1px solid #000', padding: '4px', textAlign: 'center' }}>{r.no}</td>
+                                  <td data-nowrap="true" style={{ border: '1px solid #000', padding: '4px 6px', whiteSpace: 'nowrap' }}>{r.nis}</td>
+                                  <td data-nowrap="true" style={{ border: '1px solid #000', padding: '4px 6px', whiteSpace: 'nowrap' }} className="tabular-nums">{r.nisn}</td>
+                                  <td style={{ border: '1px solid #000', padding: '4px 6px', wordBreak: 'normal', overflowWrap: 'break-word' }}>{r.name}</td>
                                   {examColumns.map((ex) => (
-                                    <td key={ex} style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'center' }}>
+                                    <td key={ex} data-nowrap="true" style={{ border: '1px solid #000', padding: '4px 5px', textAlign: 'center' }}>
                                       {r.scores[ex] !== null ? r.scores[ex] : '-'}
                                     </td>
                                   ))}
-                                  <td style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'right', fontWeight: 700 }}>
+                                  <td data-nowrap="true" style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'right', fontWeight: 700, whiteSpace: 'nowrap' }}>
                                     {r.avg !== null ? r.avg.toFixed(1) : '-'}
                                   </td>
-                                  <td style={{ border: '1px solid #000', padding: '4px 6px', whiteSpace: 'nowrap' }}>{r.status}</td>
+                                  <td data-nowrap="true" style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'center', whiteSpace: 'nowrap' }}>{r.status}</td>
                                 </tr>
                               ))
                             )}
@@ -9239,14 +9500,14 @@ export function ReportsView({
                         <table className="report-data-table" style={{ width: '100%', borderCollapse: 'collapse', fontSize: '8pt' }}>
                           <thead>
                             <tr style={{ backgroundColor: '#f1f5f9' }}>
-                              <th style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'center', width: '28px' }}>No</th>
-                              <th style={{ border: '1px solid #000', padding: '4px 6px', whiteSpace: 'nowrap' }}>NIS</th>
-                              <th style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'left' }}>Nama Siswa</th>
-                              <th style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'center' }}>Tertinggi</th>
-                              <th style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'center' }}>Terendah</th>
+                              <th data-nowrap="true" style={{ border: '1px solid #000', padding: '4px', textAlign: 'center', width: '28px' }}>No</th>
+                              <th data-nowrap="true" style={{ border: '1px solid #000', padding: '4px 6px', whiteSpace: 'nowrap' }}>NIS</th>
+                              <th style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'left', minWidth: '125px' }}>Nama Siswa</th>
+                              <th data-nowrap="true" style={{ border: '1px solid #000', padding: '4px', textAlign: 'center', width: '48px' }}>Tertinggi</th>
+                              <th data-nowrap="true" style={{ border: '1px solid #000', padding: '4px', textAlign: 'center', width: '48px' }}>Terendah</th>
                               <th style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'left' }}>Komponen &lt; KKM</th>
-                              <th style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'right' }}>Rata-rata</th>
-                              <th style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'right' }}>Selisih</th>
+                              <th data-nowrap="true" style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'right', whiteSpace: 'nowrap', width: '54px' }}>Rata-rata</th>
+                              <th data-nowrap="true" style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'right', whiteSpace: 'nowrap', width: '46px' }}>Selisih</th>
                               <th style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'left' }}>Rekomendasi</th>
                             </tr>
                           </thead>
@@ -9266,15 +9527,15 @@ export function ReportsView({
                             ) : (
                               rem.remedialList.map((r) => (
                                 <tr key={`${cls}-${subj}-rem-${r.nis}-${r.no}`}>
-                                  <td style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'center' }}>{r.no}</td>
-                                  <td style={{ border: '1px solid #000', padding: '4px 6px', whiteSpace: 'nowrap' }}>{r.nis}</td>
-                                  <td style={{ border: '1px solid #000', padding: '4px 6px', whiteSpace: 'nowrap' }}>{r.name}</td>
-                                  <td style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'center' }}>{r.maxScore}</td>
-                                  <td style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'center' }}>{r.minScore}</td>
+                                  <td data-nowrap="true" style={{ border: '1px solid #000', padding: '4px', textAlign: 'center' }}>{r.no}</td>
+                                  <td data-nowrap="true" style={{ border: '1px solid #000', padding: '4px 6px', whiteSpace: 'nowrap' }}>{r.nis}</td>
+                                  <td style={{ border: '1px solid #000', padding: '4px 6px', wordBreak: 'normal', overflowWrap: 'break-word' }}>{r.name}</td>
+                                  <td data-nowrap="true" style={{ border: '1px solid #000', padding: '4px', textAlign: 'center' }}>{r.maxScore}</td>
+                                  <td data-nowrap="true" style={{ border: '1px solid #000', padding: '4px', textAlign: 'center' }}>{r.minScore}</td>
                                   <td style={{ border: '1px solid #000', padding: '4px 6px' }}>{r.belowItems}</td>
-                                  <td style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'right', fontWeight: 700 }}>{r.avg.toFixed(1)}</td>
-                                  <td style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'right' }}>-{r.gap.toFixed(1)}</td>
-                                  <td style={{ border: '1px solid #000', padding: '4px 6px', whiteSpace: 'nowrap' }}>{r.rekomendasi}</td>
+                                  <td data-nowrap="true" style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'right', fontWeight: 700, whiteSpace: 'nowrap' }}>{r.avg.toFixed(1)}</td>
+                                  <td data-nowrap="true" style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'right', whiteSpace: 'nowrap' }}>-{r.gap.toFixed(1)}</td>
+                                  <td style={{ border: '1px solid #000', padding: '4px 6px' }}>{r.rekomendasi}</td>
                                 </tr>
                               ))
                             )}
@@ -9295,17 +9556,17 @@ export function ReportsView({
                         <table className="report-data-table" style={{ width: '100%', borderCollapse: 'collapse', fontSize: '7.5pt' }}>
                           <thead>
                             <tr style={{ backgroundColor: '#f1f5f9' }}>
-                              <th style={{ border: '1px solid #000', padding: '4px', textAlign: 'center', width: '42px' }}>Rank</th>
-                              <th style={{ border: '1px solid #000', padding: '4px 6px', whiteSpace: 'nowrap' }}>NIS</th>
-                              <th style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'left' }}>Nama Siswa</th>
+                              <th data-nowrap="true" style={{ border: '1px solid #000', padding: '4px', textAlign: 'center', width: '36px' }}>Rank</th>
+                              <th data-nowrap="true" style={{ border: '1px solid #000', padding: '4px 6px', whiteSpace: 'nowrap' }}>NIS</th>
+                              <th style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'left', minWidth: '125px' }}>Nama Siswa</th>
                               {subjects.map((subj) => (
-                                <th key={subj} style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'center', whiteSpace: 'nowrap' }}>
+                                <th key={subj} style={{ border: '1px solid #000', padding: '4px 5px', textAlign: 'center', minWidth: '42px' }}>
                                   {subj}
                                 </th>
                               ))}
-                              <th style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'right', whiteSpace: 'nowrap' }}>Jumlah</th>
-                              <th style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'right', whiteSpace: 'nowrap' }}>Rata-rata</th>
-                              <th style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'left', whiteSpace: 'nowrap' }}>Ket.</th>
+                              <th data-nowrap="true" style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'right', whiteSpace: 'nowrap', width: '50px' }}>Jumlah</th>
+                              <th data-nowrap="true" style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'right', whiteSpace: 'nowrap', width: '54px' }}>Rata-rata</th>
+                              <th data-nowrap="true" style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'center', whiteSpace: 'nowrap', width: '58px' }}>Ket.</th>
                             </tr>
                           </thead>
                           <tbody>
@@ -9318,23 +9579,23 @@ export function ReportsView({
                             ) : (
                               rows.map((r) => (
                                 <tr key={r.id}>
-                                  <td style={{ border: '1px solid #000', padding: '4px', textAlign: 'center', fontWeight: 700 }}>
+                                  <td data-nowrap="true" style={{ border: '1px solid #000', padding: '4px', textAlign: 'center', fontWeight: 700 }}>
                                     {r.rank ?? '-'}
                                   </td>
-                                  <td style={{ border: '1px solid #000', padding: '4px 6px', whiteSpace: 'nowrap' }}>{r.nis}</td>
-                                  <td style={{ border: '1px solid #000', padding: '4px 6px', whiteSpace: 'nowrap' }}>{r.name}</td>
+                                  <td data-nowrap="true" style={{ border: '1px solid #000', padding: '4px 6px', whiteSpace: 'nowrap' }}>{r.nis}</td>
+                                  <td style={{ border: '1px solid #000', padding: '4px 6px', wordBreak: 'normal', overflowWrap: 'break-word' }}>{r.name}</td>
                                   {subjects.map((subj) => (
-                                    <td key={subj} style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'center' }}>
+                                    <td key={subj} data-nowrap="true" style={{ border: '1px solid #000', padding: '4px 5px', textAlign: 'center' }}>
                                       {r.subjAvgs[subj] !== null ? (r.subjAvgs[subj] as number).toFixed(1) : '-'}
                                     </td>
                                   ))}
-                                  <td style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'right' }}>
+                                  <td data-nowrap="true" style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'right', whiteSpace: 'nowrap' }}>
                                     {r.totalScore !== null ? r.totalScore.toFixed(1) : '-'}
                                   </td>
-                                  <td style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'right', fontWeight: 700 }}>
+                                  <td data-nowrap="true" style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'right', fontWeight: 700, whiteSpace: 'nowrap' }}>
                                     {r.overallAvg !== null ? r.overallAvg.toFixed(1) : '-'}
                                   </td>
-                                  <td style={{ border: '1px solid #000', padding: '4px 6px', whiteSpace: 'nowrap' }}>{r.status}</td>
+                                  <td data-nowrap="true" style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'center', whiteSpace: 'nowrap' }}>{r.status}</td>
                                 </tr>
                               ))
                             )}
@@ -9355,17 +9616,17 @@ export function ReportsView({
                         <table className="report-data-table" style={{ width: '100%', borderCollapse: 'collapse', fontSize: '7.5pt' }}>
                           <thead>
                             <tr style={{ backgroundColor: '#f1f5f9' }}>
-                              <th style={{ border: '1px solid #000', padding: '4px', textAlign: 'center', width: '26px' }}>No</th>
-                              <th style={{ border: '1px solid #000', padding: '4px 5px', whiteSpace: 'nowrap' }}>NIS / NISN</th>
-                              <th style={{ border: '1px solid #000', padding: '4px 5px', textAlign: 'left' }}>Nama Siswa</th>
-                              <th style={{ border: '1px solid #000', padding: '4px', textAlign: 'center' }}>L/P</th>
-                              <th style={{ border: '1px solid #000', padding: '4px 5px', whiteSpace: 'nowrap' }}>Kelas</th>
-                              <th style={{ border: '1px solid #000', padding: '4px', textAlign: 'center' }}>Abs</th>
-                              <th style={{ border: '1px solid #000', padding: '4px 5px', textAlign: 'left' }}>Tempat, Tgl Lahir</th>
-                              <th style={{ border: '1px solid #000', padding: '4px 5px', whiteSpace: 'nowrap' }}>No. HP</th>
+                              <th data-nowrap="true" style={{ border: '1px solid #000', padding: '4px', textAlign: 'center', width: '26px' }}>No</th>
+                              <th data-nowrap="true" style={{ border: '1px solid #000', padding: '4px 5px', whiteSpace: 'nowrap' }}>NIS / NISN</th>
+                              <th style={{ border: '1px solid #000', padding: '4px 5px', textAlign: 'left', minWidth: '115px' }}>Nama Siswa</th>
+                              <th data-nowrap="true" style={{ border: '1px solid #000', padding: '4px', textAlign: 'center', width: '26px' }}>L/P</th>
+                              <th data-nowrap="true" style={{ border: '1px solid #000', padding: '4px 5px', textAlign: 'center', whiteSpace: 'nowrap', width: '48px' }}>Kelas</th>
+                              <th data-nowrap="true" style={{ border: '1px solid #000', padding: '4px', textAlign: 'center', width: '28px' }}>Abs</th>
+                              <th style={{ border: '1px solid #000', padding: '4px 5px', textAlign: 'left', minWidth: '105px' }}>Tempat, Tgl Lahir</th>
+                              <th data-nowrap="true" style={{ border: '1px solid #000', padding: '4px 5px', whiteSpace: 'nowrap' }}>No. HP</th>
                               <th style={{ border: '1px solid #000', padding: '4px 5px', textAlign: 'left' }}>Wali Kelas</th>
                               <th style={{ border: '1px solid #000', padding: '4px 5px', textAlign: 'left' }}>Guru BK</th>
-                              <th style={{ border: '1px solid #000', padding: '4px 5px', textAlign: 'left' }}>Status</th>
+                              <th data-nowrap="true" style={{ border: '1px solid #000', padding: '4px 5px', textAlign: 'center', width: '46px' }}>Status</th>
                             </tr>
                           </thead>
                           <tbody>
@@ -9378,23 +9639,23 @@ export function ReportsView({
                             ) : (
                               clsStudents.map((st, idx) => (
                                 <tr key={st.id}>
-                                  <td style={{ border: '1px solid #000', padding: '4px', textAlign: 'center' }}>{idx + 1}</td>
-                                  <td style={{ border: '1px solid #000', padding: '4px 5px', whiteSpace: 'nowrap' }}>
+                                  <td data-nowrap="true" style={{ border: '1px solid #000', padding: '4px', textAlign: 'center' }}>{idx + 1}</td>
+                                  <td data-nowrap="true" style={{ border: '1px solid #000', padding: '4px 5px', whiteSpace: 'nowrap' }}>
                                     {st.nis} / {st.nisn || '-'}
                                   </td>
-                                  <td style={{ border: '1px solid #000', padding: '4px 5px', whiteSpace: 'nowrap', fontWeight: 600 }}>{st.name}</td>
-                                  <td style={{ border: '1px solid #000', padding: '4px', textAlign: 'center' }}>{st.gender}</td>
-                                  <td style={{ border: '1px solid #000', padding: '4px 5px', whiteSpace: 'nowrap' }}>
-                                    {st.className !== cls ? `${cls} (Asal: ${st.className})` : st.className}
+                                  <td style={{ border: '1px solid #000', padding: '4px 5px', fontWeight: 600, wordBreak: 'normal', overflowWrap: 'break-word' }}>{st.name}</td>
+                                  <td data-nowrap="true" style={{ border: '1px solid #000', padding: '4px', textAlign: 'center' }}>{st.gender}</td>
+                                  <td data-nowrap="true" style={{ border: '1px solid #000', padding: '4px 5px', textAlign: 'center', whiteSpace: 'nowrap' }}>
+                                    {st.className !== cls ? `${cls} (${st.className})` : st.className}
                                   </td>
-                                  <td style={{ border: '1px solid #000', padding: '4px', textAlign: 'center' }}>{st.absentNo || '-'}</td>
-                                  <td style={{ border: '1px solid #000', padding: '4px 5px' }}>
+                                  <td data-nowrap="true" style={{ border: '1px solid #000', padding: '4px', textAlign: 'center' }}>{st.absentNo || '-'}</td>
+                                  <td style={{ border: '1px solid #000', padding: '4px 5px', wordBreak: 'normal', overflowWrap: 'break-word' }}>
                                     {formatBirthPlaceDate(st.birthPlace, st.birthDate)}
                                   </td>
-                                  <td style={{ border: '1px solid #000', padding: '4px 5px', whiteSpace: 'nowrap' }}>{st.phone || '-'}</td>
+                                  <td data-nowrap="true" style={{ border: '1px solid #000', padding: '4px 5px', whiteSpace: 'nowrap' }}>{st.phone || '-'}</td>
                                   <td style={{ border: '1px solid #000', padding: '4px 5px' }}>{st.homeroomTeacher || '-'}</td>
                                   <td style={{ border: '1px solid #000', padding: '4px 5px' }}>{st.counselorTeacher || '-'}</td>
-                                  <td style={{ border: '1px solid #000', padding: '4px 5px', whiteSpace: 'nowrap' }}>{st.status}</td>
+                                  <td data-nowrap="true" style={{ border: '1px solid #000', padding: '4px 5px', textAlign: 'center', whiteSpace: 'nowrap' }}>{st.status}</td>
                                 </tr>
                               ))
                             )}
@@ -9415,37 +9676,37 @@ export function ReportsView({
                         <table className="report-data-table" style={{ width: '100%', borderCollapse: 'collapse', fontSize: '8pt' }}>
                           <thead>
                             <tr style={{ backgroundColor: '#f1f5f9' }}>
-                              <th style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'center', width: '28px' }}>No</th>
-                              <th style={{ border: '1px solid #000', padding: '4px 6px', whiteSpace: 'nowrap' }}>NIP</th>
-                              <th style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'left' }}>Nama Guru</th>
+                              <th data-nowrap="true" style={{ border: '1px solid #000', padding: '4px', textAlign: 'center', width: '28px' }}>No</th>
+                              <th data-nowrap="true" style={{ border: '1px solid #000', padding: '4px 6px', whiteSpace: 'nowrap' }}>NIP</th>
+                              <th style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'left', minWidth: '120px' }}>Nama Guru</th>
                               <th style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'left' }}>Jabatan / Mapel</th>
-                              <th style={{ border: '1px solid #000', padding: '4px', textAlign: 'center' }}>Jadwal</th>
-                              <th style={{ border: '1px solid #000', padding: '4px', textAlign: 'center' }}>Jurnal</th>
-                              <th style={{ border: '1px solid #000', padding: '4px', textAlign: 'center' }}>% Hadir</th>
-                              <th style={{ border: '1px solid #000', padding: '4px', textAlign: 'center' }}>Dinilai</th>
-                              <th style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'right' }}>Rata Nilai</th>
-                              <th style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'left' }}>Status Kinerja</th>
+                              <th data-nowrap="true" style={{ border: '1px solid #000', padding: '4px', textAlign: 'center', width: '42px' }}>Jadwal</th>
+                              <th data-nowrap="true" style={{ border: '1px solid #000', padding: '4px', textAlign: 'center', width: '42px' }}>Jurnal</th>
+                              <th data-nowrap="true" style={{ border: '1px solid #000', padding: '4px', textAlign: 'center', width: '46px' }}>% Hadir</th>
+                              <th data-nowrap="true" style={{ border: '1px solid #000', padding: '4px', textAlign: 'center', width: '42px' }}>Dinilai</th>
+                              <th data-nowrap="true" style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'right', whiteSpace: 'nowrap', width: '54px' }}>Rata Nilai</th>
+                              <th data-nowrap="true" style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'center', width: '68px' }}>Status Kinerja</th>
                             </tr>
                           </thead>
                           <tbody>
                             {teacherActivityData.summary.map((t) => (
                               <tr key={`${t.no}-${t.name}`}>
-                                <td style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'center' }}>{t.no}</td>
-                                <td style={{ border: '1px solid #000', padding: '4px 6px', whiteSpace: 'nowrap' }}>{t.nip}</td>
-                                <td style={{ border: '1px solid #000', padding: '4px 6px', whiteSpace: 'nowrap', fontWeight: 600 }}>{t.name}</td>
+                                <td data-nowrap="true" style={{ border: '1px solid #000', padding: '4px', textAlign: 'center' }}>{t.no}</td>
+                                <td data-nowrap="true" style={{ border: '1px solid #000', padding: '4px 6px', whiteSpace: 'nowrap' }}>{t.nip}</td>
+                                <td style={{ border: '1px solid #000', padding: '4px 6px', fontWeight: 600, wordBreak: 'normal', overflowWrap: 'break-word' }}>{t.name}</td>
                                 <td style={{ border: '1px solid #000', padding: '4px 6px' }}>
                                   {t.position} ({t.subject})
                                 </td>
-                                <td style={{ border: '1px solid #000', padding: '4px', textAlign: 'center' }}>{t.scheduleCount}</td>
-                                <td style={{ border: '1px solid #000', padding: '4px', textAlign: 'center', fontWeight: 700 }}>{t.journalCount}</td>
-                                <td style={{ border: '1px solid #000', padding: '4px', textAlign: 'center' }}>
+                                <td data-nowrap="true" style={{ border: '1px solid #000', padding: '4px', textAlign: 'center' }}>{t.scheduleCount}</td>
+                                <td data-nowrap="true" style={{ border: '1px solid #000', padding: '4px', textAlign: 'center', fontWeight: 700 }}>{t.journalCount}</td>
+                                <td data-nowrap="true" style={{ border: '1px solid #000', padding: '4px', textAlign: 'center' }}>
                                   {t.avgAttendance !== null ? `${t.avgAttendance.toFixed(0)}%` : '-'}
                                 </td>
-                                <td style={{ border: '1px solid #000', padding: '4px', textAlign: 'center' }}>{t.assessedStudents}</td>
-                                <td style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'right' }}>
+                                <td data-nowrap="true" style={{ border: '1px solid #000', padding: '4px', textAlign: 'center' }}>{t.assessedStudents}</td>
+                                <td data-nowrap="true" style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'right', whiteSpace: 'nowrap' }}>
                                   {t.avgGrade !== null ? t.avgGrade.toFixed(1) : '-'}
                                 </td>
-                                <td style={{ border: '1px solid #000', padding: '4px 6px', whiteSpace: 'nowrap' }}>{t.kinerja}</td>
+                                <td data-nowrap="true" style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'center', whiteSpace: 'nowrap' }}>{t.kinerja}</td>
                               </tr>
                             ))}
                           </tbody>
@@ -9459,13 +9720,13 @@ export function ReportsView({
                         <table className="report-data-table" style={{ width: '100%', borderCollapse: 'collapse', fontSize: '8pt' }}>
                           <thead>
                             <tr style={{ backgroundColor: '#f1f5f9' }}>
-                              <th style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'center', width: '28px' }}>No</th>
-                              <th style={{ border: '1px solid #000', padding: '4px 6px', whiteSpace: 'nowrap' }}>Tanggal</th>
-                              <th style={{ border: '1px solid #000', padding: '4px', textAlign: 'center' }}>Jam</th>
-                              <th style={{ border: '1px solid #000', padding: '4px 6px', whiteSpace: 'nowrap' }}>Kelas</th>
-                              <th style={{ border: '1px solid #000', padding: '4px 6px', whiteSpace: 'nowrap' }}>Mata Pelajaran</th>
+                              <th data-nowrap="true" style={{ border: '1px solid #000', padding: '4px', textAlign: 'center', width: '28px' }}>No</th>
+                              <th data-nowrap="true" style={{ border: '1px solid #000', padding: '4px 6px', whiteSpace: 'nowrap', width: '74px' }}>Tanggal</th>
+                              <th data-nowrap="true" style={{ border: '1px solid #000', padding: '4px', textAlign: 'center', width: '38px' }}>Jam</th>
+                              <th data-nowrap="true" style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'center', whiteSpace: 'nowrap', width: '56px' }}>Kelas</th>
+                              <th style={{ border: '1px solid #000', padding: '4px 6px', width: '105px' }}>Mata Pelajaran</th>
                               <th style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'left' }}>Materi Pokok</th>
-                              <th style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'right' }}>% Hadir</th>
+                              <th data-nowrap="true" style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'right', whiteSpace: 'nowrap', width: '52px' }}>% Hadir</th>
                             </tr>
                           </thead>
                           <tbody>
@@ -9478,13 +9739,13 @@ export function ReportsView({
                             ) : (
                               teacherActivityData.recentKbm.map((r) => (
                                 <tr key={`kbm-${r.no}-${r.date}-${r.className}`}>
-                                  <td style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'center' }}>{r.no}</td>
-                                  <td style={{ border: '1px solid #000', padding: '4px 6px', whiteSpace: 'nowrap' }}>{formatShortDateId(r.date)}</td>
-                                  <td style={{ border: '1px solid #000', padding: '4px', textAlign: 'center' }}>{r.jamKe}</td>
-                                  <td style={{ border: '1px solid #000', padding: '4px 6px', whiteSpace: 'nowrap' }}>{r.className}</td>
-                                  <td style={{ border: '1px solid #000', padding: '4px 6px', whiteSpace: 'nowrap' }}>{r.subject}</td>
+                                  <td data-nowrap="true" style={{ border: '1px solid #000', padding: '4px', textAlign: 'center' }}>{r.no}</td>
+                                  <td data-nowrap="true" style={{ border: '1px solid #000', padding: '4px 6px', whiteSpace: 'nowrap' }}>{formatShortDateId(r.date)}</td>
+                                  <td data-nowrap="true" style={{ border: '1px solid #000', padding: '4px', textAlign: 'center' }}>{r.jamKe}</td>
+                                  <td data-nowrap="true" style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'center', whiteSpace: 'nowrap' }}>{r.className}</td>
+                                  <td style={{ border: '1px solid #000', padding: '4px 6px' }}>{r.subject}</td>
                                   <td style={{ border: '1px solid #000', padding: '4px 6px' }}>{r.topic}</td>
-                                  <td style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'right', fontWeight: 700 }}>
+                                  <td data-nowrap="true" style={{ border: '1px solid #000', padding: '4px 6px', textAlign: 'right', fontWeight: 700, whiteSpace: 'nowrap' }}>
                                     {r.pct.toFixed(0)}%
                                   </td>
                                 </tr>

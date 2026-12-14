@@ -79,7 +79,7 @@ export default defineConfig(() => {
           ],
         },
         devOptions: {
-          enabled: true,
+          enabled: process.env.DISABLE_HMR !== 'true',
           type: 'module',
         },
       }),
@@ -101,6 +101,30 @@ export default defineConfig(() => {
           }
         },
       },
+      {
+        name: 'disable-hmr-client-ws',
+        apply: 'serve' as const,
+        transform(code: string, id: string) {
+          const cleanId = id.split('?')[0].replace(/\\/g, '/');
+          if (!cleanId.endsWith('vite/dist/client/client.mjs')) return;
+          let patched = code.replace(
+            'ws.send(JSON.stringify(data));',
+            'if (ws && ws.readyState === ws.OPEN) ws.send(JSON.stringify(data));'
+          );
+          if (process.env.DISABLE_HMR === 'true') {
+            patched = patched
+              .replace(
+                'transport.connect(createHMRHandler(handleMessage));',
+                '/* HMR disabled via DISABLE_HMR */'
+              )
+              .replace(
+                'else throw new SendBeforeConnectError("send was called before connect");',
+                'else return;'
+              );
+          }
+          return patched;
+        },
+      },
     ],
     resolve: {
       alias: {
@@ -113,6 +137,8 @@ export default defineConfig(() => {
       hmr: process.env.DISABLE_HMR !== 'true',
       // Disable file watching when DISABLE_HMR is true to save CPU during agent edits.
       watch: process.env.DISABLE_HMR === 'true' ? null : {},
+      allowedHosts: true as const,
+      forwardConsole: false,
     },
   };
 });

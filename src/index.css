@@ -203,7 +203,14 @@
   .print-area table.report-data-table th,
   .print-area table.report-data-table td {
     white-space: normal !important;
-    overflow-wrap: anywhere;
+    word-break: normal;
+    overflow-wrap: break-word;
+    vertical-align: middle;
+  }
+
+  .print-area table.report-data-table th[data-nowrap="true"],
+  .print-area table.report-data-table td[data-nowrap="true"] {
+    white-space: nowrap !important;
   }
 
   .print-area [data-chart-grid="true"] {
@@ -216,9 +223,15 @@
     page-break-inside: avoid !important;
   }
 
-  .print-avoid-break {
+  .print-avoid-break,
+  [data-sig-zone="true"] {
     break-inside: avoid !important;
     page-break-inside: avoid !important;
+  }
+
+  [data-sig-zone="true"] {
+    break-before: avoid !important;
+    page-break-before: avoid !important;
   }
 
   .print-page-break {

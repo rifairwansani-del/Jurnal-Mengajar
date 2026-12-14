@@ -1264,21 +1264,23 @@ function fitTableHorizontallyForPrint(table: HTMLTableElement, usableWidthPx: nu
   table.style.maxWidth = 'none';
   if (table.scrollWidth <= usableWidthPx) return;
 
-  // Pass 1: relax nowrap on descriptive / wider cells so text wraps cleanly instead of clipping horizontally
+  // Pass 1: relax nowrap on descriptive / wider cells (unless explicitly marked data-nowrap="true" and short)
   const cells = Array.from(table.querySelectorAll('th, td')) as HTMLElement[];
   cells.forEach((cell) => {
     const txt = (cell.textContent || '').trim();
-    if (cell.style.whiteSpace === 'nowrap' && (/\s/.test(txt) || txt.length > 12)) {
+    const isShortCode = cell.getAttribute('data-nowrap') === 'true' && txt.length <= 16;
+    if (!isShortCode && cell.style.whiteSpace === 'nowrap' && (/\s/.test(txt) || txt.length > 10)) {
       cell.style.whiteSpace = 'normal';
+      cell.style.wordBreak = 'normal';
       cell.style.overflowWrap = 'break-word';
     }
   });
 
   if (table.scrollWidth <= usableWidthPx) return;
 
-  // Pass 2: small horizontal excess (<=12%) fits crisply on 1 page; larger overflow splits cleanly across pages
-  if (table.scrollWidth <= usableWidthPx * 1.12) {
-    const ratio = Math.max(0.88, (usableWidthPx - 2) / table.scrollWidth);
+  // Pass 2: small horizontal excess (<=14%) fits crisply on 1 page; larger overflow splits cleanly across pages
+  if (table.scrollWidth <= usableWidthPx * 1.14) {
+    const ratio = Math.max(0.86, (usableWidthPx - 2) / table.scrollWidth);
     (table.style as CSSStyleDeclaration & { zoom?: string }).zoom = ratio.toFixed(4);
     return;
   }
@@ -1528,11 +1530,13 @@ async function paginateSheetsIntoPrintHtml(options: {
     h2, h3 { break-after: avoid; page-break-after: avoid; }
     table { border-collapse: collapse; }
     table[data-layout-table="true"] td, table[data-layout-table="true"] th { border: none !important; background: transparent !important; }
-    table.report-data-table { width: 100%; border-collapse: collapse; }
+    table.report-data-table { width: 100%; border-collapse: collapse; table-layout: auto; }
     table.report-data-table thead { display: table-header-group; }
     table.report-data-table tr { break-inside: avoid; page-break-inside: avoid; }
-    table.report-data-table th, table.report-data-table td { border: 1px solid #000000; }
-    table.report-data-table th { background-color: #f1f5f9; font-weight: bold; }
+    table.report-data-table th, table.report-data-table td { border: 1px solid #000000; vertical-align: middle; line-height: 1.3; word-break: normal; overflow-wrap: break-word; }
+    table.report-data-table th { background-color: #f1f5f9; font-weight: bold; line-height: 1.22; }
+    table.report-data-table th[data-nowrap="true"], table.report-data-table td[data-nowrap="true"] { white-space: nowrap !important; }
+    [data-sig-zone="true"] { break-inside: avoid; page-break-inside: avoid; }
     [data-print-page="true"] { width: 100%; background: #ffffff; color: #000000; }
     [data-print-page="true"][data-orientation="portrait"] { page: page_portrait; }
     [data-print-page="true"][data-orientation="landscape"] { page: page_landscape; }
@@ -1679,19 +1683,76 @@ async function paginateSheetsIntoPrintHtml(options: {
         if (block.kind === 'atomic') {
           const cloneNode = block.el.cloneNode(true) as HTMLElement;
           currentPage.bodyEl.appendChild(cloneNode);
-          const heightPx = currentPage.pageEl.getBoundingClientRect().height;
+          let heightPx = currentPage.pageEl.getBoundingClientRect().height;
           const limitPx = isLastBlock ? safePageHeightPx : safePageHeightPx - FOOTER_RESERVE_PX;
+
+          if (block.isSignature && heightPx > limitPx && currentPage.bodyEl.children.length > 1) {
+            // Try compacting top spacing slightly first so signature stays on same page if it nearly fits
+            cloneNode.style.marginTop = '10px';
+            cloneNode.style.paddingTop = '4px';
+            heightPx = currentPage.pageEl.getBoundingClientRect().height;
+          }
 
           if (heightPx > limitPx && currentPage.bodyEl.children.length > 1) {
             currentPage.bodyEl.removeChild(cloneNode);
+            const prevPage = currentPage;
+            let pulledRowsWithSignature = false;
+
+            const nextPage = createPage(true, block.sectionLabel);
+            nextPage.bodyEl.appendChild(cloneNode);
+
+            // Prevent orphan signature: if previous page ended with a data table (>= 3 rows),
+            // pull the last 2 (or 1) rows onto the signature page with repeated <thead>.
+            if (block.isSignature) {
+              const prevTables = Array.from(
+                prevPage.bodyEl.querySelectorAll('table.report-data-table')
+              ) as HTMLTableElement[];
+              const lastTable = prevTables[prevTables.length - 1];
+              const lastTbody = lastTable?.querySelector('tbody');
+              const prevRows = lastTbody
+                ? (Array.from(lastTbody.children).filter(
+                    (el) => el.tagName === 'TR'
+                  ) as HTMLTableRowElement[])
+                : [];
+
+              if (lastTable && lastTbody && prevRows.length >= 3) {
+                const tryCounts = prevRows.length >= 5 ? [2, 1] : [1];
+                for (const pullCount of tryCounts) {
+                  const pulled = prevRows.slice(prevRows.length - pullCount);
+                  const carryTable = lastTable.cloneNode(false) as HTMLTableElement;
+                  const origThead = lastTable.querySelector('thead');
+                  if (origThead) {
+                    carryTable.appendChild(origThead.cloneNode(true));
+                  }
+                  const carryTbody = document.createElement('tbody');
+                  pulled.forEach((tr) => {
+                    lastTbody.removeChild(tr);
+                    carryTbody.appendChild(tr);
+                  });
+                  carryTable.appendChild(carryTbody);
+                  nextPage.bodyEl.insertBefore(carryTable, cloneNode);
+
+                  const combinedHeight = nextPage.pageEl.getBoundingClientRect().height;
+                  if (combinedHeight <= limitPx) {
+                    pulledRowsWithSignature = true;
+                    break;
+                  }
+                  // Revert and try smaller pullCount if even 2 rows + sig overflowed
+                  nextPage.bodyEl.removeChild(carryTable);
+                  pulled.forEach((tr) => lastTbody.appendChild(tr));
+                }
+              }
+            }
+
             finalizePageWithContinuation(
-              currentPage,
+              prevPage,
               block.isSignature
-                ? 'Pengesahan / tanda tangan menyambung ke halaman berikutnya...'
+                ? pulledRowsWithSignature
+                  ? 'Data tabel & pengesahan masih menyambung ke halaman berikutnya...'
+                  : 'Pengesahan / tanda tangan menyambung ke halaman berikutnya...'
                 : 'Data laporan masih menyambung ke halaman berikutnya...'
             );
-            currentPage = createPage(true, block.sectionLabel);
-            currentPage.bodyEl.appendChild(cloneNode);
+            currentPage = nextPage;
           }
           continue;
         }
@@ -2498,8 +2559,9 @@ export async function exportPreviewDomToWordDoc(options: {
   table.report-data-table { width: 100%; border-collapse: collapse; }
   table.report-data-table thead { display: table-header-group; }
   table.report-data-table tr { break-inside: avoid; page-break-inside: avoid; }
-  table.report-data-table th, table.report-data-table td { border: 1px solid #000000; padding: 4px 6px; font-size: 8pt; }
+  table.report-data-table th, table.report-data-table td { border: 1px solid #000000; padding: 4px 6px; font-size: 8pt; vertical-align: middle; line-height: 1.25; }
   table.report-data-table th { background-color: #f1f5f9; font-weight: bold; }
+  [data-sig-zone="true"] { break-inside: avoid; page-break-inside: avoid; break-before: avoid; page-break-before: avoid; }
 </style>
 </head>
 <body>${bodyInnerHtml}</body>

@@ -361,10 +361,14 @@ async function startServer() {
       }
     });
   } else {
+    const disableHmr = process.env.DISABLE_HMR === 'true';
     const vite = await createViteServer({
       server: {
         middlewareMode: true,
-        ws: { server: httpServer },
+        hmr: disableHmr ? false : undefined,
+        ws: disableHmr ? false : { server: httpServer },
+        allowedHosts: true,
+        forwardConsole: false,
       },
       appType: 'spa',
     });
