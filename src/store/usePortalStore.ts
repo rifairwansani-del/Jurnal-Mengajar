@@ -53,6 +53,7 @@ import {
   StaffScopeRecord,
   Student,
   SystemSettings,
+  TableLayoutPreference,
   Teacher,
   TeacherAccountSyncInput,
   TeachingSchedule,
@@ -195,6 +196,44 @@ function normalizeReportPrefs(
     });
   }
 
+  const rawTableLayouts = isPlainObject(raw?.tableLayouts)
+    ? raw.tableLayouts
+    : fallback.tableLayouts;
+  const normalizedTableLayouts: Record<string, TableLayoutPreference> = {};
+  if (isPlainObject(rawTableLayouts)) {
+    Object.entries(rawTableLayouts)
+      .slice(0, 30)
+      .forEach(([k, v]) => {
+        if (!k || !isPlainObject(v)) return;
+        const entry: TableLayoutPreference = {};
+        if (typeof v.widthPct === 'number' && Number.isFinite(v.widthPct)) {
+          entry.widthPct = Math.max(50, Math.min(100, Math.round(v.widthPct)));
+        }
+        if (typeof v.fontSizePt === 'number' && Number.isFinite(v.fontSizePt)) {
+          entry.fontSizePt = Math.max(5.5, Math.min(12, Math.round(v.fontSizePt * 10) / 10));
+        }
+        if (typeof v.cellPaddingPx === 'number' && Number.isFinite(v.cellPaddingPx)) {
+          entry.cellPaddingPx = Math.max(1.5, Math.min(12, Math.round(v.cellPaddingPx * 10) / 10));
+        }
+        if (Array.isArray(v.colWidthsPx) && v.colWidthsPx.length > 0) {
+          const cols = v.colWidthsPx
+            .slice(0, 60)
+            .map((w) => Number(w))
+            .filter((w) => Number.isFinite(w) && w > 0)
+            .map((w) => Math.max(18, Math.min(900, Math.round(w))));
+          if (cols.length > 0) entry.colWidthsPx = cols;
+        }
+        if (
+          entry.widthPct !== undefined ||
+          entry.fontSizePt !== undefined ||
+          entry.cellPaddingPx !== undefined ||
+          entry.colWidthsPx !== undefined
+        ) {
+          normalizedTableLayouts[clampStr(k, 80)] = entry;
+        }
+      });
+  }
+
   return {
     ...merged,
     selectedReportTypes,
@@ -206,6 +245,7 @@ function normalizeReportPrefs(
         : fallback.selectedTeacherId ?? '',
     showSignatureImage: raw?.showSignatureImage ?? fallback.showSignatureImage,
     sheetOrientations: normalizedSheetOrientations,
+    tableLayouts: normalizedTableLayouts,
   };
 }
 

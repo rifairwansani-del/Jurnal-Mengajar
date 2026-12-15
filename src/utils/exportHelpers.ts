@@ -1260,7 +1260,8 @@ function splitWideTableForPrint(table: HTMLTableElement, usableWidthPx: number) 
 }
 
 function fitTableHorizontallyForPrint(table: HTMLTableElement, usableWidthPx: number) {
-  table.style.width = '100%';
+  const customWidthPct = table.getAttribute('data-custom-width-pct');
+  table.style.width = customWidthPct ? `${customWidthPct}%` : '100%';
   table.style.maxWidth = 'none';
   if (table.scrollWidth <= usableWidthPx) return;
 
@@ -1514,7 +1515,7 @@ async function paginateSheetsIntoPrintHtml(options: {
     const pageHmm = orient === 'landscape' ? paperCfg.widthMm : paperCfg.heightMm;
     const usableWpx = Math.floor((pageWmm - 24) * MM_TO_PX);
     const usableHpx = Math.floor((pageHmm - 24) * MM_TO_PX);
-    const safeHpx = Math.floor(usableHpx * 0.94);
+    const safeHpx = Math.floor(usableHpx * 0.97);
     return { usableWidthPx: usableWpx, safePageHeightPx: safeHpx };
   };
 
@@ -1688,9 +1689,23 @@ async function paginateSheetsIntoPrintHtml(options: {
 
           if (block.isSignature && heightPx > limitPx && currentPage.bodyEl.children.length > 1) {
             // Try compacting top spacing slightly first so signature stays on same page if it nearly fits
-            cloneNode.style.marginTop = '10px';
-            cloneNode.style.paddingTop = '4px';
+            cloneNode.style.marginTop = '8px';
+            cloneNode.style.paddingTop = '2px';
             heightPx = currentPage.pageEl.getBoundingClientRect().height;
+            if (heightPx > limitPx) {
+              const prevTables = Array.from(
+                currentPage.bodyEl.querySelectorAll('table.report-data-table')
+              ) as HTMLTableElement[];
+              const lastTbl = prevTables[prevTables.length - 1];
+              if (lastTbl) {
+                lastTbl.querySelectorAll('th, td').forEach((cell) => {
+                  const htmlCell = cell as HTMLElement;
+                  htmlCell.style.paddingTop = '2px';
+                  htmlCell.style.paddingBottom = '2px';
+                });
+                heightPx = currentPage.pageEl.getBoundingClientRect().height;
+              }
+            }
           }
 
           if (heightPx > limitPx && currentPage.bodyEl.children.length > 1) {
@@ -2049,7 +2064,7 @@ export async function exportDatasetToPdf(options: {
     body: rows.length === 0 ? [headers.map(() => '-')] : rows,
   });
 
-  cursorY = (doc as unknown as { lastAutoTable: { finalY: number } }).lastAutoTable.finalY + 8;
+  cursorY = (doc as unknown as { lastAutoTable: { finalY: number } }).lastAutoTable.finalY + 6;
 
   const PX_TO_MM = 0.264583;
   const kepsekSigSizePx = Math.max(
@@ -2082,9 +2097,21 @@ export async function exportDatasetToPdf(options: {
   const stampOffsetX = sigPos.stampOffsetX ?? 0;
   const stampOffsetY = sigPos.stampOffsetY ?? 0;
 
-  if (cursorY > pageHeight - 48) {
-    doc.addPage();
-    cursorY = 14;
+  const neededSigDepthMm = Math.max(
+    32,
+    Math.ceil(16 + Math.max(kepsekSigSizePx, guruSigSizePx) * PX_TO_MM * 0.5 + 2)
+  );
+  const totalDatasetSigMm =
+    sigPos.preset === 'kiri' || sigPos.preset === 'kanan'
+      ? 35 + neededSigDepthMm
+      : neededSigDepthMm;
+  if (cursorY + totalDatasetSigMm > pageHeight - 8) {
+    if (cursorY - 2 + totalDatasetSigMm <= pageHeight - 8) {
+      cursorY -= 2;
+    } else {
+      doc.addPage(paperCfg.jsPdfFormat, orientation);
+      cursorY = 16;
+    }
   }
 
   const drawPdfSigBlock = (

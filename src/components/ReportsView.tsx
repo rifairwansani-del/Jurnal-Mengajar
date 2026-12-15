@@ -38,8 +38,10 @@ import {
   SignatureLayoutPreset,
   SignaturePositionSettings,
   SystemSettings,
+  TableLayoutPreference,
   Teacher,
 } from '../types';
+import { ResizableReportTable } from './ResizableReportTable';
 import {
   PAPER_SIZE_CONFIG,
   drawPdfKopSurat,
@@ -521,6 +523,9 @@ export function ReportsView({
   const [sheetOrientations, setSheetOrientations] = useState<Record<string, PaperOrientation>>(
     () => ({ ...(savedPrefs?.sheetOrientations || {}) })
   );
+  const [tableLayouts, setTableLayouts] = useState<Record<string, TableLayoutPreference>>(
+    () => ({ ...(savedPrefs?.tableLayouts || {}) })
+  );
   const [paperSize, setPaperSize] = useState<PaperSizeId | ''>(() => savedPrefs?.paperSize || 'A4');
   const [fontFamily, setFontFamily] = useState<PrintFontFamily | ''>(
     () => savedPrefs?.fontFamily || 'Times New Roman'
@@ -537,6 +542,33 @@ export function ReportsView({
       .filter(([, v]) => (v === 'portrait' || v === 'landscape') && v !== baseOrient)
       .sort(([a], [b]) => a.localeCompare(b));
     return JSON.stringify(Object.fromEntries(entries));
+  };
+
+  const serializeTableLayouts = (rec: Record<string, TableLayoutPreference> | undefined) => {
+    if (!rec) return '{}';
+    const cleanEntries = Object.entries(rec)
+      .filter(
+        ([, v]) =>
+          v &&
+          (v.widthPct !== undefined ||
+            v.fontSizePt !== undefined ||
+            v.cellPaddingPx !== undefined ||
+            (v.colWidthsPx && v.colWidthsPx.length > 0))
+      )
+      .sort(([a], [b]) => a.localeCompare(b));
+    return JSON.stringify(Object.fromEntries(cleanEntries));
+  };
+
+  const updateTableLayout = (tableKey: string, next: TableLayoutPreference | null) => {
+    setTableLayouts((prev) => {
+      if (!next) {
+        if (!(tableKey in prev)) return prev;
+        const copy = { ...prev };
+        delete copy[tableKey];
+        return copy;
+      }
+      return { ...prev, [tableKey]: next };
+    });
   };
 
   const getSheetOrientation = (sheetKey: string): PaperOrientation =>
@@ -1018,6 +1050,7 @@ export function ReportsView({
       orientation !== prefs.orientation ||
       serializeSheetOrientations(sheetOrientations, orientation) !==
         serializeSheetOrientations(prefs.sheetOrientations, prefs.orientation) ||
+      serializeTableLayouts(tableLayouts) !== serializeTableLayouts(prefs.tableLayouts) ||
       paperSize !== prefs.paperSize ||
       fontFamily !== prefs.fontFamily;
     const sigChanged =
@@ -1086,6 +1119,7 @@ export function ReportsView({
     showSignatureImage,
     orientation,
     sheetOrientations,
+    tableLayouts,
     paperSize,
     fontFamily,
     sigPos,
@@ -1141,6 +1175,7 @@ export function ReportsView({
       showSignatureImage,
       orientation,
       sheetOrientations: cleanSheetOrientations,
+      tableLayouts,
       paperSize,
       fontFamily,
     };
@@ -1224,6 +1259,7 @@ export function ReportsView({
     setShowSignatureImage(prefs.showSignatureImage);
     setOrientation(prefs.orientation);
     setSheetOrientations({ ...(prefs.sheetOrientations || {}) });
+    setTableLayouts({ ...(prefs.tableLayouts || {}) });
     setPaperSize(prefs.paperSize);
     setFontFamily(prefs.fontFamily);
     setSigPos(
@@ -3807,46 +3843,180 @@ export function ReportsView({
           cursorY += 1.5;
         };
 
-        const maxSingleSigHeightMm = Math.max(
-          36,
-          Math.ceil(Math.max(kepsekSigPx, guruSigPx) * PX_TO_MM + 24)
-        );
+        const getPdfSigBlockDepthMm = (
+          hasSigImg: boolean,
+          sigPx: number,
+          sigOffsetY: number,
+          hasStampImg: boolean
+        ) => {
+          let depth = 31.5;
+          if (hasSigImg) {
+            const sigBoxH = sigPx * PX_TO_MM;
+            depth = Math.max(
+              depth,
+              15 + sigBoxH / 2 + Math.max(0, sigOffsetY * PX_TO_MM) + 1.5
+            );
+          }
+          if (hasStampImg) {
+            depth = Math.max(
+              depth,
+              16 + stampMm / 2 + Math.max(0, stampOffsetY * PX_TO_MM) + 1.5
+            );
+          }
+          return Math.ceil(depth);
+        };
+        const kepsekDepthMm = showTtdKepsek
+          ? getPdfSigBlockDepthMm(
+              Boolean(kepsekSigInfo),
+              kepsekSigPx,
+              kepsekSigOffsetY,
+              Boolean(sigPos.showStamp && stampInfo)
+            )
+          : 0;
+        const guruDepthMm = showTtdGuru
+          ? getPdfSigBlockDepthMm(Boolean(guruSigInfo), guruSigPx, guruSigOffsetY, false)
+          : 0;
         const bothSigShown = showTtdKepsek && showTtdGuru;
-        const neededSigH = !bothSigShown
-          ? maxSingleSigHeightMm
+        const neededSigH = !showTtdKepsek && !showTtdGuru
+          ? 0
+          : !bothSigShown
+          ? showTtdKepsek
+            ? (sigPos.preset === 'bebas' ? Math.max(0, sigPos.principalY) * PX_TO_MM : 0) +
+              kepsekDepthMm
+            : (sigPos.preset === 'bebas' ? Math.max(0, sigPos.teacherY) * PX_TO_MM : 0) +
+              guruDepthMm
           : sigPos.preset === 'kiri' || sigPos.preset === 'kanan'
-          ? 36 + maxSingleSigHeightMm
+          ? 36 + guruDepthMm
           : sigPos.preset === 'bebas'
           ? Math.max(
-              maxSingleSigHeightMm,
-              Math.ceil(Math.max(sigPos.principalY, sigPos.teacherY) * PX_TO_MM + maxSingleSigHeightMm)
+              Math.max(0, sigPos.principalY) * PX_TO_MM + kepsekDepthMm,
+              Math.max(0, sigPos.teacherY) * PX_TO_MM + guruDepthMm
             )
-          : maxSingleSigHeightMm;
+          : Math.max(kepsekDepthMm, guruDepthMm);
+
+        const applyCustomTableLayoutToPdfConfig = (
+          tableKey: string | undefined,
+          cfg: Parameters<typeof autoTable>[1]
+        ): Parameters<typeof autoTable>[1] => {
+          if (!tableKey) return cfg;
+          const custom = tableLayouts[tableKey];
+          if (!custom) return cfg;
+          const headRow = Array.isArray(cfg.head) && Array.isArray(cfg.head[0]) ? cfg.head[0] : [];
+          const colCount = headRow.length;
+          const nextStyles = { ...(cfg.styles || {}) };
+          if (typeof custom.fontSizePt === 'number') {
+            nextStyles.fontSize = custom.fontSizePt;
+          }
+          if (typeof custom.cellPaddingPx === 'number') {
+            nextStyles.cellPadding = Math.max(
+              0.4,
+              Number((custom.cellPaddingPx * PX_TO_MM).toFixed(2))
+            );
+          }
+          const widthPct =
+            typeof custom.widthPct === 'number'
+              ? Math.max(50, Math.min(100, custom.widthPct))
+              : 100;
+          const targetTableWidthMm = Number(((usableWidth * widthPct) / 100).toFixed(2));
+          const existingCols =
+            (cfg.columnStyles as Record<
+              number,
+              { halign?: 'left' | 'center' | 'right'; cellWidth?: number | 'auto' | 'wrap' }
+            >) || {};
+          const nextColStyles: Record<
+            number,
+            { halign?: 'left' | 'center' | 'right'; cellWidth?: number | 'auto' | 'wrap' }
+          > = { ...existingCols };
+          if (
+            colCount > 0 &&
+            Array.isArray(custom.colWidthsPx) &&
+            custom.colWidthsPx.length === colCount
+          ) {
+            const sumPx = custom.colWidthsPx.reduce((acc, v) => acc + Math.max(12, v), 0);
+            if (sumPx > 0) {
+              custom.colWidthsPx.forEach((wPx, idx) => {
+                const wMm = Number(((Math.max(12, wPx) / sumPx) * targetTableWidthMm).toFixed(2));
+                nextColStyles[idx] = {
+                  ...(nextColStyles[idx] || {}),
+                  cellWidth: wMm,
+                };
+              });
+            }
+          }
+          return {
+            ...cfg,
+            ...(widthPct < 100 ? { tableWidth: targetTableWidthMm } : {}),
+            styles: nextStyles,
+            columnStyles: nextColStyles,
+          };
+        };
 
         const runTableWithSigGuard = (
           tableConfig: Parameters<typeof autoTable>[1],
-          isFinalTableOfSheet: boolean
+          isFinalTableOfSheet: boolean,
+          tableKey?: string
         ) => {
-          const finalConfig: Parameters<typeof autoTable>[1] = {
+          const finalConfig = applyCustomTableLayoutToPdfConfig(tableKey, {
             rowPageBreak: 'avoid',
             ...tableConfig,
-          };
+          });
           const bodyArr = Array.isArray(finalConfig.body) ? finalConfig.body : [];
           if (
             isFinalTableOfSheet &&
             (showTtdKepsek || showTtdGuru) &&
             bodyArr.length >= 2
           ) {
+            const bottomMarginForSigMm = 8;
+            const minSigGapMm = 4;
+            const maxFinalYWithSig = pageHeight - bottomMarginForSigMm - neededSigH - minSigGapMm;
+
             const probeDoc = new jsPDF({
               orientation: sheetOrient,
               unit: 'mm',
               format: paperCfg.jsPdfFormat,
             });
             autoTable(probeDoc, { ...finalConfig });
+            const probePages = probeDoc.getNumberOfPages();
             const probeFinalY =
               (probeDoc as unknown as { lastAutoTable: { finalY: number } }).lastAutoTable
                 ?.finalY ?? cursorY;
-            if (probeFinalY > pageHeight - neededSigH - 12) {
+
+            if (probeFinalY > maxFinalYWithSig) {
+              const baseFontSize =
+                typeof finalConfig.styles?.fontSize === 'number'
+                  ? finalConfig.styles.fontSize
+                  : 8;
+              const basePad =
+                typeof finalConfig.styles?.cellPadding === 'number'
+                  ? finalConfig.styles.cellPadding
+                  : 1.45;
+              const compactConfig: Parameters<typeof autoTable>[1] = {
+                ...finalConfig,
+                styles: {
+                  ...finalConfig.styles,
+                  fontSize: Math.max(7.2, Number((baseFontSize - 0.5).toFixed(1))),
+                  cellPadding: Math.min(basePad, 1.0),
+                },
+              };
+              const compactProbeDoc = new jsPDF({
+                orientation: sheetOrient,
+                unit: 'mm',
+                format: paperCfg.jsPdfFormat,
+              });
+              autoTable(compactProbeDoc, { ...compactConfig });
+              const compactPages = compactProbeDoc.getNumberOfPages();
+              const compactFinalY =
+                (compactProbeDoc as unknown as { lastAutoTable: { finalY: number } }).lastAutoTable
+                  ?.finalY ?? cursorY;
+
+              if (compactFinalY <= maxFinalYWithSig && compactPages <= probePages) {
+                autoTable(doc, compactConfig);
+                cursorY =
+                  (doc as unknown as { lastAutoTable: { finalY: number } }).lastAutoTable
+                    .finalY + 4;
+                return;
+              }
+
               const tailCount = bodyArr.length >= 7 ? 3 : bodyArr.length >= 4 ? 2 : 1;
               const headRows = bodyArr.slice(0, bodyArr.length - tailCount);
               const tailRows = bodyArr.slice(bodyArr.length - tailCount);
@@ -3928,7 +4098,8 @@ export function ReportsView({
                       ];
                     }),
             },
-            true
+            true,
+            'journal'
           );
           cursorY += 2;
         }
@@ -4063,7 +4234,8 @@ export function ReportsView({
                         ];
                       }),
               },
-              chunkIdx === attChunks.length - 1
+              chunkIdx === attChunks.length - 1,
+              attChunks.length > 1 ? `attendance_part_${chunk.partIndex}` : 'attendance'
             );
 
             if (chunkIdx < attChunks.length - 1) {
@@ -4152,7 +4324,8 @@ export function ReportsView({
                       r.pct !== null ? `${r.pct.toFixed(0)}%` : '-',
                     ]),
             },
-            true
+            true,
+            'attendance_monthly'
           );
           cursorY += 2;
         }
@@ -4162,41 +4335,44 @@ export function ReportsView({
           drawSectionTitle(
             `Monitoring Ketidakhadiran (S/I/A/D) — Rekap Siswa Kelas ${cls}${subjFilter ? ` (${subjFilter})` : ''}`
           );
-          autoTable(doc, {
-            startY: cursorY,
-            rowPageBreak: 'avoid',
-            margin: { left: marginX, right: marginX, top: 14, bottom: 14 },
-            styles: commonTableStyles,
-            headStyles: commonHeadStyles,
-            columnStyles: {
-              0: { halign: 'center', cellWidth: 8 },
-              1: { halign: 'center', cellWidth: 16.5 },
-              2: { cellWidth: 'auto' },
-              3: { halign: 'center', cellWidth: 18 },
-              4: { halign: 'center', cellWidth: 7.5 },
-              5: { halign: 'center', cellWidth: 7.5 },
-              6: { halign: 'center', cellWidth: 7.5 },
-              7: { halign: 'center', cellWidth: 7.5 },
-              8: { halign: 'center', cellWidth: 11.5 },
-              9: { cellWidth: 'auto' },
-            },
-            head: [['No', 'NIS', 'Nama Siswa', 'Kelas', 'S', 'I', 'A', 'D', 'Total', 'Pembinaan']],
-            body:
-              clsMonitoring.summary.length === 0
-                ? [['-', '-', `Seluruh siswa kelas ${cls}${subjFilter ? ` (${subjFilter})` : ''} tercatat Hadir 100% pada periode ini`, cls, 0, 0, 0, 0, 0, '-']]
-                : clsMonitoring.summary.map((it, idx) => [
-                    idx + 1,
-                    it.nis,
-                    it.name,
-                    it.className,
-                    it.S,
-                    it.I,
-                    it.A,
-                    it.D,
-                    it.total,
-                    it.action,
-                  ]),
-          });
+          autoTable(
+            doc,
+            applyCustomTableLayoutToPdfConfig('attendance_monitoring_summary', {
+              startY: cursorY,
+              rowPageBreak: 'avoid',
+              margin: { left: marginX, right: marginX, top: 14, bottom: 14 },
+              styles: commonTableStyles,
+              headStyles: commonHeadStyles,
+              columnStyles: {
+                0: { halign: 'center', cellWidth: 8 },
+                1: { halign: 'center', cellWidth: 16.5 },
+                2: { cellWidth: 'auto' },
+                3: { halign: 'center', cellWidth: 18 },
+                4: { halign: 'center', cellWidth: 7.5 },
+                5: { halign: 'center', cellWidth: 7.5 },
+                6: { halign: 'center', cellWidth: 7.5 },
+                7: { halign: 'center', cellWidth: 7.5 },
+                8: { halign: 'center', cellWidth: 11.5 },
+                9: { cellWidth: 'auto' },
+              },
+              head: [['No', 'NIS', 'Nama Siswa', 'Kelas', 'S', 'I', 'A', 'D', 'Total', 'Pembinaan']],
+              body:
+                clsMonitoring.summary.length === 0
+                  ? [['-', '-', `Seluruh siswa kelas ${cls}${subjFilter ? ` (${subjFilter})` : ''} tercatat Hadir 100% pada periode ini`, cls, 0, 0, 0, 0, 0, '-']]
+                  : clsMonitoring.summary.map((it, idx) => [
+                      idx + 1,
+                      it.nis,
+                      it.name,
+                      it.className,
+                      it.S,
+                      it.I,
+                      it.A,
+                      it.D,
+                      it.total,
+                      it.action,
+                    ]),
+            })
+          );
           cursorY =
             (doc as unknown as { lastAutoTable: { finalY: number } }).lastAutoTable.finalY + 6;
 
@@ -4234,7 +4410,8 @@ export function ReportsView({
                       c.note,
                     ]),
             },
-            true
+            true,
+            'attendance_monitoring_chronology'
           );
           cursorY += 2;
         }
@@ -4309,7 +4486,8 @@ export function ReportsView({
                           r.status,
                         ]),
                 },
-                true
+                true,
+                'grades_daily'
               );
               cursorY += 2;
             }
@@ -4366,7 +4544,8 @@ export function ReportsView({
                         r.status,
                       ]),
               },
-              true
+              true,
+              'grades'
             );
             cursorY += 2;
           }
@@ -4435,7 +4614,8 @@ export function ReportsView({
                         r.rekomendasi,
                       ]),
               },
-              true
+              true,
+              'grades_remedial'
             );
             cursorY += 2;
           }
@@ -4481,7 +4661,8 @@ export function ReportsView({
                       r.status,
                     ]),
             },
-            true
+            true,
+            'grades_leger'
           );
           cursorY += 2;
         }
@@ -4501,7 +4682,7 @@ export function ReportsView({
               columnStyles: rosterWide
                 ? {
                     0: { halign: 'center', cellWidth: 8 },
-                    1: { halign: 'center', cellWidth: 25 },
+                    1: { halign: 'center', cellWidth: 31 },
                     2: { cellWidth: 'auto' },
                     3: { halign: 'center', cellWidth: 8.5 },
                     4: { halign: 'center', cellWidth: 22 },
@@ -4514,7 +4695,7 @@ export function ReportsView({
                   }
                 : {
                     0: { halign: 'center', cellWidth: 7 },
-                    1: { halign: 'center', cellWidth: 22 },
+                    1: { halign: 'center', cellWidth: 28 },
                     2: { cellWidth: 'auto' },
                     3: { halign: 'center', cellWidth: 7.5 },
                     4: { halign: 'center', cellWidth: 15 },
@@ -4557,7 +4738,8 @@ export function ReportsView({
                       st.status,
                     ]),
             },
-            true
+            true,
+            'students_roster'
           );
           cursorY += 2;
         }
@@ -4565,51 +4747,54 @@ export function ReportsView({
         if (sheet.reportType === 'teacher_activity') {
           drawSectionTitle('Aktivitas & Penilaian Kinerja Guru — Ringkasan');
           drawEffectiveDaysPdfNote();
-          autoTable(doc, {
-            startY: cursorY,
-            rowPageBreak: 'avoid',
-            margin: { left: marginX, right: marginX, top: 14, bottom: 14 },
-            styles: { ...commonTableStyles, fontSize: 7.5 },
-            headStyles: commonHeadStyles,
-            columnStyles: {
-              0: { halign: 'center', cellWidth: 7.5 },
-              1: { halign: 'center', cellWidth: 30 },
-              2: { cellWidth: 33 },
-              3: { cellWidth: 'auto' },
-              4: { halign: 'center', cellWidth: 11.5 },
-              5: { halign: 'center', cellWidth: 11.5 },
-              6: { halign: 'center', cellWidth: 12.5 },
-              7: { halign: 'center', cellWidth: 11.5 },
-              8: { halign: 'right', cellWidth: 14 },
-              9: { halign: 'center', cellWidth: 20 },
-            },
-            head: [
-              [
-                'No',
-                'NIP',
-                'Nama Guru',
-                'Jabatan / Mapel',
-                'Jadwal',
-                'Jurnal',
-                '% Hadir',
-                'Dinilai',
-                'Rata Nilai',
-                'Kinerja',
+          autoTable(
+            doc,
+            applyCustomTableLayoutToPdfConfig('teacher_activity_summary', {
+              startY: cursorY,
+              rowPageBreak: 'avoid',
+              margin: { left: marginX, right: marginX, top: 14, bottom: 14 },
+              styles: { ...commonTableStyles, fontSize: 7.5 },
+              headStyles: commonHeadStyles,
+              columnStyles: {
+                0: { halign: 'center', cellWidth: 7.5 },
+                1: { halign: 'center', cellWidth: 30 },
+                2: { cellWidth: 33 },
+                3: { cellWidth: 'auto' },
+                4: { halign: 'center', cellWidth: 11.5 },
+                5: { halign: 'center', cellWidth: 11.5 },
+                6: { halign: 'center', cellWidth: 12.5 },
+                7: { halign: 'center', cellWidth: 11.5 },
+                8: { halign: 'right', cellWidth: 14 },
+                9: { halign: 'center', cellWidth: 20 },
+              },
+              head: [
+                [
+                  'No',
+                  'NIP',
+                  'Nama Guru',
+                  'Jabatan / Mapel',
+                  'Jadwal',
+                  'Jurnal',
+                  '% Hadir',
+                  'Dinilai',
+                  'Rata Nilai',
+                  'Kinerja',
+                ],
               ],
-            ],
-            body: teacherActivityData.summary.map((t) => [
-              t.no,
-              t.nip,
-              t.name,
-              `${t.position} (${t.subject})`,
-              t.scheduleCount,
-              t.journalCount,
-              t.avgAttendance !== null ? `${t.avgAttendance.toFixed(0)}%` : '-',
-              t.assessedStudents,
-              t.avgGrade !== null ? t.avgGrade.toFixed(1) : '-',
-              t.kinerja,
-            ]),
-          });
+              body: teacherActivityData.summary.map((t) => [
+                t.no,
+                t.nip,
+                t.name,
+                `${t.position} (${t.subject})`,
+                t.scheduleCount,
+                t.journalCount,
+                t.avgAttendance !== null ? `${t.avgAttendance.toFixed(0)}%` : '-',
+                t.assessedStudents,
+                t.avgGrade !== null ? t.avgGrade.toFixed(1) : '-',
+                t.kinerja,
+              ]),
+            })
+          );
           cursorY =
             (doc as unknown as { lastAutoTable: { finalY: number } }).lastAutoTable.finalY + 6;
 
@@ -4643,7 +4828,8 @@ export function ReportsView({
                       `${r.pct.toFixed(0)}%`,
                     ]),
             },
-            true
+            true,
+            'teacher_activity_recent'
           );
           cursorY += 2;
         }
@@ -4703,11 +4889,16 @@ export function ReportsView({
 
         // Signature Block matching Preview & sigPos 1:1 on each sheet
         if (showTtdKepsek || showTtdGuru) {
-          if (cursorY > pageHeight - neededSigH) {
-            doc.addPage(paperCfg.jsPdfFormat, sheetOrient);
-            cursorY = 14;
+          let sigBaseY = cursorY + 4;
+          if (sigBaseY + neededSigH > pageHeight - 8) {
+            if (cursorY - 2 + neededSigH <= pageHeight - 8) {
+              sigBaseY = cursorY - 2;
+            } else {
+              doc.addPage(paperCfg.jsPdfFormat, sheetOrient);
+              cursorY = 16;
+              sigBaseY = cursorY + 2;
+            }
           }
-          const sigBaseY = cursorY + 4;
           const maxSigX = pageWidth - marginX - 40;
 
           const stampOnKepsek = sigPos.showStamp;
@@ -4724,14 +4915,14 @@ export function ReportsView({
           } else if (sigPos.preset === 'kiri') {
             kepsekX = marginX + 4.5;
             guruX = marginX + 4.5;
-            guruY = sigBaseY + 36;
+            guruY = showTtdKepsek ? sigBaseY + 36 : sigBaseY;
           } else if (sigPos.preset === 'tengah') {
             kepsekX = pageWidth / 2 - 58;
             guruX = pageWidth / 2 + 12;
           } else if (sigPos.preset === 'kanan') {
             kepsekX = pageWidth - marginX - 63.5;
             guruX = pageWidth - marginX - 63.5;
-            guruY = sigBaseY + 36;
+            guruY = showTtdKepsek ? sigBaseY + 36 : sigBaseY;
           } else if (sigPos.preset === 'bebas') {
             kepsekX = Math.min(maxSigX, marginX + (usableWidth * sigPos.principalX) / 100);
             kepsekY = sigBaseY + sigPos.principalY * PX_TO_MM;
@@ -7210,6 +7401,16 @@ export function ReportsView({
           </div>
 
           <div className="flex flex-col-reverse sm:flex-row sm:flex-wrap sm:items-center gap-2">
+            {Object.keys(tableLayouts).length > 0 && (
+              <button
+                type="button"
+                onClick={() => setTableLayouts({})}
+                className="w-full sm:w-auto justify-center min-h-[44px] sm:min-h-0 app-pressable px-3 py-2 rounded-lg border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                Reset Ukuran Tabel
+              </button>
+            )}
             {hasUnsavedChanges && (
               <button
                 type="button"
@@ -8733,6 +8934,13 @@ export function ReportsView({
                               {partSuffix}
                             </h3>
                             {isFirstPart && renderEffectiveDaysStrip()}
+                            <ResizableReportTable
+                              tableKey={attChunks.length > 1 ? `attendance_part_${chunk.partIndex}` : 'attendance'}
+                              layout={tableLayouts[attChunks.length > 1 ? `attendance_part_${chunk.partIndex}` : 'attendance']}
+                              defaultFontSizePt={7.5}
+                              defaultPadPx={3.5}
+                              onUpdateLayout={updateTableLayout}
+                            >
                             <table
                               className="report-data-table"
                               data-repeat-cols="4"
@@ -9019,6 +9227,7 @@ export function ReportsView({
                                 )}
                               </tbody>
                             </table>
+                            </ResizableReportTable>
                           </div>
 
                           {!isLastPart ? (
@@ -9085,6 +9294,13 @@ export function ReportsView({
                           Jurnal Kegiatan Mengajar — Kelas {cls}{subjFilter ? ` (${subjFilter})` : ''}
                         </h3>
                         {renderEffectiveDaysStrip()}
+                        <ResizableReportTable
+                          tableKey="journal"
+                          layout={tableLayouts['journal']}
+                          defaultFontSizePt={8}
+                          defaultPadPx={4}
+                          onUpdateLayout={updateTableLayout}
+                        >
                         <table className="report-data-table" style={{ width: '100%', borderCollapse: 'collapse', fontSize: '8pt' }}>
                           <thead>
                             <tr style={{ backgroundColor: '#f1f5f9' }}>
@@ -9136,6 +9352,7 @@ export function ReportsView({
                             )}
                           </tbody>
                         </table>
+                        </ResizableReportTable>
                       </div>
                     );
                   })()}
@@ -9163,6 +9380,13 @@ export function ReportsView({
                           </tbody>
                         </table>
                         {renderEffectiveDaysStrip()}
+                        <ResizableReportTable
+                          tableKey="attendance_monthly"
+                          layout={tableLayouts['attendance_monthly']}
+                          defaultFontSizePt={8}
+                          defaultPadPx={4}
+                          onUpdateLayout={updateTableLayout}
+                        >
                         <table className="report-data-table" style={{ width: '100%', borderCollapse: 'collapse', fontSize: '8pt' }}>
                           <thead>
                             <tr style={{ backgroundColor: '#f1f5f9' }}>
@@ -9220,6 +9444,7 @@ export function ReportsView({
                             )}
                           </tbody>
                         </table>
+                        </ResizableReportTable>
                       </div>
                     );
                   })()}
@@ -9234,6 +9459,13 @@ export function ReportsView({
                           <h3 style={{ fontSize: '10pt', fontWeight: 700, marginBottom: '6px' }}>
                             Monitoring S/I/A/D — Rekap Akumulasi Ketidakhadiran Kelas {cls}{subjFilter ? ` (${subjFilter})` : ''}
                           </h3>
+                          <ResizableReportTable
+                            tableKey="attendance_monitoring_summary"
+                            layout={tableLayouts['attendance_monitoring_summary']}
+                            defaultFontSizePt={8}
+                            defaultPadPx={4}
+                            onUpdateLayout={updateTableLayout}
+                          >
                           <table className="report-data-table" style={{ width: '100%', borderCollapse: 'collapse', fontSize: '8pt' }}>
                             <thead>
                               <tr style={{ backgroundColor: '#f1f5f9' }}>
@@ -9274,12 +9506,20 @@ export function ReportsView({
                               )}
                             </tbody>
                           </table>
+                          </ResizableReportTable>
                         </div>
 
                         <div>
                           <h3 style={{ fontSize: '10pt', fontWeight: 700, marginBottom: '6px' }}>
                             Kronologi Ketidakhadiran (S/I/A/D) — Kelas {cls}{subjFilter ? ` (${subjFilter})` : ''}
                           </h3>
+                          <ResizableReportTable
+                            tableKey="attendance_monitoring_chronology"
+                            layout={tableLayouts['attendance_monitoring_chronology']}
+                            defaultFontSizePt={8}
+                            defaultPadPx={4}
+                            onUpdateLayout={updateTableLayout}
+                          >
                           <table className="report-data-table" style={{ width: '100%', borderCollapse: 'collapse', fontSize: '8pt' }}>
                             <thead>
                               <tr style={{ backgroundColor: '#f1f5f9' }}>
@@ -9316,6 +9556,7 @@ export function ReportsView({
                               )}
                             </tbody>
                           </table>
+                          </ResizableReportTable>
                         </div>
                       </div>
                     );
@@ -9351,6 +9592,13 @@ export function ReportsView({
                         <h3 style={{ fontSize: '10pt', fontWeight: 700, marginBottom: '6px' }}>
                           Rekap Nilai Harian — Kelas {cls} ({subj})
                         </h3>
+                        <ResizableReportTable
+                          tableKey="grades_daily"
+                          layout={tableLayouts['grades_daily']}
+                          defaultFontSizePt={8}
+                          defaultPadPx={4}
+                          onUpdateLayout={updateTableLayout}
+                        >
                         <table className="report-data-table" style={{ width: '100%', borderCollapse: 'collapse', fontSize: '8pt' }}>
                           <thead>
                             <tr style={{ backgroundColor: '#f1f5f9' }}>
@@ -9398,6 +9646,7 @@ export function ReportsView({
                             )}
                           </tbody>
                         </table>
+                        </ResizableReportTable>
                       </div>
                     );
                   })()}
@@ -9420,6 +9669,13 @@ export function ReportsView({
                         <h3 style={{ fontSize: '10pt', fontWeight: 700, marginBottom: '6px' }}>
                           Rekap Matriks Nilai — Kelas {cls} ({subj})
                         </h3>
+                        <ResizableReportTable
+                          tableKey="grades"
+                          layout={tableLayouts['grades']}
+                          defaultFontSizePt={8}
+                          defaultPadPx={4}
+                          onUpdateLayout={updateTableLayout}
+                        >
                         <table className="report-data-table" style={{ width: '100%', borderCollapse: 'collapse', fontSize: '8pt' }}>
                           <thead>
                             <tr style={{ backgroundColor: '#f1f5f9' }}>
@@ -9467,6 +9723,7 @@ export function ReportsView({
                             )}
                           </tbody>
                         </table>
+                        </ResizableReportTable>
                       </div>
                     );
                   })()}
@@ -9500,6 +9757,13 @@ export function ReportsView({
                             </tr>
                           </tbody>
                         </table>
+                        <ResizableReportTable
+                          tableKey="grades_remedial"
+                          layout={tableLayouts['grades_remedial']}
+                          defaultFontSizePt={8}
+                          defaultPadPx={4}
+                          onUpdateLayout={updateTableLayout}
+                        >
                         <table className="report-data-table" style={{ width: '100%', borderCollapse: 'collapse', fontSize: '8pt' }}>
                           <thead>
                             <tr style={{ backgroundColor: '#f1f5f9' }}>
@@ -9544,6 +9808,7 @@ export function ReportsView({
                             )}
                           </tbody>
                         </table>
+                        </ResizableReportTable>
                       </div>
                     );
                   })()}
@@ -9556,6 +9821,13 @@ export function ReportsView({
                         <h3 style={{ fontSize: '10pt', fontWeight: 700, marginBottom: '6px' }}>
                           Leger Gabungan Nilai Lintas Mapel &amp; Peringkat — Kelas {cls}
                         </h3>
+                        <ResizableReportTable
+                          tableKey="grades_leger"
+                          layout={tableLayouts['grades_leger']}
+                          defaultFontSizePt={7.5}
+                          defaultPadPx={4}
+                          onUpdateLayout={updateTableLayout}
+                        >
                         <table className="report-data-table" style={{ width: '100%', borderCollapse: 'collapse', fontSize: '7.5pt' }}>
                           <thead>
                             <tr style={{ backgroundColor: '#f1f5f9' }}>
@@ -9604,6 +9876,7 @@ export function ReportsView({
                             )}
                           </tbody>
                         </table>
+                        </ResizableReportTable>
                       </div>
                     );
                   })()}
@@ -9616,6 +9889,13 @@ export function ReportsView({
                         <h3 style={{ fontSize: '10pt', fontWeight: 700, marginBottom: '6px' }}>
                           Daftar Induk Peserta Didik &amp; Wali Kelas — Kelas {cls} ({clsStudents.length} Siswa)
                         </h3>
+                        <ResizableReportTable
+                          tableKey="students_roster"
+                          layout={tableLayouts['students_roster']}
+                          defaultFontSizePt={7.5}
+                          defaultPadPx={4}
+                          onUpdateLayout={updateTableLayout}
+                        >
                         <table className="report-data-table" style={{ width: '100%', borderCollapse: 'collapse', fontSize: '7.5pt' }}>
                           <thead>
                             <tr style={{ backgroundColor: '#f1f5f9' }}>
@@ -9664,6 +9944,7 @@ export function ReportsView({
                             )}
                           </tbody>
                         </table>
+                        </ResizableReportTable>
                       </div>
                     );
                   })()}
@@ -9676,6 +9957,13 @@ export function ReportsView({
                           Ringkasan Aktivitas &amp; Penilaian Kinerja Guru
                         </h3>
                         {renderEffectiveDaysStrip()}
+                        <ResizableReportTable
+                          tableKey="teacher_activity_summary"
+                          layout={tableLayouts['teacher_activity_summary']}
+                          defaultFontSizePt={8}
+                          defaultPadPx={4}
+                          onUpdateLayout={updateTableLayout}
+                        >
                         <table className="report-data-table" style={{ width: '100%', borderCollapse: 'collapse', fontSize: '8pt' }}>
                           <thead>
                             <tr style={{ backgroundColor: '#f1f5f9' }}>
@@ -9714,12 +10002,20 @@ export function ReportsView({
                             ))}
                           </tbody>
                         </table>
+                        </ResizableReportTable>
                       </div>
 
                       <div>
                         <h3 style={{ fontSize: '10pt', fontWeight: 700, marginBottom: '6px' }}>
                           Riwayat Kinerja &amp; Pelaksanaan KBM Terbaru
                         </h3>
+                        <ResizableReportTable
+                          tableKey="teacher_activity_recent"
+                          layout={tableLayouts['teacher_activity_recent']}
+                          defaultFontSizePt={8}
+                          defaultPadPx={4}
+                          onUpdateLayout={updateTableLayout}
+                        >
                         <table className="report-data-table" style={{ width: '100%', borderCollapse: 'collapse', fontSize: '8pt' }}>
                           <thead>
                             <tr style={{ backgroundColor: '#f1f5f9' }}>
@@ -9756,6 +10052,7 @@ export function ReportsView({
                             )}
                           </tbody>
                         </table>
+                        </ResizableReportTable>
                       </div>
                     </div>
                   )}

@@ -163,6 +163,13 @@ export interface CoverBlockTransform {
 
 export type CoverLayoutSettings = Record<CoverElementId, CoverBlockTransform>;
 
+export interface TableLayoutPreference {
+  widthPct?: number;      // 50 - 100 (% of printable area, default 100)
+  fontSizePt?: number;    // 5.5 - 12 (pt)
+  cellPaddingPx?: number; // 1.5 - 12 (px vertical padding)
+  colWidthsPx?: number[]; // explicit column widths in px when column borders are dragged
+}
+
 export interface ReportPrintPreferences {
   reportType?: ReportType;
   selectedReportTypes: ReportSectionId[];
@@ -186,6 +193,7 @@ export interface ReportPrintPreferences {
   showSignatureImage: boolean;
   orientation: PaperOrientation;
   sheetOrientations?: Record<string, PaperOrientation>;
+  tableLayouts?: Record<string, TableLayoutPreference>;
   paperSize: PaperSizeId;
   fontFamily: PrintFontFamily;
   signaturePosition?: SignaturePositionSettings;
