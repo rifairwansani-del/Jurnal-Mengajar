@@ -38,7 +38,9 @@ import {
   printDatasetExact,
 } from '../utils/exportHelpers';
 import {
+  areClassNamesEquivalent,
   ATTENDANCE_STATUS_META,
+  buildRepairedJournalEntry,
   compareClassNames,
   compareIsoDates,
   compareStudentsByClassAndAbsent,
@@ -50,9 +52,12 @@ import {
   getStudentsForPeriod,
   getTeacherSubjects,
   getTodayISO,
+  isShiftedJournalEntry,
   isSpecialClass,
   isPlannedJournal,
   normalizeDateToISO,
+  parseStrictDateToISO,
+  resolveCanonicalClassName,
   resolveSubjectsForClassAndTeacher,
   summarizeJournalRow,
 } from '../utils/portalHelpers';
@@ -312,7 +317,7 @@ function resolveAttClassFromToken(
     .replace(/^kelas\s+/, '')
     .trim();
   if (!clean || clean === '-') return undefined;
-  return candidateClasses.find((c) => normalizeAttText(c) === clean);
+  return candidateClasses.find((c) => areClassNamesEquivalent(c, clean));
 }
 
 function parseSingleMeetingAttendanceRows(
@@ -711,15 +716,36 @@ export function JournalView({
     if (roleScope.allowedClasses !== null) {
       return roleScope.allowedClasses;
     }
-    const set = new Set(settings.masterClasses);
-    Object.keys(settings.specialClassMemberships || {}).forEach((cls) => {
-      if (cls) set.add(cls);
+    const list: string[] = [];
+    const addUniqueClass = (raw: string) => {
+      const clean = (raw || '').trim();
+      if (!clean) return;
+      if (!list.some((existing) => areClassNamesEquivalent(existing, clean))) {
+        list.push(clean);
+      }
+    };
+    settings.masterClasses.forEach(addUniqueClass);
+    Object.keys(settings.specialClassMemberships || {}).forEach(addUniqueClass);
+    students.forEach((s) => addUniqueClass(s.className));
+    journals.forEach((j) => {
+      if (
+        (j.academicYear || '').trim() === (session.academicYear || '').trim() &&
+        j.semester === session.semester &&
+        !isShiftedJournalEntry(j)
+      ) {
+        addUniqueClass(j.className);
+      }
     });
-    students.forEach((s) => {
-      if (s.className) set.add(s.className);
-    });
-    return Array.from(set).sort(compareClassNames);
-  }, [roleScope.allowedClasses, settings.masterClasses, settings.specialClassMemberships, students]);
+    return list.sort(compareClassNames);
+  }, [
+    roleScope.allowedClasses,
+    settings.masterClasses,
+    settings.specialClassMemberships,
+    students,
+    journals,
+    session.academicYear,
+    session.semester,
+  ]);
 
   const subjectOptions = useMemo(() => {
     if (caps.isGuruMapel && roleScope.allowedSubjects !== null) {
@@ -940,11 +966,12 @@ export function JournalView({
     }
 
     const normalizedDate = normalizeDateToISO(date, getTodayISO());
+    const canonicalClass = resolveCanonicalClassName(className, classOptions) || className.trim();
     const entry: JournalEntry = {
       id: editingId ?? `jrn-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       date: normalizedDate,
       jamKe: jamKe.trim() || '-',
-      className,
+      className: canonicalClass,
       subject,
       topic: topic.trim(),
       activity: activity.trim() || '-',
@@ -1075,13 +1102,24 @@ export function JournalView({
     () =>
       journals
         .filter((j) => {
-          if (j.academicYear !== session.academicYear || j.semester !== session.semester) {
+          if (
+            (j.academicYear || '').trim() !== (session.academicYear || '').trim() ||
+            j.semester !== session.semester
+          ) {
             return false;
           }
           if (caps.isAdmin || caps.isPrincipal) return true;
           if (caps.isGuruMapel) return roleScope.canWriteJournalFor(j.className, j.subject);
-          if (caps.isWaliKelas) return roleScope.homeroomClasses.includes(j.className);
-          if (caps.isGuruBk) return roleScope.counselingClasses.includes(j.className);
+          if (caps.isWaliKelas) {
+            return roleScope.homeroomClasses.some((c) =>
+              areClassNamesEquivalent(c, j.className)
+            );
+          }
+          if (caps.isGuruBk) {
+            return roleScope.counselingClasses.some((c) =>
+              areClassNamesEquivalent(c, j.className)
+            );
+          }
           return false;
         })
         .sort((a, b) => {
@@ -1108,7 +1146,11 @@ export function JournalView({
   const filteredHistory = useMemo(() => {
     const q = historySearch.trim().toLowerCase();
     return completedJournals.filter((j) => {
-      if (historyClassFilter && historyClassFilter !== 'ALL' && j.className !== historyClassFilter) {
+      if (
+        historyClassFilter &&
+        historyClassFilter !== 'ALL' &&
+        !areClassNamesEquivalent(j.className, historyClassFilter)
+      ) {
         return false;
       }
       if (q) {
@@ -1125,7 +1167,11 @@ export function JournalView({
   const filteredPlanned = useMemo(() => {
     const q = plannedSearch.trim().toLowerCase();
     return plannedJournals.filter((j) => {
-      if (plannedClassFilter && plannedClassFilter !== 'ALL' && j.className !== plannedClassFilter) {
+      if (
+        plannedClassFilter &&
+        plannedClassFilter !== 'ALL' &&
+        !areClassNamesEquivalent(j.className, plannedClassFilter)
+      ) {
         return false;
       }
       if (q) {
@@ -1137,6 +1183,64 @@ export function JournalView({
       return true;
     });
   }, [plannedJournals, plannedClassFilter, plannedSearch]);
+
+  const historyEmptyDiagnostic = useMemo(() => {
+    const selectedCls =
+      historyClassFilter && historyClassFilter !== 'ALL' ? historyClassFilter : '';
+    const plannedForClass = selectedCls
+      ? plannedJournals.filter((j) => areClassNamesEquivalent(j.className, selectedCls)).length
+      : 0;
+    const otherPeriodMatches = selectedCls
+      ? journals.filter(
+          (j) =>
+            ((j.academicYear || '').trim() !== (session.academicYear || '').trim() ||
+              j.semester !== session.semester) &&
+            areClassNamesEquivalent(j.className, selectedCls) &&
+            (caps.isAdmin ||
+              caps.isPrincipal ||
+              (caps.isGuruMapel && roleScope.canWriteJournalFor(j.className, j.subject)) ||
+              (caps.isWaliKelas &&
+                roleScope.homeroomClasses.some((c) => areClassNamesEquivalent(c, j.className))) ||
+              (caps.isGuruBk &&
+                roleScope.counselingClasses.some((c) => areClassNamesEquivalent(c, j.className))))
+        )
+      : [];
+    const otherPeriodLabels = Array.from(
+      new Set(
+        otherPeriodMatches.map(
+          (j) => `${j.academicYear || '-'} (${j.semester || 'Ganjil'})`
+        )
+      )
+    );
+    const availableCompletedClasses = Array.from(
+      new Set(completedJournals.map((j) => j.className).filter(Boolean))
+    ).sort(compareClassNames);
+    return {
+      selectedCls,
+      plannedForClass,
+      otherPeriodCount: otherPeriodMatches.length,
+      otherPeriodLabels,
+      availableCompletedClasses,
+    };
+  }, [
+    historyClassFilter,
+    plannedJournals,
+    journals,
+    completedJournals,
+    session.academicYear,
+    session.semester,
+    caps,
+    roleScope,
+  ]);
+
+  const plannedEmptyDiagnostic = useMemo(() => {
+    const selectedCls =
+      plannedClassFilter && plannedClassFilter !== 'ALL' ? plannedClassFilter : '';
+    const completedForClass = selectedCls
+      ? completedJournals.filter((j) => areClassNamesEquivalent(j.className, selectedCls)).length
+      : 0;
+    return { selectedCls, completedForClass };
+  }, [plannedClassFilter, completedJournals]);
 
   const toggleSelectRow = (id: string) => {
     setSelectedIds((prev) => {
@@ -1329,24 +1433,131 @@ export function JournalView({
   ): { entries: Omit<JournalEntry, 'id' | 'createdAt'>[]; skippedScopeCount: number } => {
     const res: Omit<JournalEntry, 'id' | 'createdAt'>[] = [];
     let skippedScopeCount = 0;
-    rawRows.forEach((cols, idx) => {
-      if (cols.length < 4) return;
-      const clean = (i: number) => String(cols[i] ?? '').trim();
-      if (
-        idx === 0 &&
-        (clean(0).toLowerCase().includes('tanggal') ||
-          clean(2).toLowerCase() === 'kelas' ||
-          clean(4).toLowerCase().includes('materi'))
-      ) {
-        return;
+
+    // 1. Scan top rows for explicit header row (supports files with or without "No", title rows, or reordered columns)
+    let headerRowIdx = -1;
+    let dateCol = -1;
+    let jamCol = -1;
+    let classCol = -1;
+    let subjectCol = -1;
+    let topicCol = -1;
+    let activityCol = -1;
+    let statusCol = -1;
+
+    for (let r = 0; r < Math.min(15, rawRows.length); r += 1) {
+      const row = rawRows[r] || [];
+      const tokens = row.map((c) => normalizeAttText(c));
+      const fDate = tokens.findIndex(
+        (t) => t === 'tanggal' || t === 'tgl' || t === 'date' || t === 'tanggal pertemuan'
+      );
+      const fJam = tokens.findIndex(
+        (t) =>
+          t === 'jam' ||
+          t === 'jam ke' ||
+          t === 'jamke' ||
+          t === 'jam-ke' ||
+          t === 'jam pelajaran' ||
+          t === 'jp' ||
+          t.startsWith('jam ke')
+      );
+      const fCls = tokens.findIndex(
+        (t) => t === 'kelas' || t === 'rombel' || t === 'kelas / rombel'
+      );
+      const fSubj = tokens.findIndex(
+        (t) =>
+          t === 'mata pelajaran' ||
+          t === 'mapel' ||
+          t === 'pelajaran' ||
+          t === 'subject'
+      );
+      const fTopic = tokens.findIndex(
+        (t) =>
+          t === 'materi' ||
+          t === 'materi pokok' ||
+          t === 'rencana materi' ||
+          t === 'pokok bahasan' ||
+          t === 'topik' ||
+          t === 'topic' ||
+          t.includes('materi pokok')
+      );
+      const fAct = tokens.findIndex(
+        (t) =>
+          t === 'kegiatan' ||
+          t === 'kegiatan pembelajaran' ||
+          t === 'rencana kegiatan' ||
+          t === 'aktivitas' ||
+          t === 'uraian' ||
+          t === 'activity' ||
+          t.includes('kegiatan pembelajaran')
+      );
+      const fStatus = tokens.findIndex(
+        (t) => t === 'status' || t === 'keterangan status'
+      );
+
+      if (fDate >= 0 && (fCls >= 0 || fSubj >= 0 || fTopic >= 0)) {
+        headerRowIdx = r;
+        dateCol = fDate;
+        jamCol = fJam;
+        classCol = fCls;
+        subjectCol = fSubj;
+        topicCol = fTopic;
+        activityCol = fAct;
+        statusCol = fStatus;
+        break;
       }
-      const rawDate = normalizeDateToISO(cols[0], getTodayISO());
-      const rawJam = clean(1) || '1-2';
-      const rawClass = clean(2);
-      const rawSubj = clean(3) || (caps.isGuruBk ? 'Bimbingan Konseling' : settings.masterSubjects[0] || 'Umum');
-      const rawTopic = clean(4);
-      const rawActivity = clean(5) || '-';
-      const rawStatusText = clean(6).toLowerCase();
+    }
+
+    const startRow = headerRowIdx >= 0 ? headerRowIdx + 1 : 0;
+
+    for (let r = startRow; r < rawRows.length; r += 1) {
+      const cols = rawRows[r] || [];
+      if (cols.every((c) => String(c ?? '').trim() === '')) continue;
+      const cleanAt = (i: number) => (i >= 0 && i < cols.length ? String(cols[i] ?? '').trim() : '');
+
+      let cDate = dateCol;
+      let cJam = jamCol;
+      let cClass = classCol;
+      let cSubj = subjectCol;
+      let cTopic = topicCol;
+      let cAct = activityCol;
+      let cStatus = statusCol;
+
+      if (headerRowIdx < 0) {
+        // Headerless paste/upload: detect whether row starts with a leading "No" or blank column
+        let detectedDateIdx = -1;
+        for (let c = 0; c <= Math.min(3, cols.length - 1); c += 1) {
+          if (parseStrictDateToISO(cols[c]) !== null) {
+            detectedDateIdx = c;
+            break;
+          }
+        }
+        const offset = detectedDateIdx >= 0 ? detectedDateIdx : 0;
+        cDate = offset;
+        cJam = offset + 1;
+        cClass = offset + 2;
+        cSubj = offset + 3;
+        cTopic = offset + 4;
+        cAct = offset + 5;
+        cStatus = offset + 6;
+      }
+
+      if (cols.length < 4) continue;
+
+      const parsedDate = parseStrictDateToISO(cDate >= 0 ? cols[cDate] : '') || getTodayISO();
+      const rawJam = cleanAt(cJam) || '1-2';
+      const rawClass = resolveCanonicalClassName(cleanAt(cClass), classOptions);
+      const rawSubjInput = cleanAt(cSubj);
+      const matchedSubject = subjectOptions.find(
+        (s) => s.trim().toLowerCase() === rawSubjInput.toLowerCase()
+      );
+      const rawSubj =
+        matchedSubject ||
+        rawSubjInput ||
+        (caps.isGuruBk ? 'Bimbingan Konseling' : settings.masterSubjects[0] || 'Umum');
+      const rawTopic = cleanAt(cTopic);
+      const rawActivity = cleanAt(cAct) || '-';
+      const rawStatusText = cleanAt(cStatus).toLowerCase();
+
       let rowStatus: JournalStatus = defaultStatus;
       if (rawStatusText) {
         if (/rencana|draft|plan|belum/.test(rawStatusText)) {
@@ -1355,10 +1566,10 @@ export function JournalView({
           rowStatus = 'Terlaksana';
         }
       }
-      if (!rawClass || !rawTopic) return;
+      if (!rawClass || !rawTopic) continue;
       if (!caps.isAdmin && !roleScope.canWriteJournalFor(rawClass, rawSubj)) {
         skippedScopeCount += 1;
-        return;
+        continue;
       }
 
       const att: Record<string, AttendanceRecord> = {};
@@ -1371,7 +1582,7 @@ export function JournalView({
       });
 
       res.push({
-        date: rawDate,
+        date: parsedDate,
         jamKe: rawJam,
         className: rawClass,
         subject: rawSubj,
@@ -1382,8 +1593,68 @@ export function JournalView({
         attendance: att,
         status: rowStatus,
       });
-    });
+    }
     return { entries: res, skippedScopeCount };
+  };
+
+  const shiftedRepairCandidates = useMemo(() => {
+    const curPeriodJournals = journals.filter(
+      (j) =>
+        (j.academicYear || '').trim() === (session.academicYear || '').trim() &&
+        j.semester === session.semester &&
+        isShiftedJournalEntry(j)
+    );
+    const items: { original: JournalEntry; repaired: JournalEntry }[] = [];
+    curPeriodJournals.forEach((j) => {
+      const repaired = buildRepairedJournalEntry(j, classOptions, subjectOptions);
+      if (!repaired) return;
+      if (!caps.isAdmin && !roleScope.canWriteJournalFor(repaired.className, repaired.subject)) {
+        return;
+      }
+      const classStudents = getStudentsForClass(
+        students,
+        repaired.className,
+        settings.specialClassMemberships
+      );
+      const classStudentIds = new Set(classStudents.map((s) => s.id));
+      const hasMatchedAtt = Object.keys(j.attendance || {}).some((id) => classStudentIds.has(id));
+      if (!isPlannedJournal(repaired) && !hasMatchedAtt && classStudents.length > 0) {
+        const nextAtt: Record<string, AttendanceRecord> = { ...(j.attendance || {}) };
+        classStudents.forEach((s) => {
+          if (!nextAtt[s.id]) nextAtt[s.id] = { status: 'H', note: '' };
+        });
+        repaired.attendance = nextAtt;
+      }
+      items.push({ original: j, repaired });
+    });
+    return items;
+  }, [
+    journals,
+    session.academicYear,
+    session.semester,
+    classOptions,
+    subjectOptions,
+    caps.isAdmin,
+    roleScope,
+    students,
+    settings.specialClassMemberships,
+  ]);
+
+  const handleRepairShiftedJournals = () => {
+    if (!caps.canWriteJournals || shiftedRepairCandidates.length === 0) return;
+    const sample = shiftedRepairCandidates[0];
+    onConfirm({
+      title: `Perbaiki Posisi Kolom ${shiftedRepairCandidates.length} Jurnal?`,
+      description: `Data impor yang bergeser 1 kolom akan dipindahkan ke kolom semestinya. Contoh baris 1: Tanggal "${formatShortDateId(sample.repaired.date)}", Jam "${sample.repaired.jamKe}", Kelas "${sample.repaired.className}", Mapel "${sample.repaired.subject}", Materi "${sample.repaired.topic}". Lanjutkan perbaikan?`,
+      confirmLabel: `Ya, Perbaiki (${shiftedRepairCandidates.length})`,
+      onConfirm: () => {
+        onBatchUpdateJournals(shiftedRepairCandidates.map((item) => item.repaired));
+        onToast(
+          'success',
+          `${shiftedRepairCandidates.length} jurnal berhasil diperbaiki ke kolom yang tepat.`
+        );
+      },
+    });
   };
 
   const handleImportPasteJournals = () => {
@@ -1410,16 +1681,17 @@ export function JournalView({
         'error',
         skippedScopeCount > 0
           ? `${skippedScopeCount} baris berada di luar kelas/mapel penugasan Anda.`
-          : 'Format tidak dikenali. Gunakan urutan: Tanggal, Jam Ke, Kelas, Mapel, Materi, Kegiatan.'
+          : 'Format tidak dikenali. Gunakan urutan: Tanggal, Jam Ke, Kelas, Mapel, Materi, Kegiatan (boleh diawali kolom No).'
       );
       return;
     }
     const plannedCount = parsed.filter((e) => e.status === 'Direncanakan').length;
+    const firstSample = parsed[0];
     onConfirm({
       title: plannedCount === parsed.length ? 'Simpan Rencana Jurnal?' : 'Simpan Data Impor Jurnal?',
       description: `Ditemukan ${parsed.length} entri (${plannedCount} Direncanakan, ${parsed.length - plannedCount} Terlaksana)${
         skippedScopeCount > 0 ? ` · ${skippedScopeCount} baris di luar lingkup Anda dilewati` : ''
-      }. Simpan sekarang?`,
+      }. Contoh baris 1: ${formatShortDateId(firstSample.date)} · Jam ${firstSample.jamKe} · Kelas ${firstSample.className} · ${firstSample.subject} · ${firstSample.topic}. Simpan sekarang?`,
       confirmLabel: 'Ya, Simpan',
       onConfirm: () => {
         const added = onImportJournalsBatch(parsed);
@@ -1467,11 +1739,12 @@ export function JournalView({
         return;
       }
       const plannedCount = parsed.filter((item) => item.status === 'Direncanakan').length;
+      const firstSample = parsed[0];
       onConfirm({
         title: plannedCount === parsed.length ? 'Simpan Unggahan Rencana Jurnal?' : 'Simpan Data Impor Jurnal?',
         description: `File "${file.name}" berisi ${parsed.length} entri (${plannedCount} Direncanakan, ${parsed.length - plannedCount} Terlaksana)${
           skippedScopeCount > 0 ? ` · ${skippedScopeCount} baris di luar lingkup Anda dilewati` : ''
-        }. Simpan sekarang?`,
+        }. Contoh baris 1: ${formatShortDateId(firstSample.date)} · Jam ${firstSample.jamKe} · Kelas ${firstSample.className} · ${firstSample.subject} · ${firstSample.topic}. Simpan sekarang?`,
         confirmLabel: 'Ya, Simpan',
         onConfirm: () => {
           const added = onImportJournalsBatch(parsed);
@@ -1555,7 +1828,7 @@ export function JournalView({
         ? completedJournals
             .filter(
               (j) =>
-                j.className === ledgerClass &&
+                areClassNamesEquivalent(j.className, ledgerClass) &&
                 (!ledgerSubject || ledgerSubject === 'ALL' || j.subject === ledgerSubject)
             )
             .sort((a, b) => {
@@ -1722,7 +1995,7 @@ export function JournalView({
     const subjLower = singleAttSubject.trim().toLowerCase();
     return completedJournals.filter(
       (j) =>
-        j.className === singleAttClass &&
+        areClassNamesEquivalent(j.className, singleAttClass) &&
         (!subjLower || j.subject.trim().toLowerCase() === subjLower)
     );
   }, [completedJournals, singleAttClass, singleAttSubject]);
@@ -1759,7 +2032,7 @@ export function JournalView({
     if (mode === 'ledger') {
       const matchingJournals = completedJournals.filter(
         (j) =>
-          j.className === cls &&
+          areClassNamesEquivalent(j.className, cls) &&
           (!subj || subj === 'ALL' || j.subject.trim().toLowerCase() === subj.trim().toLowerCase())
       );
       const colDefs =
@@ -1806,7 +2079,7 @@ export function JournalView({
     const headers = ['No', 'NIS', 'NISN', 'Nama Siswa', 'Status (H/S/I/A/D)', 'Keterangan'];
     const existingOnDate = completedJournals.find(
       (j) =>
-        j.className === cls &&
+        areClassNamesEquivalent(j.className, cls) &&
         j.date === singleAttDate &&
         (!subj || subj === 'ALL' || j.subject.trim().toLowerCase() === subj.trim().toLowerCase())
     );
@@ -2056,7 +2329,7 @@ export function JournalView({
       completedJournals
         .filter(
           (j) =>
-            multiAttActiveSelectedClasses.includes(j.className) &&
+            multiAttActiveSelectedClasses.some((c) => areClassNamesEquivalent(c, j.className)) &&
             j.subject.trim().toLowerCase() === multiAttSubject.trim().toLowerCase()
         )
         .forEach((j) => {
@@ -2082,7 +2355,7 @@ export function JournalView({
             const [dIso, dJam] = dh.key.split('__');
             const found = completedJournals.find(
               (j) =>
-                j.className === cls &&
+                areClassNamesEquivalent(j.className, cls) &&
                 j.date === dIso &&
                 j.subject.trim().toLowerCase() === multiAttSubject.trim().toLowerCase() &&
                 (j.jamKe || '1-2') === dJam
@@ -2122,7 +2395,7 @@ export function JournalView({
       const pool = studentsByClassMap.get(cls) || [];
       const existing = completedJournals.find(
         (j) =>
-          j.className === cls &&
+          areClassNamesEquivalent(j.className, cls) &&
           j.date === multiAttDate &&
           j.subject.trim().toLowerCase() === multiAttSubject.trim().toLowerCase()
       );
@@ -2588,7 +2861,7 @@ export function JournalView({
     () =>
       activeJournals.filter(
         (j) =>
-          j.className === moveSourceClass &&
+          areClassNamesEquivalent(j.className, moveSourceClass) &&
           (caps.isAdmin || roleScope.canWriteJournalFor(j.className, j.subject)) &&
           (moveSubjectFilter === 'ALL' || j.subject === moveSubjectFilter)
       ),
@@ -2600,7 +2873,7 @@ export function JournalView({
     activeJournals
       .filter(
         (j) =>
-          j.className === moveSourceClass &&
+          areClassNamesEquivalent(j.className, moveSourceClass) &&
           (caps.isAdmin || roleScope.canWriteJournalFor(j.className, j.subject))
       )
       .forEach((j) => {
@@ -2634,7 +2907,7 @@ export function JournalView({
       const hasConflict = activeJournals.some(
         (other) =>
           other.id !== j.id &&
-          other.className === moveTargetClass &&
+          areClassNamesEquivalent(other.className, moveTargetClass) &&
           other.date === j.date &&
           other.subject.trim().toLowerCase() === j.subject.trim().toLowerCase() &&
           (other.jamKe || '').trim().toLowerCase() === (j.jamKe || '').trim().toLowerCase()
@@ -2670,9 +2943,10 @@ export function JournalView({
         : '') ||
       moveSourceClassOptions[0]?.name ||
       '';
-    const validSrc = moveSourceClassOptions.some((o) => o.name === preferredSrc)
-      ? preferredSrc
-      : moveSourceClassOptions[0]?.name || '';
+    const validSrc =
+      moveSourceClassOptions.find((o) => areClassNamesEquivalent(o.name, preferredSrc))?.name ||
+      moveSourceClassOptions[0]?.name ||
+      '';
     const validTarget = classOptions.find((c) => c !== validSrc) || '';
 
     setMoveSourceClass(validSrc);
@@ -2684,7 +2958,9 @@ export function JournalView({
     } else {
       setMoveScopeMode('all');
       setMoveSelectedJournalIds(
-        activeJournals.filter((j) => j.className === validSrc).map((j) => j.id)
+        activeJournals
+          .filter((j) => areClassNamesEquivalent(j.className, validSrc))
+          .map((j) => j.id)
       );
     }
     setMoveAttendanceMapping('preserve_by_order');
@@ -2898,7 +3174,11 @@ export function JournalView({
                   Riwayat Jurnal Tersimpan
                 </h2>
                 <span className="text-xs text-slate-500 tabular-nums">
-                  · {filteredHistory.length} jurnal terlaksana · TA {session.academicYear} ({session.semester})
+                  ·{' '}
+                  {(historyClassFilter && historyClassFilter !== 'ALL') || historySearch.trim()
+                    ? `${filteredHistory.length} dari ${completedJournals.length}`
+                    : filteredHistory.length}{' '}
+                  jurnal terlaksana · TA {session.academicYear} ({session.semester})
                 </span>
               </div>
               <p className="text-xs text-slate-500 mt-0.5">
@@ -2964,11 +3244,31 @@ export function JournalView({
             </div>
           </div>
 
+          {caps.canWriteJournals && shiftedRepairCandidates.length > 0 && (
+            <div className="p-3.5 rounded-xl bg-amber-50 border border-amber-200 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5">
+              <div className="text-xs text-amber-900 space-y-0.5">
+                <p className="font-bold">
+                  Terdeteksi {shiftedRepairCandidates.length} jurnal dengan posisi kolom bergeser
+                </p>
+                <p className="text-amber-800">
+                  Tanggal terbaca di kolom Jam, Jam di kolom Kelas, dan Kelas di kolom Mata Pelajaran akibat impor dengan kolom No.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={handleRepairShiftedJournals}
+                className="app-pressable px-3.5 py-2 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold whitespace-nowrap shrink-0 shadow-xs"
+              >
+                Perbaiki Posisi Kolom ({shiftedRepairCandidates.length})
+              </button>
+            </div>
+          )}
+
           {caps.canWriteJournals && showImportBox && (
             <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 space-y-3">
               <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
                 <p className="text-xs text-slate-600">
-                  Format kolom: <strong>Tanggal (YYYY-MM-DD), Jam Ke, Kelas, Mata Pelajaran, Materi Pokok, Kegiatan Pembelajaran</strong>, serta kolom opsional <strong>Status</strong> (<span className="font-mono-tabular">Direncanakan</span> / <span className="font-mono-tabular">Terlaksana</span>).
+                  Format kolom: <strong>Tanggal (YYYY-MM-DD), Jam Ke, Kelas, Mata Pelajaran, Materi Pokok, Kegiatan Pembelajaran</strong>, serta kolom opsional <strong>Status</strong> (<span className="font-mono-tabular">Direncanakan</span> / <span className="font-mono-tabular">Terlaksana</span>). File dengan kolom <strong>No</strong> di awal atau hasil ekspor Excel akan otomatis disesuaikan.
                 </p>
               </div>
               <div className="flex flex-wrap items-center gap-2">
@@ -3107,10 +3407,67 @@ export function JournalView({
         {/* Mobile Card View Riwayat Jurnal (< 768px) */}
         <div className="md:hidden">
           {filteredHistory.length === 0 ? (
-            <div className="px-4 py-10 text-center text-sm text-slate-500">
-              {completedJournals.length === 0
-                ? `Belum ada jurnal terlaksana pada TA ${session.academicYear} · Semester ${session.semester} sesuai lingkup Anda.`
-                : 'Tidak ada riwayat jurnal yang cocok dengan filter saat ini.'}
+            <div className="px-4 py-10 text-center text-sm text-slate-500 space-y-2.5">
+              {completedJournals.length === 0 ? (
+                <p>
+                  {historyEmptyDiagnostic.selectedCls && historyEmptyDiagnostic.plannedForClass > 0
+                    ? `Belum ada jurnal terlaksana untuk kelas ${historyEmptyDiagnostic.selectedCls} pada TA ${session.academicYear} · Semester ${session.semester}, namun tersedia ${historyEmptyDiagnostic.plannedForClass} rencana jurnal.`
+                    : historyEmptyDiagnostic.selectedCls && historyEmptyDiagnostic.otherPeriodCount > 0
+                    ? `Belum ada jurnal terlaksana untuk kelas ${historyEmptyDiagnostic.selectedCls} pada TA ${session.academicYear} · Semester ${session.semester}. Ditemukan ${historyEmptyDiagnostic.otherPeriodCount} jurnal pada periode ${historyEmptyDiagnostic.otherPeriodLabels.join(', ')}.`
+                    : `Belum ada jurnal terlaksana pada TA ${session.academicYear} · Semester ${session.semester} sesuai lingkup Anda.`}
+                </p>
+              ) : historyEmptyDiagnostic.selectedCls && !historySearch.trim() ? (
+                <>
+                  <p>
+                    Belum ada jurnal terlaksana untuk kelas{' '}
+                    <strong className="text-slate-700">{historyEmptyDiagnostic.selectedCls}</strong>{' '}
+                    pada TA {session.academicYear} · Semester {session.semester}.
+                  </p>
+                  {historyEmptyDiagnostic.otherPeriodCount > 0 && (
+                    <p className="text-xs text-amber-700">
+                      Ditemukan {historyEmptyDiagnostic.otherPeriodCount} jurnal kelas{' '}
+                      {historyEmptyDiagnostic.selectedCls} pada periode{' '}
+                      {historyEmptyDiagnostic.otherPeriodLabels.join(', ')}.
+                    </p>
+                  )}
+                  {historyEmptyDiagnostic.availableCompletedClasses.length > 0 && (
+                    <p className="text-xs text-slate-400">
+                      Kelas dengan riwayat tersimpan:{' '}
+                      {historyEmptyDiagnostic.availableCompletedClasses.slice(0, 6).join(', ')}
+                      {historyEmptyDiagnostic.availableCompletedClasses.length > 6 ? ', ...' : ''}
+                    </p>
+                  )}
+                </>
+              ) : (
+                <p>Tidak ada riwayat jurnal yang cocok dengan filter saat ini.</p>
+              )}
+              <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+                {historyEmptyDiagnostic.selectedCls && historyEmptyDiagnostic.plannedForClass > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPlannedClassFilter(historyEmptyDiagnostic.selectedCls);
+                      setActiveSubMenu('planned');
+                    }}
+                    className="px-3 py-1.5 rounded-lg bg-amber-50 border border-amber-200 text-amber-800 text-xs font-semibold hover:bg-amber-100"
+                  >
+                    Lihat {historyEmptyDiagnostic.plannedForClass} Rencana Kelas{' '}
+                    {historyEmptyDiagnostic.selectedCls}
+                  </button>
+                )}
+                {completedJournals.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setHistoryClassFilter('ALL');
+                      setHistorySearch('');
+                    }}
+                    className="px-3 py-1.5 rounded-lg bg-indigo-50 border border-indigo-200 text-indigo-700 text-xs font-semibold hover:bg-indigo-100"
+                  >
+                    Tampilkan Semua Kelas ({completedJournals.length})
+                  </button>
+                )}
+              </div>
             </div>
           ) : (
             <div className="divide-y divide-slate-100">
@@ -3243,9 +3600,68 @@ export function JournalView({
               {filteredHistory.length === 0 ? (
                 <tr>
                   <td colSpan={caps.canWriteJournals ? 8 : 7} className="px-4 py-10 text-center text-sm text-slate-500">
-                    {completedJournals.length === 0
-                      ? `Belum ada jurnal terlaksana pada TA ${session.academicYear} · Semester ${session.semester} sesuai lingkup Anda.`
-                      : 'Tidak ada riwayat jurnal yang cocok dengan filter saat ini.'}
+                    <div className="space-y-2.5 max-w-xl mx-auto">
+                      {completedJournals.length === 0 ? (
+                        <p>
+                          {historyEmptyDiagnostic.selectedCls && historyEmptyDiagnostic.plannedForClass > 0
+                            ? `Belum ada jurnal terlaksana untuk kelas ${historyEmptyDiagnostic.selectedCls} pada TA ${session.academicYear} · Semester ${session.semester}, namun tersedia ${historyEmptyDiagnostic.plannedForClass} rencana jurnal.`
+                            : historyEmptyDiagnostic.selectedCls && historyEmptyDiagnostic.otherPeriodCount > 0
+                            ? `Belum ada jurnal terlaksana untuk kelas ${historyEmptyDiagnostic.selectedCls} pada TA ${session.academicYear} · Semester ${session.semester}. Ditemukan ${historyEmptyDiagnostic.otherPeriodCount} jurnal pada periode ${historyEmptyDiagnostic.otherPeriodLabels.join(', ')}.`
+                            : `Belum ada jurnal terlaksana pada TA ${session.academicYear} · Semester ${session.semester} sesuai lingkup Anda.`}
+                        </p>
+                      ) : historyEmptyDiagnostic.selectedCls && !historySearch.trim() ? (
+                        <>
+                          <p>
+                            Belum ada jurnal terlaksana untuk kelas{' '}
+                            <strong className="text-slate-700">{historyEmptyDiagnostic.selectedCls}</strong>{' '}
+                            pada TA {session.academicYear} · Semester {session.semester}.
+                          </p>
+                          {historyEmptyDiagnostic.otherPeriodCount > 0 && (
+                            <p className="text-xs text-amber-700">
+                              Ditemukan {historyEmptyDiagnostic.otherPeriodCount} jurnal kelas{' '}
+                              {historyEmptyDiagnostic.selectedCls} pada periode{' '}
+                              {historyEmptyDiagnostic.otherPeriodLabels.join(', ')}.
+                            </p>
+                          )}
+                          {historyEmptyDiagnostic.availableCompletedClasses.length > 0 && (
+                            <p className="text-xs text-slate-400">
+                              Kelas dengan riwayat tersimpan:{' '}
+                              {historyEmptyDiagnostic.availableCompletedClasses.slice(0, 8).join(', ')}
+                              {historyEmptyDiagnostic.availableCompletedClasses.length > 8 ? ', ...' : ''}
+                            </p>
+                          )}
+                        </>
+                      ) : (
+                        <p>Tidak ada riwayat jurnal yang cocok dengan filter saat ini.</p>
+                      )}
+                      <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+                        {historyEmptyDiagnostic.selectedCls && historyEmptyDiagnostic.plannedForClass > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setPlannedClassFilter(historyEmptyDiagnostic.selectedCls);
+                              setActiveSubMenu('planned');
+                            }}
+                            className="px-3 py-1.5 rounded-lg bg-amber-50 border border-amber-200 text-amber-800 text-xs font-semibold hover:bg-amber-100"
+                          >
+                            Lihat {historyEmptyDiagnostic.plannedForClass} Rencana Kelas{' '}
+                            {historyEmptyDiagnostic.selectedCls}
+                          </button>
+                        )}
+                        {completedJournals.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setHistoryClassFilter('ALL');
+                              setHistorySearch('');
+                            }}
+                            className="px-3 py-1.5 rounded-lg bg-indigo-50 border border-indigo-200 text-indigo-700 text-xs font-semibold hover:bg-indigo-100"
+                          >
+                            Tampilkan Semua Kelas ({completedJournals.length})
+                          </button>
+                        )}
+                      </div>
+                    </div>
                   </td>
                 </tr>
               ) : (
@@ -3421,10 +3837,30 @@ export function JournalView({
             </div>
           </div>
 
+          {caps.canWriteJournals && shiftedRepairCandidates.length > 0 && (
+            <div className="p-3.5 rounded-xl bg-amber-50 border border-amber-200 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5">
+              <div className="text-xs text-amber-900 space-y-0.5">
+                <p className="font-bold">
+                  Terdeteksi {shiftedRepairCandidates.length} jurnal dengan posisi kolom bergeser
+                </p>
+                <p className="text-amber-800">
+                  Tanggal terbaca di kolom Jam, Jam di kolom Kelas, dan Kelas di kolom Mata Pelajaran akibat impor dengan kolom No.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={handleRepairShiftedJournals}
+                className="app-pressable px-3.5 py-2 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold whitespace-nowrap shrink-0 shadow-xs"
+              >
+                Perbaiki Posisi Kolom ({shiftedRepairCandidates.length})
+              </button>
+            </div>
+          )}
+
           {caps.canWriteJournals && showImportBox && (
             <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 space-y-3">
               <p className="text-xs text-slate-600">
-                Format kolom: <strong>Tanggal (YYYY-MM-DD), Jam Ke, Kelas, Mata Pelajaran, Materi Pokok, Kegiatan Pembelajaran</strong>, serta kolom opsional <strong>Status</strong> (<span className="font-mono-tabular">Direncanakan</span> / <span className="font-mono-tabular">Terlaksana</span>).
+                Format kolom: <strong>Tanggal (YYYY-MM-DD), Jam Ke, Kelas, Mata Pelajaran, Materi Pokok, Kegiatan Pembelajaran</strong>, serta kolom opsional <strong>Status</strong> (<span className="font-mono-tabular">Direncanakan</span> / <span className="font-mono-tabular">Terlaksana</span>). File dengan kolom <strong>No</strong> di awal atau hasil ekspor Excel akan otomatis disesuaikan.
               </p>
               <div className="flex flex-wrap items-center gap-2">
                 <span className="text-xs font-semibold text-slate-700">Simpan default hasil unggah sebagai:</span>
@@ -3574,10 +4010,41 @@ export function JournalView({
         {/* Mobile Card View Rencana Jurnal (< 768px) */}
         <div className="md:hidden">
           {filteredPlanned.length === 0 ? (
-            <div className="px-4 py-10 text-center text-sm text-slate-500">
-              {plannedJournals.length === 0
-                ? 'Belum ada rencana jurnal. Klik "Buat Rencana" atau "Upload Rencana" untuk menyusun jurnal lebih awal.'
-                : 'Tidak ada rencana jurnal yang cocok dengan filter saat ini.'}
+            <div className="px-4 py-10 text-center text-sm text-slate-500 space-y-2.5">
+              <p>
+                {plannedJournals.length === 0
+                  ? 'Belum ada rencana jurnal. Klik "Buat Rencana" atau "Upload Rencana" untuk menyusun jurnal lebih awal.'
+                  : plannedEmptyDiagnostic.selectedCls && !plannedSearch.trim()
+                  ? `Belum ada rencana jurnal untuk kelas ${plannedEmptyDiagnostic.selectedCls} pada TA ${session.academicYear} · Semester ${session.semester}.`
+                  : 'Tidak ada rencana jurnal yang cocok dengan filter saat ini.'}
+              </p>
+              <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+                {plannedEmptyDiagnostic.selectedCls && plannedEmptyDiagnostic.completedForClass > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setHistoryClassFilter(plannedEmptyDiagnostic.selectedCls);
+                      setActiveSubMenu('history');
+                    }}
+                    className="px-3 py-1.5 rounded-lg bg-indigo-50 border border-indigo-200 text-indigo-700 text-xs font-semibold hover:bg-indigo-100"
+                  >
+                    Lihat {plannedEmptyDiagnostic.completedForClass} Riwayat Terlaksana{' '}
+                    {plannedEmptyDiagnostic.selectedCls}
+                  </button>
+                )}
+                {plannedJournals.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPlannedClassFilter('ALL');
+                      setPlannedSearch('');
+                    }}
+                    className="px-3 py-1.5 rounded-lg bg-slate-100 border border-slate-200 text-slate-700 text-xs font-semibold hover:bg-slate-200"
+                  >
+                    Tampilkan Semua Kelas ({plannedJournals.length})
+                  </button>
+                )}
+              </div>
             </div>
           ) : (
             <div className="divide-y divide-slate-100">
@@ -3716,9 +4183,42 @@ export function JournalView({
               {filteredPlanned.length === 0 ? (
                 <tr>
                   <td colSpan={caps.canWriteJournals ? 8 : 7} className="px-4 py-10 text-center text-sm text-slate-500">
-                    {plannedJournals.length === 0
-                      ? 'Belum ada rencana jurnal. Klik "Buat Rencana" atau "Upload Rencana" untuk menyiapkan materi sebelum mengajar.'
-                      : 'Tidak ada rencana jurnal yang cocok dengan filter saat ini.'}
+                    <div className="space-y-2.5 max-w-xl mx-auto">
+                      <p>
+                        {plannedJournals.length === 0
+                          ? 'Belum ada rencana jurnal. Klik "Buat Rencana" atau "Upload Rencana" untuk menyiapkan materi sebelum mengajar.'
+                          : plannedEmptyDiagnostic.selectedCls && !plannedSearch.trim()
+                          ? `Belum ada rencana jurnal untuk kelas ${plannedEmptyDiagnostic.selectedCls} pada TA ${session.academicYear} · Semester ${session.semester}.`
+                          : 'Tidak ada rencana jurnal yang cocok dengan filter saat ini.'}
+                      </p>
+                      <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+                        {plannedEmptyDiagnostic.selectedCls && plannedEmptyDiagnostic.completedForClass > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setHistoryClassFilter(plannedEmptyDiagnostic.selectedCls);
+                              setActiveSubMenu('history');
+                            }}
+                            className="px-3 py-1.5 rounded-lg bg-indigo-50 border border-indigo-200 text-indigo-700 text-xs font-semibold hover:bg-indigo-100"
+                          >
+                            Lihat {plannedEmptyDiagnostic.completedForClass} Riwayat Terlaksana{' '}
+                            {plannedEmptyDiagnostic.selectedCls}
+                          </button>
+                        )}
+                        {plannedJournals.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setPlannedClassFilter('ALL');
+                              setPlannedSearch('');
+                            }}
+                            className="px-3 py-1.5 rounded-lg bg-slate-100 border border-slate-200 text-slate-700 text-xs font-semibold hover:bg-slate-200"
+                          >
+                            Tampilkan Semua Kelas ({plannedJournals.length})
+                          </button>
+                        )}
+                      </div>
+                    </div>
                   </td>
                 </tr>
               ) : (
@@ -5189,7 +5689,9 @@ export function JournalView({
                         setMoveTargetClass(classOptions.find((c) => c !== nextSrc) || '');
                       }
                       setMoveSelectedJournalIds(
-                        activeJournals.filter((j) => j.className === nextSrc).map((j) => j.id)
+                        activeJournals
+                          .filter((j) => areClassNamesEquivalent(j.className, nextSrc))
+                          .map((j) => j.id)
                       );
                     }}
                     className="w-full px-3 py-2 text-xs sm:text-sm border border-slate-200 rounded-lg bg-white focus:outline-none focus:border-indigo-600"
@@ -5238,7 +5740,7 @@ export function JournalView({
                         activeJournals
                           .filter(
                             (j) =>
-                              j.className === moveSourceClass &&
+                              areClassNamesEquivalent(j.className, moveSourceClass) &&
                               (nextSubj === 'ALL' || j.subject === nextSubj)
                           )
                           .map((j) => j.id)

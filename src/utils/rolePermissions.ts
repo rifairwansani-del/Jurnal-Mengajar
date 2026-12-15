@@ -11,6 +11,7 @@ import {
   UserAccount,
 } from '../types';
 import {
+  areClassNamesEquivalent,
   compareClassNames,
   DEFAULT_ADMIN_EMAIL,
   getAllTeacherClasses,
@@ -461,22 +462,26 @@ export function resolveUserRoleScope(db: PortalDatabase): UserRoleScope {
     }
   }
 
+  const normSubj = (val: string) => val.trim().replace(/\s+/g, ' ').toLowerCase();
+
   const teachesClassAndSubject = (cls: string, subj: string): boolean => {
-    const cleanSubj = subj.trim().toLowerCase();
+    const cleanSubj = normSubj(subj);
     const cleanCls = cls.trim();
     if (!cleanSubj) return false;
     if (matchedTeacher) {
       const tSubjects = getTeacherSubjects(matchedTeacher);
-      const hasSubj = tSubjects.some((s) => s.toLowerCase() === cleanSubj);
+      const hasSubj = tSubjects.some((s) => normSubj(s) === cleanSubj);
       if (hasSubj) {
         const clsList = getTeacherClassesForSubject(matchedTeacher, subj);
-        if (clsList.length === 0 || clsList.includes(cleanCls)) return true;
+        if (clsList.length === 0 || clsList.some((c) => areClassNamesEquivalent(c, cleanCls))) {
+          return true;
+        }
       }
     }
     return periodSchedules.some(
       (sc) =>
-        sc.subject.trim().toLowerCase() === cleanSubj &&
-        sc.className.trim() === cleanCls
+        normSubj(sc.subject) === cleanSubj &&
+        areClassNamesEquivalent(sc.className, cleanCls)
     );
   };
 
@@ -485,16 +490,19 @@ export function resolveUserRoleScope(db: PortalDatabase): UserRoleScope {
     if (caps.isPrincipal || caps.isGuruBk) return false;
     if (caps.isGuruMapel) {
       if (assignedSubjects.length === 0) return false;
-      const inSubjects = assignedSubjects.some(
-        (s) => s.toLowerCase() === subj.trim().toLowerCase()
-      );
+      const inSubjects = assignedSubjects.some((s) => normSubj(s) === normSubj(subj));
       if (!inSubjects) return false;
-      if (allowedClasses !== null && !allowedClasses.includes(cls)) return false;
+      if (
+        allowedClasses !== null &&
+        !allowedClasses.some((c) => areClassNamesEquivalent(c, cls))
+      ) {
+        return false;
+      }
       return teachesClassAndSubject(cls, subj) || assignedClasses.length === 0;
     }
     if (caps.isWaliKelas) {
       // Wali Kelas can monitor all subjects in homeroom, but only edit grades for subjects they teach (if any)
-      if (!homeroomClasses.includes(cls)) return false;
+      if (!homeroomClasses.some((c) => areClassNamesEquivalent(c, cls))) return false;
       return teachesClassAndSubject(cls, subj);
     }
     return false;
@@ -505,17 +513,22 @@ export function resolveUserRoleScope(db: PortalDatabase): UserRoleScope {
     if (caps.isPrincipal) return false;
     if (caps.isGuruMapel) {
       if (assignedSubjects.length === 0) return false;
-      if (!assignedSubjects.some((s) => s.toLowerCase() === subj.trim().toLowerCase())) {
+      if (!assignedSubjects.some((s) => normSubj(s) === normSubj(subj))) {
         return false;
       }
-      if (allowedClasses !== null && !allowedClasses.includes(cls)) return false;
+      if (
+        allowedClasses !== null &&
+        !allowedClasses.some((c) => areClassNamesEquivalent(c, cls))
+      ) {
+        return false;
+      }
       return teachesClassAndSubject(cls, subj) || assignedClasses.length === 0;
     }
     if (caps.isWaliKelas) {
-      return homeroomClasses.includes(cls);
+      return homeroomClasses.some((c) => areClassNamesEquivalent(c, cls));
     }
     if (caps.isGuruBk) {
-      return counselingClasses.includes(cls);
+      return counselingClasses.some((c) => areClassNamesEquivalent(c, cls));
     }
     return false;
   };
@@ -525,14 +538,14 @@ export function resolveUserRoleScope(db: PortalDatabase): UserRoleScope {
     if (caps.isPrincipal || caps.isGuruMapel) return false;
     if (caps.isWaliKelas) {
       return (
-        homeroomClasses.includes(st.className.trim()) ||
+        homeroomClasses.some((c) => areClassNamesEquivalent(c, st.className)) ||
         userNamesLower.has((st.homeroomTeacher || '').trim().toLowerCase())
       );
     }
     if (caps.isGuruBk) {
       return (
         counselingStudentIds.has(st.id) ||
-        counselingClasses.includes(st.className.trim()) ||
+        counselingClasses.some((c) => areClassNamesEquivalent(c, st.className)) ||
         userNamesLower.has((st.counselorTeacher || '').trim().toLowerCase())
       );
     }
@@ -543,7 +556,7 @@ export function resolveUserRoleScope(db: PortalDatabase): UserRoleScope {
     if (caps.isAdmin || caps.isPrincipal) return true;
     if (caps.isGuruMapel) {
       if (assignedSubjects.length === 0) return false;
-      const subjLower = sch.subject.trim().toLowerCase();
+      const subjLower = normSubj(sch.subject);
       const clsClean = sch.className.trim();
       const schTeacherLower = (sch.teacherName || '').trim().toLowerCase();
       const nameMatches =
@@ -551,16 +564,21 @@ export function resolveUserRoleScope(db: PortalDatabase): UserRoleScope {
         userNamesLower.size === 0 ||
         userNamesLower.has(schTeacherLower);
       if (!nameMatches) return false;
-      const inSubjects = assignedSubjects.some((s) => s.toLowerCase() === subjLower);
+      const inSubjects = assignedSubjects.some((s) => normSubj(s) === subjLower);
       if (!inSubjects) return false;
-      if (allowedClasses !== null && !allowedClasses.includes(clsClean)) return false;
+      if (
+        allowedClasses !== null &&
+        !allowedClasses.some((c) => areClassNamesEquivalent(c, clsClean))
+      ) {
+        return false;
+      }
       return teachesClassAndSubject(clsClean, sch.subject) || assignedClasses.length === 0;
     }
     if (caps.isWaliKelas) {
-      return homeroomClasses.includes(sch.className);
+      return homeroomClasses.some((c) => areClassNamesEquivalent(c, sch.className));
     }
     if (caps.isGuruBk) {
-      return counselingClasses.includes(sch.className);
+      return counselingClasses.some((c) => areClassNamesEquivalent(c, sch.className));
     }
     return false;
   };

@@ -59,6 +59,7 @@ import {
   UserAccount,
 } from '../types';
 import {
+  areClassNamesEquivalent,
   assignClassToTeacherSubject,
   compareClassNames,
   compareStudentsByClassAndAbsent,
@@ -75,6 +76,7 @@ import {
   getTeacherSubjects,
   isDailyGradeExamType,
   isNonTeachingSubjectLabel,
+  isShiftedJournalEntry,
   makeGradeId,
   makeGradeMatrixId,
   makePeriodKey,
@@ -3777,14 +3779,70 @@ export function usePortalStore() {
           if (isAdminUser) return true;
           const existing = existingMap.get(j.id);
           if (!roleScope.canWriteJournalFor(j.className, j.subject)) return false;
-          if (existing && !roleScope.canWriteJournalFor(existing.className, existing.subject)) return false;
+          if (
+            existing &&
+            !isShiftedJournalEntry(existing) &&
+            !roleScope.canWriteJournalFor(existing.className, existing.subject)
+          ) {
+            return false;
+          }
           return true;
         });
       if (sanitized.length === 0) return;
       const map = new Map(sanitized.map((j) => [j.id, j]));
+      const nextJournals = cur.journals.map((j) => map.get(j.id) ?? j);
+
+      // If any previously shifted journals were repaired by Admin, clean stray jamKe/className entries from masterClasses/masterSubjects
+      let nextSettings = cur.settings;
+      let settingsChanged = false;
+      if (isAdminUser) {
+        const repairedPairs = sanitized
+          .map((j) => ({ next: j, prev: existingMap.get(j.id) }))
+          .filter(
+            (p): p is { next: JournalEntry; prev: JournalEntry } =>
+              Boolean(p.prev && isShiftedJournalEntry(p.prev) && !isShiftedJournalEntry(p.next))
+          );
+        if (repairedPairs.length > 0) {
+          const strayClassTokens = new Set(repairedPairs.map((p) => p.prev.className.trim()));
+          const straySubjTokens = new Set(
+            repairedPairs.map((p) => p.prev.subject.trim().toLowerCase())
+          );
+          const activeClassSet = new Set([
+            ...cur.students.map((s) => s.className.trim()),
+            ...cur.schedules.map((sc) => sc.className.trim()),
+            ...nextJournals.map((j) => j.className.trim()),
+          ]);
+          const activeSubjectSet = new Set([
+            ...cur.teachers.flatMap((t) => getTeacherSubjects(t).map((s) => s.trim().toLowerCase())),
+            ...cur.schedules.map((sc) => sc.subject.trim().toLowerCase()),
+            ...nextJournals.map((j) => j.subject.trim().toLowerCase()),
+          ]);
+          const cleanedClasses = cur.settings.masterClasses.filter(
+            (c) => !strayClassTokens.has(c.trim()) || activeClassSet.has(c.trim())
+          );
+          const cleanedSubjects = cur.settings.masterSubjects.filter(
+            (s) =>
+              !straySubjTokens.has(s.trim().toLowerCase()) ||
+              activeSubjectSet.has(s.trim().toLowerCase())
+          );
+          if (
+            cleanedClasses.length !== cur.settings.masterClasses.length ||
+            cleanedSubjects.length !== cur.settings.masterSubjects.length
+          ) {
+            nextSettings = {
+              ...cur.settings,
+              masterClasses: cleanedClasses,
+              masterSubjects: cleanedSubjects,
+            };
+            settingsChanged = true;
+          }
+        }
+      }
+
       const baseNextDb: PortalDatabase = {
         ...cur,
-        journals: cur.journals.map((j) => map.get(j.id) ?? j),
+        journals: nextJournals,
+        settings: nextSettings,
       };
       const auditEntry = buildAuditLogEntry(cur, {
         action: 'update',
@@ -3813,6 +3871,21 @@ export function usePortalStore() {
       }));
       void trackSyncWrite(async () => {
         try {
+          if (settingsChanged && isAdminUser) {
+            const settingsSnap = await getDoc(doc(firestoreDb, 'settings', 'global'));
+            if (settingsSnap.exists()) {
+              ops.push({
+                type: 'update',
+                collectionName: 'settings',
+                docId: 'global',
+                data: {
+                  masterClasses: nextSettings.masterClasses,
+                  masterSubjects: nextSettings.masterSubjects,
+                  serverUpdatedAt: serverTimestamp(),
+                },
+              });
+            }
+          }
           await commitBatchChunked(ops);
           await persistAuditLogAsync(auditEntry);
           await pushSnapshotToServer(nextDb, true);
@@ -3868,7 +3941,7 @@ export function usePortalStore() {
           (j) =>
             j.academicYear === targetYear &&
             j.semester === targetSem &&
-            j.className === cls &&
+            areClassNamesEquivalent(j.className, cls) &&
             j.subject.trim().toLowerCase() === subjLower &&
             j.date === isoDate
         );
@@ -4145,7 +4218,7 @@ export function usePortalStore() {
 
       const candidateJournals = cur.journals.filter((j) => {
         if (j.academicYear !== targetYear || j.semester !== targetSem) return false;
-        if (j.className !== cleanSource) return false;
+        if (!areClassNamesEquivalent(j.className, cleanSource)) return false;
         if (idSet && !idSet.has(j.id)) return false;
         if (
           subjectFilterLower &&
@@ -4250,7 +4323,7 @@ export function usePortalStore() {
             j.id !== oldEntry.id &&
             j.academicYear === targetYear &&
             j.semester === targetSem &&
-            j.className === cleanTarget &&
+            areClassNamesEquivalent(j.className, cleanTarget) &&
             j.date === oldEntry.date &&
             j.subject.trim().toLowerCase() === oldEntry.subject.trim().toLowerCase() &&
             (j.jamKe || '').trim().toLowerCase() === (oldEntry.jamKe || '').trim().toLowerCase()

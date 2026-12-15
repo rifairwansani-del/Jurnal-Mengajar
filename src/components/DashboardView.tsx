@@ -45,6 +45,7 @@ import {
 } from '../utils/exportHelpers';
 import {
   ACADEMIC_EVENT_CATEGORY_META,
+  areClassNamesEquivalent,
   calculateEffectiveSchoolDays,
   compareIsoDates,
   computeClassSummary,
@@ -330,7 +331,7 @@ export function DashboardView({
     );
 
     const classSchedules = activeSchedules
-      .filter((s) => s.className === selectedClassDetail)
+      .filter((s) => areClassNamesEquivalent(s.className, selectedClassDetail))
       .sort((a, b) => {
         const dayDiff = DAY_ORDER.indexOf(a.day) - DAY_ORDER.indexOf(b.day);
         if (dayDiff !== 0) return dayDiff;
@@ -338,7 +339,7 @@ export function DashboardView({
       });
 
     const classJournals = activeJournals
-      .filter((j) => j.className === selectedClassDetail)
+      .filter((j) => areClassNamesEquivalent(j.className, selectedClassDetail))
       .slice(0, 6);
 
     const subjectSet = new Set<string>();
@@ -346,12 +347,12 @@ export function DashboardView({
       if (s.subject) subjectSet.add(s.subject);
     });
     activeJournals
-      .filter((j) => j.className === selectedClassDetail)
+      .filter((j) => areClassNamesEquivalent(j.className, selectedClassDetail))
       .forEach((j) => {
         if (j.subject) subjectSet.add(j.subject);
       });
     activeGrades
-      .filter((g) => g.className === selectedClassDetail)
+      .filter((g) => areClassNamesEquivalent(g.className, selectedClassDetail))
       .forEach((g) => {
         if (g.subject) subjectSet.add(g.subject);
       });
@@ -488,7 +489,7 @@ export function DashboardView({
       const matchedJournal = activeJournals.find(
         (j) =>
           j.date === selectedDateIso &&
-          j.className === sch.className &&
+          areClassNamesEquivalent(j.className, sch.className) &&
           j.subject.toLowerCase() === sch.subject.toLowerCase()
       );
       const matchedPlanned = matchedJournal
@@ -496,7 +497,7 @@ export function DashboardView({
         : plannedPeriodJournals.find(
             (j) =>
               j.date === selectedDateIso &&
-              j.className === sch.className &&
+              areClassNamesEquivalent(j.className, sch.className) &&
               j.subject.toLowerCase() === sch.subject.toLowerCase()
           );
       return {
@@ -545,7 +546,7 @@ export function DashboardView({
       const schPeriods = new Set(parseJamKeNumbers(sch.jamKe));
 
       const matchesSchedule = (j: JournalEntry) => {
-        if (j.className !== sch.className) return false;
+        if (!areClassNamesEquivalent(j.className, sch.className)) return false;
         if (j.subject.toLowerCase() !== sch.subject.toLowerCase()) return false;
         if (!hasMultipleSamePair) return true;
         const jPeriods = parseJamKeNumbers(j.jamKe);

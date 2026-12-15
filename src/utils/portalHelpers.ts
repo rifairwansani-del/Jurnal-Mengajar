@@ -339,6 +339,59 @@ export function isPlannedJournal(
   return getJournalStatus(journal) === 'Direncanakan';
 }
 
+export function parseStrictDateToISO(raw: unknown): string | null {
+  const parsed = normalizeDateToISO(raw, '__INVALID__');
+  if (!parsed || parsed === '__INVALID__') return null;
+  return /^\d{4}-\d{2}-\d{2}$/.test(parsed) ? parsed : null;
+}
+
+export function isJamKePattern(raw: unknown): boolean {
+  const txt = String(raw ?? '').trim();
+  if (!txt) return false;
+  if (txt === '-') return true;
+  return /^(?:jam\s*(?:ke-?)?\s*)?\d{1,2}(?:\s*[-–—,&]\s*\d{1,2})*$/i.test(txt);
+}
+
+export function isShiftedJournalEntry(
+  journal: Pick<JournalEntry, 'jamKe' | 'className' | 'subject' | 'topic'>
+): boolean {
+  const parsedDateFromJam = parseStrictDateToISO(journal.jamKe);
+  if (!parsedDateFromJam) return false;
+  if (!isJamKePattern(journal.className)) return false;
+  if (!(journal.subject || '').trim() || !(journal.topic || '').trim()) return false;
+  return true;
+}
+
+export function buildRepairedJournalEntry(
+  journal: JournalEntry,
+  knownClasses: string[],
+  knownSubjects: string[]
+): JournalEntry | null {
+  const parsedDate = parseStrictDateToISO(journal.jamKe);
+  if (!parsedDate || !isJamKePattern(journal.className)) return null;
+  const rawClass = (journal.subject || '').trim();
+  const rawSubject = (journal.topic || '').trim();
+  const rawTopic = (journal.activity || '').trim();
+  if (!rawClass || !rawSubject) return null;
+
+  const repairedClass = resolveCanonicalClassName(rawClass, knownClasses) || rawClass;
+  const matchedSubj = knownSubjects.find(
+    (s) => s.trim().toLowerCase() === rawSubject.toLowerCase()
+  );
+  const repairedSubject = matchedSubj || rawSubject;
+  const repairedTopic = rawTopic && rawTopic !== '-' ? rawTopic : rawSubject;
+
+  return {
+    ...journal,
+    date: parsedDate,
+    jamKe: journal.className.trim(),
+    className: repairedClass,
+    subject: repairedSubject,
+    topic: repairedTopic,
+    activity: rawTopic && rawTopic !== '-' ? '-' : journal.activity || '-',
+  };
+}
+
 export function normalizeSpecialClassMemberships(
   raw: unknown
 ): Record<string, string[]> {
@@ -368,7 +421,9 @@ export function isSpecialClass(
   specialClassMemberships?: Record<string, string[]>
 ): boolean {
   if (!className || !specialClassMemberships) return false;
-  return Array.isArray(specialClassMemberships[className]);
+  return Object.entries(specialClassMemberships).some(
+    ([cls, ids]) => Array.isArray(ids) && areClassNamesEquivalent(cls, className)
+  );
 }
 
 export function getSpecialClassMemberIds(
@@ -376,8 +431,12 @@ export function getSpecialClassMemberIds(
   specialClassMemberships?: Record<string, string[]>
 ): string[] {
   if (!className || !specialClassMemberships) return [];
-  const ids = specialClassMemberships[className];
-  return Array.isArray(ids) ? ids : [];
+  const exact = specialClassMemberships[className];
+  if (Array.isArray(exact)) return exact;
+  const matchedEntry = Object.entries(specialClassMemberships).find(
+    ([cls, ids]) => Array.isArray(ids) && areClassNamesEquivalent(cls, className)
+  );
+  return matchedEntry && Array.isArray(matchedEntry[1]) ? matchedEntry[1] : [];
 }
 
 export function getStudentsForClass(
@@ -386,12 +445,14 @@ export function getStudentsForClass(
   specialClassMemberships?: Record<string, string[]>
 ): Student[] {
   if (!className) return [];
-  const specialIds = specialClassMemberships?.[className];
-  if (Array.isArray(specialIds)) {
+  const specialIds = getSpecialClassMemberIds(className, specialClassMemberships);
+  if (specialIds.length > 0 || isSpecialClass(className, specialClassMemberships)) {
     const idSet = new Set(specialIds);
-    return students.filter((s) => s.className === className || idSet.has(s.id));
+    return students.filter(
+      (s) => areClassNamesEquivalent(s.className, className) || idSet.has(s.id)
+    );
   }
-  return students.filter((s) => s.className === className);
+  return students.filter((s) => areClassNamesEquivalent(s.className, className));
 }
 
 export function getClassesForStudent(
@@ -419,10 +480,12 @@ export function computeClassSummary(
 ) {
   return classNames.map((cls) => {
     const classStudents = getStudentsForClass(students, cls, specialClassMemberships);
-    const classJournals = journals.filter((j) => j.className === cls);
+    const classJournals = journals.filter((j) => areClassNamesEquivalent(j.className, cls));
     const att = summarizeAttendanceCounts(classJournals);
 
-    const classGrades = grades.filter((g) => g.className === cls && g.score !== null);
+    const classGrades = grades.filter(
+      (g) => areClassNamesEquivalent(g.className, cls) && g.score !== null
+    );
     const avgScore =
       classGrades.length > 0
         ? classGrades.reduce((sum, g) => sum + (g.score ?? 0), 0) / classGrades.length
@@ -1515,6 +1578,72 @@ export function normalizeKopSurat(
   };
 }
 
+export function normalizeClassStrictKey(raw: unknown): string {
+  return String(raw ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/^kelas\s+/i, '')
+    .replace(/[\s._/-]+/g, ' ')
+    .trim();
+}
+
+export function normalizeClassLooseKey(raw: unknown): string {
+  const strict = normalizeClassStrictKey(raw);
+  if (!strict) return '';
+  // Preserve separation when a Roman grade prefix (X, XI, XII) precedes another Roman numeral (I/V/X),
+  // and preserve separation between adjacent digits (e.g. "X 1 1" vs "X 11"),
+  // while equating "X E 4", "X E4", "XE4", "X-E-4", "X.E.4".
+  return strict
+    .replace(/^(xii|xi|x)\s+(?=[ivx]+(?:\s|$|\d))/i, '$1|')
+    .replace(/(\d)\s+(?=\d)/g, '$1_')
+    .replace(/\s+/g, '');
+}
+
+export function areClassNamesEquivalent(a: unknown, b: unknown): boolean {
+  const rawA = String(a ?? '').trim();
+  const rawB = String(b ?? '').trim();
+  if (!rawA || !rawB) return rawA === rawB;
+  if (rawA === rawB) return true;
+  const strictA = normalizeClassStrictKey(rawA);
+  const strictB = normalizeClassStrictKey(rawB);
+  if (strictA === strictB) return true;
+  const looseA = normalizeClassLooseKey(rawA);
+  const looseB = normalizeClassLooseKey(rawB);
+  return Boolean(looseA && looseA === looseB);
+}
+
+export function resolveCanonicalClassName(
+  rawClass: unknown,
+  knownClasses: string[]
+): string {
+  const cleaned = String(rawClass ?? '')
+    .trim()
+    .replace(/\s+/g, ' ');
+  if (!cleaned) return '';
+  const stripped = cleaned.replace(/^kelas\s+/i, '').trim() || cleaned;
+
+  const exactMatch = knownClasses.find(
+    (c) => c.trim() === cleaned || c.trim() === stripped
+  );
+  if (exactMatch) return exactMatch;
+
+  const strictTarget = normalizeClassStrictKey(cleaned);
+  const strictMatch = knownClasses.find(
+    (c) => normalizeClassStrictKey(c) === strictTarget
+  );
+  if (strictMatch) return strictMatch;
+
+  const looseTarget = normalizeClassLooseKey(cleaned);
+  if (looseTarget) {
+    const looseMatches = knownClasses.filter(
+      (c) => normalizeClassLooseKey(c) === looseTarget
+    );
+    if (looseMatches.length > 0) return looseMatches[0];
+  }
+
+  return stripped;
+}
+
 export function compareClassNames(a: string, b: string): number {
   return (a || '').trim().localeCompare((b || '').trim(), 'id', {
     numeric: true,
@@ -1775,13 +1904,12 @@ export function getTeachersAssignedToClass(
   teachers: Teacher[],
   className: string
 ): { teacher: Teacher; subjects: string[] }[] {
-  const targetLower = (className || '').trim().toLowerCase();
-  if (!targetLower) return [];
+  if (!(className || '').trim()) return [];
   const results: { teacher: Teacher; subjects: string[] }[] = [];
   teachers.forEach((teacher) => {
     const matchedSubjects = getTeacherSubjects(teacher).filter((subj) =>
-      getTeacherClassesForSubject(teacher, subj).some(
-        (cls) => cls.trim().toLowerCase() === targetLower
+      getTeacherClassesForSubject(teacher, subj).some((cls) =>
+        areClassNamesEquivalent(cls, className)
       )
     );
     if (matchedSubjects.length > 0) {
@@ -1796,8 +1924,7 @@ export function getSubjectsAssignedToClassFromTeachers(
   className: string,
   activeTeacher?: Teacher | null
 ): string[] {
-  const targetLower = (className || '').trim().toLowerCase();
-  if (!targetLower) return [];
+  if (!(className || '').trim()) return [];
 
   const seen = new Set<string>();
   const list: string[] = [];
@@ -1815,8 +1942,8 @@ export function getSubjectsAssignedToClassFromTeachers(
       (s) => !isNonTeachingSubjectLabel(s)
     );
     const exact = tSubjs.filter((subj) =>
-      getTeacherClassesForSubject(activeTeacher, subj).some(
-        (cls) => cls.trim().toLowerCase() === targetLower
+      getTeacherClassesForSubject(activeTeacher, subj).some((cls) =>
+        areClassNamesEquivalent(cls, className)
       )
     );
     if (exact.length > 0) {
@@ -1848,8 +1975,7 @@ export function resolveSubjectsForClassAndTeacher(params: {
   isGuruBk?: boolean;
 }): { matchedSubjects: string[]; autoSubject: string | null } {
   const targetCls = (params.className || '').trim();
-  const targetLower = targetCls.toLowerCase();
-  if (!targetLower) {
+  if (!targetCls) {
     return { matchedSubjects: [], autoSubject: null };
   }
 
@@ -1879,7 +2005,7 @@ export function resolveSubjectsForClassAndTeacher(params: {
   );
 
   const matchingSchedules = (params.schedules || []).filter((sc) => {
-    if (sc.className.trim().toLowerCase() !== targetLower) return false;
+    if (!areClassNamesEquivalent(sc.className, targetCls)) return false;
     if (params.academicYear && sc.academicYear !== params.academicYear) return false;
     if (params.semester && sc.semester !== params.semester) return false;
     if (teacherNamesLower.size > 0) {
@@ -1893,8 +2019,8 @@ export function resolveSubjectsForClassAndTeacher(params: {
       (s) => !isNonTeachingSubjectLabel(s)
     );
     const exactTeacherSubjs = tSubjs.filter((subj) =>
-      getTeacherClassesForSubject(params.activeTeacher!, subj).some(
-        (cls) => cls.trim().toLowerCase() === targetLower
+      getTeacherClassesForSubject(params.activeTeacher!, subj).some((cls) =>
+        areClassNamesEquivalent(cls, targetCls)
       )
     );
     exactTeacherSubjs.forEach(pushSubj);
@@ -1946,17 +2072,17 @@ export function findTeachersForClassAndSubject(
   className: string,
   subjectName?: string
 ): Teacher[] {
-  const clsLower = (className || '').trim().toLowerCase();
+  const clsClean = (className || '').trim();
   const subjLower = (subjectName || '').trim().toLowerCase();
-  if (!clsLower && !subjLower) return [];
+  if (!clsClean && !subjLower) return [];
 
   if (subjLower && !isNonTeachingSubjectLabel(subjLower)) {
     const matchingSubjectTeachers = getTeachersAssignedToSubject(teachers, subjectName || '');
-    if (!clsLower) {
+    if (!clsClean) {
       return matchingSubjectTeachers.map((r) => r.teacher);
     }
     const exactClassMatches = matchingSubjectTeachers
-      .filter((r) => r.classes.some((c) => c.trim().toLowerCase() === clsLower))
+      .filter((r) => r.classes.some((c) => areClassNamesEquivalent(c, clsClean)))
       .map((r) => r.teacher);
     if (exactClassMatches.length > 0) return exactClassMatches;
     // Fallback: teachers who teach this subject without class restriction

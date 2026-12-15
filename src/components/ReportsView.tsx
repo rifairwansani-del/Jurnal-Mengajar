@@ -52,6 +52,7 @@ import {
 import { buildCoverDocumentData, drawPdfCoverPage } from '../utils/coverHelpers';
 import {
   ACADEMIC_EVENT_CATEGORY_META,
+  areClassNamesEquivalent,
   areCoverLayoutsEqual,
   calculateEffectiveSchoolDays,
   collectAllAcademicYears,
@@ -2015,7 +2016,7 @@ export function ReportsView({
     const subjLower = subj ? subj.trim().toLowerCase() : null;
     return filteredJournals.filter(
       (j) =>
-        j.className === cls &&
+        areClassNamesEquivalent(j.className, cls) &&
         (!subjLower || j.subject.trim().toLowerCase() === subjLower)
     );
   };
@@ -2827,7 +2828,9 @@ export function ReportsView({
     };
 
     const getVisibleJournalSubjectsForClass = (cls: string, classSubjects: string[]) => {
-      const classJournals = filteredJournals.filter((j) => j.className === cls);
+      const classJournals = filteredJournals.filter((j) =>
+        areClassNamesEquivalent(j.className, cls)
+      );
       const journalSubjectsMap = new Map<string, string>();
       classJournals.forEach((j) => {
         const clean = j.subject.trim();
